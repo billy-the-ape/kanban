@@ -10,6 +10,8 @@ const workspaceTaskWorktreeMocks = vi.hoisted(() => ({
 
 const workspaceChangesMocks = vi.hoisted(() => ({
 	createEmptyWorkspaceChangesResponse: vi.fn(),
+	getTaskChangesPage: vi.fn(),
+	readTaskInitialStartRecord: vi.fn(),
 	getWorkspaceChanges: vi.fn(),
 	getWorkspaceChangesBetweenRefs: vi.fn(),
 	getWorkspaceChangesFromRef: vi.fn(),
@@ -24,9 +26,14 @@ vi.mock("../../../src/workspace/task-worktree.js", () => ({
 
 vi.mock("../../../src/workspace/get-workspace-changes.js", () => ({
 	createEmptyWorkspaceChangesResponse: workspaceChangesMocks.createEmptyWorkspaceChangesResponse,
+	getTaskChangesPage: workspaceChangesMocks.getTaskChangesPage,
 	getWorkspaceChanges: workspaceChangesMocks.getWorkspaceChanges,
 	getWorkspaceChangesBetweenRefs: workspaceChangesMocks.getWorkspaceChangesBetweenRefs,
 	getWorkspaceChangesFromRef: workspaceChangesMocks.getWorkspaceChangesFromRef,
+}));
+
+vi.mock("../../../src/workspace/task-initial-start.js", () => ({
+	readTaskInitialStartRecord: workspaceChangesMocks.readTaskInitialStartRecord,
 }));
 
 const prLinkMocks = vi.hoisted(() => ({
@@ -106,6 +113,36 @@ describe("createWorkspaceApi loadChanges", () => {
 		workspaceChangesMocks.getWorkspaceChanges.mockResolvedValue(createChangesResponse());
 		workspaceChangesMocks.getWorkspaceChangesBetweenRefs.mockResolvedValue(createChangesResponse());
 		workspaceChangesMocks.getWorkspaceChangesFromRef.mockResolvedValue(createChangesResponse());
+	});
+
+	it("uses the recorded task baseline for both metadata pages and selected previews", async () => {
+		const baselineSha = "a".repeat(40);
+		workspaceChangesMocks.readTaskInitialStartRecord.mockResolvedValue({ state: "prepared", baselineSha });
+		workspaceChangesMocks.getTaskChangesPage.mockResolvedValue(createChangesResponse());
+		const api = createWorkspaceApi({
+			ensureTerminalManagerForWorkspace: vi.fn(),
+			getScopedClineTaskSessionService: vi.fn(),
+			broadcastRuntimeWorkspaceStateUpdated: vi.fn(),
+			broadcastRuntimeProjectsUpdated: vi.fn(),
+			buildWorkspaceStateSnapshot: vi.fn(),
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		const task = { taskId: "task-1", baseRef: "main" };
+		await api.loadChanges(scope, { ...task, pageOffset: 100 });
+		expect(workspaceChangesMocks.getTaskChangesPage).toHaveBeenLastCalledWith({
+			cwd: "/tmp/worktree",
+			fromRef: baselineSha,
+			pageOffset: 100,
+			filePath: undefined,
+		});
+		await api.loadChanges(scope, { ...task, filePath: "src/index.ts" });
+		expect(workspaceChangesMocks.getTaskChangesPage).toHaveBeenLastCalledWith({
+			cwd: "/tmp/worktree",
+			fromRef: baselineSha,
+			pageOffset: undefined,
+			filePath: "src/index.ts",
+		});
+		expect(workspaceChangesMocks.getWorkspaceChanges).not.toHaveBeenCalled();
 	});
 
 	it("shows the completed turn diff while awaiting review", async () => {
