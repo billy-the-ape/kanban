@@ -62,6 +62,7 @@ import type {
 import {
 	runtimeTaskInitialStartStatusRequestSchema,
 	runtimeTaskLaunchRecoveryRequestSchema,
+	runtimeTaskTranscriptRequestSchema,
 } from "../core/api-contract";
 import {
 	parseClineAccountSwitchRequest,
@@ -129,6 +130,7 @@ import { resolvePiTurnTarget } from "../terminal/pi-turn-target";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { logTaskLaunchFailure } from "../terminal/task-launch-failure-log";
 import { assessUnstartedTaskRecovery, type UnstartedTaskRecoveryAssessment } from "../terminal/task-unstarted-recovery";
+import { readTaskTranscriptPage } from "../transcript/task-transcript";
 import { createVerificationRunner } from "../verification/verification-service";
 import { prepareTaskWorktreeDependencies } from "../workspace/dependencies/prepare-task-worktree-dependencies";
 import { evaluateDependentsUnlock, getGitDeliveryService, readTaskDeliveryReceipt } from "../workspace/git-delivery";
@@ -1226,6 +1228,62 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		}
 	};
 
+	// AA-ACTIVITY: one bounded page of a task's structured transcript. The agent is
+	// taken from the card or its own session record and never from the workspace's
+	// currently selected agent, so a card keeps showing the conversation it
+	// actually ran and switching the agent picker cannot pull another agent's
+	// history into the detail view.
+	const getTaskTranscript: RuntimeTrpcContext["runtimeApi"]["getTaskTranscript"] = async (workspaceScope, input) => {
+		const body = runtimeTaskTranscriptRequestSchema.parse(input);
+		const taskId = body.taskId;
+		try {
+			const terminalManager = await deps.getScopedTerminalManager(workspaceScope).catch(() => null);
+			const summary = terminalManager?.getSummary(taskId) ?? null;
+			const card = await loadBoardCardById(workspaceScope, taskId);
+			const agentId = summary?.agentId ?? card?.agentId ?? null;
+			const page = await readTaskTranscriptPage({
+				workspaceId: workspaceScope.workspaceId,
+				taskId,
+				agentId,
+				externalSessionId: summary?.externalSessionId ?? null,
+				workspacePath: summary?.workspacePath ?? workspaceScope.workspacePath,
+				before: body.before ?? null,
+				after: body.after ?? null,
+				limit: body.limit,
+			});
+			return {
+				ok: true,
+				taskId,
+				...page,
+				// The card's own session record owns turn status: the history says what
+				// happened, the record says whether the agent is mid-turn right now.
+				turn: summary
+					? {
+							state: summary.state,
+							activityText: summary.latestHookActivity?.activityText ?? null,
+						}
+					: null,
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				taskId,
+				agentId: null,
+				sessionId: null,
+				entries: [],
+				prevCursor: null,
+				nextCursor: null,
+				hasOlder: false,
+				hasNewer: false,
+				cursorUnresolved: false,
+				turn: null,
+				unsupported: null,
+				message: null,
+				error: error instanceof Error ? error.message : String(error),
+			};
+		}
+	};
+
 	const buildTaskDispatchDeps = (workspaceScope: RuntimeTrpcWorkspaceScope): TaskDispatchDeps => {
 		// MERGE-1: per-pass cache of the workspace's completed merge-completion
 		// bindings — readiness loads every prerequisite in one parallel batch,
@@ -1798,6 +1856,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 		getTaskInitialStartStatus,
 		getTaskLaunchRecoveryStatus,
+		getTaskTranscript,
 		// B-6.2: start a bounded, fresh-context review session for a task. The
 		// effective review policy comes from the scoped runtime config; the service
 		// resolves the worktree, builds the handoff, runs the session (with the

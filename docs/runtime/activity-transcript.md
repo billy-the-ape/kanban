@@ -1,0 +1,129 @@
+# Activity transcript for Pi and OpenCode task details
+
+A Pi or OpenCode card opens on its **Activity** transcript: the agent's own
+persisted conversation, read as data, rendered as selectable browser text. The
+embedded terminal is one click away and is still the only place an approval can
+be answered, so prompt, approval, resume, stop, and Auto-PR flows keep the paths
+they already had. Native Cline chat and the standalone worktree terminal are
+untouched — this lane exists only for the two agents whose session Kanban can
+read structurally, and it never parses a terminal screen.
+
+Source map: paging and bounds in [`src/transcript/`](../src/transcript/), the
+query in `runtime.taskTranscript`
+([`src/trpc/app-router.ts`](../src/trpc/app-router.ts), implemented by
+`getTaskTranscript` in [`src/trpc/runtime-api.ts`](../src/trpc/runtime-api.ts)),
+browser state in
+[`web-ui/src/runtime/use-task-transcript.ts`](../../web-ui/src/runtime/use-task-transcript.ts),
+rendering in
+[`activity-transcript-panel.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.tsx)
+and
+[`activity-entry-row.tsx`](../../web-ui/src/components/detail-panels/activity-entry-row.tsx).
+
+## What each agent exposes
+
+| Agent | Where the history lives | Entry kinds |
+| --- | --- | --- |
+| Pi | Kanban's own per-task session directory (`~/.cline/kanban/pi/sessions/<workspace>/<task>`, session id derived from the same scope) as JSONL | `user`, `assistant`, `thinking`, `tool` (call closed by its result), `notice` for model changes and compaction |
+| OpenCode | the session id the agent reported on its summary (`externalSessionId`), read with `opencode export <id> --pure` | `user`, `assistant`, `thinking` (reasoning parts), `tool` with input and output; `step-start` / `step-finish` / `patch` bookkeeping parts are dropped |
+
+Turn status is not invented: it comes from the card's own session summary
+(`running`, `awaiting_review`, …) and its hook activity line, which is also
+where an approval that needs the terminal becomes visible. Because both sources
+are the agent's durable records, a resumed or reconnected session reads the same
+history — nothing has to be re-derived from a live process.
+
+`claude`, `codex`, `gemini`, `droid` and friends have no structured history
+available to Kanban, so they keep the terminal as their default view.
+
+## Identity, paging, and bounds
+
+Entry ids are the agent's own ids (Pi record ids, OpenCode part ids), so the
+same entry is the same id across refreshes, reconnects, and restarts. The browser
+merges by id and never appends what is already on screen; a page is `{ entries,
+prevCursor, nextCursor, hasOlder, hasNewer, cursorUnresolved }`, and older
+history is requested with `before: <oldest id shown>` while live catch-up uses
+`after: <newest id shown>`. A cursor Kanban cannot locate any more (older than
+the window it reads) answers `cursorUnresolved: true`, which stops "Load older"
+rather than stitching a wrong page together — and drops the panel's note pointing
+at the terminal.
+
+Every side is bounded; nothing reads a whole session:
+
+| Limit | Value | Meaning |
+| --- | --- | --- |
+| `TRANSCRIPT_PAGE_ENTRY_LIMIT` / `TRANSCRIPT_PAGE_DEFAULT_ENTRIES` | 100 / 40 | one page; a task open starts at the newest 40 |
+| `TRANSCRIPT_SCAN_BYTE_LIMIT` / `TRANSCRIPT_SCAN_RECORD_LIMIT` | 6 MiB / 4 000 records | how far back the Pi file is tailed (by bytes, from the end) |
+| `TRANSCRIPT_TEXT_ENTRY_LIMIT` / `TRANSCRIPT_NOTICE_ENTRY_LIMIT` | 8 000 / 600 | text per entry |
+| `TRANSCRIPT_TOOL_INPUT_LIMIT` / `TRANSCRIPT_TOOL_OUTPUT_LIMIT` | 800 / 6 000 | tool input summary / output per entry |
+| `TRANSCRIPT_EXPORT_BYTE_LIMIT` / `TRANSCRIPT_EXPORT_TIMEOUT_MS` | 32 MiB / 10 s | one `opencode export` |
+| `TRANSCRIPT_CLIENT_ENTRY_LIMIT` | 1 000 | entries the browser keeps while paging |
+| live polling | 2.5 s, one page, only while the session is working | stops when the card is not running |
+
+Truncation is always labelled: a cut entry says so and states that the terminal
+holds the full text. Tool output starts collapsed so a long run reads as a run,
+and the panel opens on the newest page, follows live output only while the reader
+is near the bottom, keeps its scroll position when older entries are prepended,
+and offers **Jump to latest**. Text is ordinary selectable, scrollable DOM on
+desktop and mobile.
+
+## Fallbacks are explicit
+
+`unsupported` is one of three reasons, each with a sentence and an **Open
+terminal** button, never an empty panel:
+
+- `agent` — that agent has no structured history for Kanban to read.
+- `session` — no bound session for this card, or the export reported a different
+  session than the card is bound to (a card never renders another task's
+  output).
+- `history` — a session exists but could not be read or exported; the reason the
+  read failed is included.
+
+## Why the export is captured through a file
+
+`opencode export` writes the whole document and then exits. When stdout is a
+pipe, the tail of that write is lost under backpressure (measured on the pinned
+1.19.6: a 330 KB export arrived 190 KB short on some reads), which parses as a
+corrupt history and would push real cards into the `history` fallback about half
+the time. `captureToFile` in
+[`src/terminal/opencode-integration.ts`](../src/terminal/opencode-integration.ts)
+therefore redirects stdout into a temporary file, bounds it by size, and removes
+it again. Related: the pinned CLI can also emit raw control characters inside a
+JSON string when a tool result carried terminal output, so
+`parseOpenCodeExportJson` escapes control characters inside strings and retries
+before declaring a history unreadable.
+
+## Deployment and verification
+
+No new environment variables, ports, or migrations. Deploy normally
+([`docs/deployment/ai-monster.md`](../deployment/ai-monster.md)); nothing is
+needed beyond what the agents already require at launch — `pi` and `opencode` on
+`PATH`, with OpenCode at or above 1.19.6 so `export --pure` and `session list`
+exist. Cards keep working when a history is unreadable: they fall back to the
+terminal.
+
+Post-deploy smoke test on ai-monster (under two minutes): open a Pi card that has
+already finished a run and confirm the transcript opens on its **latest**
+entries with tool rows collapsed; press **Load older** until the button disappears
+and confirm the note about older history appears and no entry repeats; open an
+OpenCode card and confirm its tool rows show output, then compare the session id
+in the panel header with `opencode session list` for that project; on either card
+confirm **Open terminal** still reaches the live terminal and **Stop session**
+still stops the run.
+
+## Test surfaces
+
+- [`test/runtime/transcript/pi-transcript.test.ts`](../test/runtime/transcript/pi-transcript.test.ts)
+  — JSONL records, partially written tails, notices, bound application.
+- [`test/runtime/transcript/opencode-transcript.test.ts`](../test/runtime/transcript/opencode-transcript.test.ts)
+  — parts to entries, bookkeeping parts dropped, output extraction.
+- [`test/runtime/transcript/task-transcript.test.ts`](../test/runtime/transcript/task-transcript.test.ts)
+  — source resolution, cursor paging, the three fallback reasons, the
+  session-mismatch guard.
+- [`test/runtime/terminal/opencode-integration.test.ts`](../test/runtime/terminal/opencode-integration.test.ts)
+  — export through a file (including a CLI that loses a piped tail), oversized
+  export, control-character repair, non-session-id refusal.
+- [`web-ui/src/runtime/use-task-transcript.test.tsx`](../../web-ui/src/runtime/use-task-transcript.test.tsx)
+  — newest-page open, de-duplicating live merge, older paging, task switch.
+- [`web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx)
+  — collapsed tool output, truncation labels, fallback with terminal, card
+  switching, Stop.

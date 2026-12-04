@@ -4,11 +4,11 @@ import { CircleStop, Command, Maximize2, MessageSquare, Minimize2, X } from "luc
 import type { MutableRefObject, ReactElement } from "react";
 import { useMemo } from "react";
 
+import { TaskSessionActions } from "@/components/detail-panels/task-session-actions";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
-import { useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import { usePersistentTerminalSession } from "@/terminal/use-persistent-terminal-session";
 import { isMacPlatform } from "@/utils/platform";
 
@@ -43,6 +43,12 @@ export interface AgentTerminalPanelProps {
 	showSessionToolbar?: boolean;
 	/** Render the Stop action inline instead of the full session toolbar, for views that hide it. */
 	showStopControl?: boolean;
+	/**
+	 * AA-ACTIVITY: returns this panel's slot to the Activity transcript. The
+	 * transcript is the default view for an agent with structured history, and the
+	 * terminal stays one click away for input and approvals.
+	 */
+	onBackToActivity?: () => void;
 	onClose?: () => void;
 	autoFocus?: boolean;
 	minimalHeaderTitle?: string;
@@ -102,52 +108,6 @@ const statusTagColors: Record<StatusTagStyle, string> = {
 	danger: "bg-status-red/15 text-status-red",
 };
 
-function AgentTerminalReviewActions({
-	taskId,
-	taskColumnId,
-	onCommit,
-	onOpenPr,
-	isCommitLoading,
-	isOpenPrLoading,
-}: {
-	taskId: string;
-	taskColumnId: string;
-	onCommit?: () => void;
-	onOpenPr?: () => void;
-	isCommitLoading: boolean;
-	isOpenPrLoading: boolean;
-}): ReactElement | null {
-	const reviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(taskId);
-	const showReviewGitActions = taskColumnId === "review" && (reviewWorkspaceSnapshot?.changedFiles ?? 0) > 0;
-
-	if (!showReviewGitActions) {
-		return null;
-	}
-
-	return (
-		<div style={{ display: "flex", gap: 6 }}>
-			<Button
-				variant="primary"
-				size="sm"
-				style={{ flex: "1 1 0" }}
-				disabled={isCommitLoading || isOpenPrLoading}
-				onClick={onCommit}
-			>
-				{isCommitLoading ? "..." : "Commit"}
-			</Button>
-			<Button
-				variant="primary"
-				size="sm"
-				style={{ flex: "1 1 0" }}
-				disabled={isCommitLoading || isOpenPrLoading}
-				onClick={onOpenPr}
-			>
-				{isOpenPrLoading ? "..." : "Open PR"}
-			</Button>
-		</div>
-	);
-}
-
 function AgentTerminalPanelLayout({
 	taskId,
 	summary,
@@ -167,6 +127,7 @@ function AgentTerminalPanelLayout({
 	showComplete,
 	showSessionToolbar = true,
 	showStopControl = false,
+	onBackToActivity,
 	onClose,
 	autoFocus: _autoFocus = false,
 	minimalHeaderTitle = "Terminal",
@@ -259,7 +220,7 @@ function AgentTerminalPanelLayout({
 					</div>
 					<div className="h-px bg-border" />
 				</>
-			) : onClose || showStopControl ? (
+			) : onClose || showStopControl || onBackToActivity ? (
 				<div
 					style={{
 						display: "flex",
@@ -291,6 +252,17 @@ function AgentTerminalPanelLayout({
 						)}
 					</div>
 					<div style={{ display: "flex", alignItems: "center", gap: 2, marginRight: "-6px" }}>
+						{onBackToActivity ? (
+							<Tooltip side="top" content="Back to the activity transcript">
+								<Button
+									icon={<MessageSquare size={12} />}
+									variant="ghost"
+									size="sm"
+									onClick={onBackToActivity}
+									aria-label="Back to activity"
+								/>
+							</Tooltip>
+						) : null}
 						{agentLabel && onSendAgentCommand ? (
 							<Tooltip side="top" content={`Run ${agentLabel}`}>
 								<Button
@@ -352,31 +324,22 @@ function AgentTerminalPanelLayout({
 					{lastError}
 				</div>
 			) : null}
-			{(showComplete && onComplete) || (showMoveToTrash && onMoveToTrash) ? (
-				<div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "8px 12px" }}>
-					<AgentTerminalReviewActions
-						taskId={taskId}
-						taskColumnId={taskColumnId}
-						onCommit={onCommit}
-						onOpenPr={onOpenPr}
-						isCommitLoading={isCommitLoading}
-						isOpenPrLoading={isOpenPrLoading}
-					/>
-					{cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-						<Button variant="default" fill onClick={onCancelAutomaticAction}>
-							{cancelAutomaticActionLabel}
-						</Button>
-					) : null}
-					{showComplete && onComplete ? (
-						<Button variant="primary" fill disabled={isCompleteLoading} onClick={onComplete}>
-							{isCompleteLoading ? <Spinner size={14} /> : "Complete Task"}
-						</Button>
-					) : null}
-					<Button variant="danger" fill disabled={isMoveToTrashLoading} onClick={onMoveToTrash}>
-						{isMoveToTrashLoading ? <Spinner size={14} /> : "Move To Trash"}
-					</Button>
-				</div>
-			) : null}
+			<TaskSessionActions
+				taskId={taskId}
+				taskColumnId={taskColumnId}
+				onCommit={onCommit}
+				onOpenPr={onOpenPr}
+				isCommitLoading={isCommitLoading}
+				isOpenPrLoading={isOpenPrLoading}
+				cancelAutomaticActionLabel={cancelAutomaticActionLabel}
+				onCancelAutomaticAction={onCancelAutomaticAction}
+				showComplete={showComplete}
+				onComplete={onComplete}
+				isCompleteLoading={isCompleteLoading}
+				showMoveToTrash={showMoveToTrash}
+				onMoveToTrash={onMoveToTrash}
+				isMoveToTrashLoading={isMoveToTrashLoading}
+			/>
 		</div>
 	);
 }
