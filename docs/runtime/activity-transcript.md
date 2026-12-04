@@ -39,10 +39,13 @@ available to Kanban, so they keep the terminal as their default view.
 
 Entry ids are the agent's own ids (Pi record ids, OpenCode part ids), so the
 same entry is the same id across refreshes, reconnects, and restarts. The browser
-merges by id and never appends what is already on screen; a page is `{ entries,
-prevCursor, nextCursor, hasOlder, hasNewer, cursorUnresolved }`, and older
-history is requested with `before: <oldest id shown>` while live catch-up uses
-`after: <newest id shown>`. A cursor Kanban cannot locate any more (older than
+merges by id: a repeated id is the **same row updated in place** — both servers
+fold a tool's result into the entry they first wrote — never a second row and
+never an ignored update. Older
+history is requested with `before: <oldest id shown>` while live catch-up starts
+one entry before the oldest tool row still waiting for its result, so a call the
+reader caught in flight cannot stay stuck on "running". A cursor Kanban cannot
+locate any more (older than
 the window it reads) answers `cursorUnresolved: true`, which stops "Load older"
 rather than stitching a wrong page together — and drops the panel's note pointing
 at the terminal.

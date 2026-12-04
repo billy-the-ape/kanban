@@ -15,12 +15,16 @@ import { useInterval } from "@/utils/react-use";
  * Four rules keep a long run readable and cheap:
  *
  * 1. Every page is merged by entry id. The server's ids come from the agent's
- *    own records, so a refresh, a reconnect, or a re-render can only ever add
- *    entries the browser has never shown — a repeated id is dropped, never
- *    appended a second time.
- * 2. Live catch-up asks for `after` the newest id it holds and takes one bounded
- *    page per round. A run that produced more than a page while the tab was
- *    hidden works through it over several polls instead of one unbounded fetch.
+ *    own records, so a page can only ever show an id twice by sending the same
+ *    entry again - a tool call the browser saw in flight, answered by the time
+ *    the next page arrives. An id already on screen is therefore *replaced* in
+ *    place, never appended twice and never dropped as a duplicate.
+ * 2. Live catch-up asks for what is newer than the newest id it holds, except
+ *    that the page starts before the oldest tool row still waiting for its
+ *    result, so an open row is never left showing "running". Either way it takes
+ *    one bounded page per round: a run that produced more than a page while the
+ *    tab was hidden works through it over several polls instead of one unbounded
+ *    fetch.
  * 3. Paging walks from the displayed edges (`entries[0]`, `entries.at(-1)`) so
  *    the browser never asks for a page it has already thrown away.
  * 4. The store is keyed by workspace and task and cleared when either changes,
@@ -74,23 +78,50 @@ function toMeta(response: RuntimeTaskTranscriptResponse): TranscriptPageMeta {
 	return meta;
 }
 
-/** Merges a page into what is displayed, keeping the order and dropping duplicate ids. */
+/**
+ * Merges a page into what is displayed.
+ *
+ * A repeated id is an **update**, not a duplicate: both servers fold a tool's
+ * result into the entry they first wrote, so an entry shown as `running` comes
+ * back later with the same id and its real output and status. Dropping the id
+ * would freeze that row until the reader jumped to the latest page, so the
+ * incoming entry replaces the one on screen and keeps its position.
+ */
 export function mergeTranscriptEntries(
 	existing: readonly RuntimeTranscriptEntry[],
 	incoming: readonly RuntimeTranscriptEntry[],
 	position: "above" | "below",
-): { entries: RuntimeTranscriptEntry[]; added: number } {
+): { entries: RuntimeTranscriptEntry[]; added: number; updated: number } {
+	const replacements = new Map<string, RuntimeTranscriptEntry>();
 	const seen = new Set(existing.map((entry) => entry.id));
-	const fresh = incoming.filter((entry) => !seen.has(entry.id));
-	if (fresh.length === 0) {
-		return { entries: existing.slice(), added: 0 };
+	const fresh: RuntimeTranscriptEntry[] = [];
+	for (const entry of incoming) {
+		if (seen.has(entry.id)) {
+			replacements.set(entry.id, entry);
+			continue;
+		}
+		seen.add(entry.id);
+		fresh.push(entry);
 	}
-	const merged = position === "above" ? [...fresh, ...existing] : [...existing, ...fresh];
+	const displayed = existing.map((entry) => replacements.get(entry.id) ?? entry);
+	if (fresh.length === 0 && replacements.size === 0) {
+		return { entries: existing.slice(), added: 0, updated: 0 };
+	}
+	const merged = position === "above" ? [...fresh, ...displayed] : [...displayed, ...fresh];
 	// The oldest shown entries are the cheapest thing to give up: dropping from
 	// the front keeps the reading position and the live end intact, and paging
 	// starts from the displayed edge, so nothing becomes unreachable.
 	const overflow = Math.max(0, merged.length - TRANSCRIPT_CLIENT_ENTRY_LIMIT);
-	return { entries: overflow > 0 ? merged.slice(overflow) : merged, added: fresh.length };
+	return {
+		entries: overflow > 0 ? merged.slice(overflow) : merged,
+		added: fresh.length,
+		updated: replacements.size,
+	};
+}
+
+/** A tool row the agent has not answered yet, whose result is still to come. */
+function isOpenToolEntry(entry: RuntimeTranscriptEntry): boolean {
+	return entry.kind === "tool" && entry.toolStatus === "running";
 }
 
 export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscriptResult {
@@ -190,17 +221,41 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		}
 	}, [enabled, entries, isLoadingOlder, meta?.prevCursor, read]);
 
-	/** Pulls whatever is newer than the newest entry shown, in one bounded page. */
+	/**
+	 * Pulls what is newer than the newest entry shown, plus anything still open,
+	 * in one bounded page.
+	 *
+	 * The cursor cannot be the newest entry alone. A tool call the browser caught
+	 * in flight is the same entry the agent will later answer, and `after` that
+	 * entry's id excludes it - so the row would sit showing "running" with no
+	 * output until the reader jumped. The page therefore starts before the oldest
+	 * entry that is still open, which is also the newest entry when nothing is
+	 * open.
+	 */
 	const followLive = useCallback(async (): Promise<void> => {
-		const after = entries.at(-1)?.id ?? null;
-		const response = await read(after ? { after, limit: TRANSCRIPT_LIVE_PAGE_ENTRIES } : {});
+		const newestId = entries.at(-1)?.id ?? null;
+		if (newestId === null) {
+			await loadNewest();
+			return;
+		}
+		const openIndex = entries.findIndex(isOpenToolEntry);
+		// An open row at the very front is older than any page this browser can ask
+		// for by cursor, so re-read the newest page and merge it instead: that
+		// updates the row without dropping anything already on screen.
+		const cursorRequested =
+			openIndex === 0 ? null : (entries[openIndex > 0 ? openIndex - 1 : entries.length - 1]?.id ?? newestId);
+		const response = await read(
+			cursorRequested === null
+				? { limit: TRANSCRIPT_LIVE_PAGE_ENTRIES }
+				: { after: cursorRequested, limit: TRANSCRIPT_LIVE_PAGE_ENTRIES },
+		);
 		if (!response) {
 			return;
 		}
-		if (!after || response.cursorUnresolved) {
-			// Either nothing is shown yet, or the newest entry this browser holds
-			// is gone from the readable window (a resume started a new session).
-			// Both mean: re-open on the newest page.
+		if (cursorRequested !== null && response.cursorUnresolved) {
+			// The entry this browser holds is gone from the readable window (a resume
+			// started a new session), so there is nothing to stitch: re-open on the
+			// newest page.
 			await loadNewest();
 			return;
 		}

@@ -123,12 +123,18 @@ function Harness({
 }
 
 describe("mergeTranscriptEntries", () => {
-	it("drops ids already on screen instead of repeating them", () => {
+	it("replaces a row it already shows instead of repeating or ignoring it", () => {
 		const existing = [entry("a"), entry("b")];
-		const merged = mergeTranscriptEntries(existing, [entry("b"), entry("c")], "below");
+		const updatedB = { ...entry("b", "answered"), toolStatus: "completed" as const };
+		const merged = mergeTranscriptEntries(existing, [updatedB, entry("c")], "below");
 
+		// Both servers fold a tool result into the entry they first wrote, so a
+		// repeated id is the same row with its answer, not a duplicate.
 		expect(merged.entries.map((item) => item.id)).toEqual(["a", "b", "c"]);
+		expect(merged.entries[1]?.text).toBe("answered");
+		expect(merged.entries[1]?.toolStatus).toBe("completed");
 		expect(merged.added).toBe(1);
+		expect(merged.updated).toBe(1);
 	});
 
 	it("prepends older pages and keeps the order", () => {
@@ -205,6 +211,65 @@ describe("useTaskTranscript", () => {
 			await controls.current?.refresh();
 		});
 		expect(read().ids).toEqual(["e1", "e2", "e3", "e4"]);
+	});
+
+	it("re-fetches a tool row that is still waiting for its result", async () => {
+		const runningTool = {
+			...entry("t1"),
+			kind: "tool" as const,
+			toolName: "bash",
+			toolStatus: "running" as const,
+			toolOutput: null,
+		};
+		transcriptQueryMock.mockResolvedValueOnce(page({ entries: [entry("a1"), runningTool] })).mockResolvedValueOnce(
+			page({
+				entries: [
+					{ ...runningTool, toolStatus: "completed" as const, toolOutput: "40 tests passed" },
+					entry("a2", "next step"),
+				],
+			}),
+		);
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["a1", "t1"]));
+
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+
+		// The page has to start before the open row, or its result is unreachable.
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", after: "a1", limit: 100 });
+		expect(read().ids).toEqual(["a1", "t1", "a2"]);
+		const row = controls.current?.entries.find((item) => item.id === "t1");
+		expect(row?.toolStatus).toBe("completed");
+		expect(row?.toolOutput).toBe("40 tests passed");
+	});
+
+	it("re-reads the newest page when the oldest row shown is still open", async () => {
+		const runningTool = {
+			...entry("t1"),
+			kind: "tool" as const,
+			toolName: "bash",
+			toolStatus: "running" as const,
+			toolOutput: null,
+		};
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [runningTool] }))
+			.mockResolvedValueOnce(
+				page({ entries: [{ ...runningTool, toolStatus: "failed" as const, toolOutput: "exit 1" }] }),
+			);
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["t1"]));
+
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+
+		// Nothing is older than an id this browser can ask past, so the newest page
+		// is merged in place instead of a cursor that would skip the open row.
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", limit: 100 });
+		expect(controls.current?.entries.find((item) => item.id === "t1")?.toolStatus).toBe("failed");
 	});
 
 	it("walks older pages from the entry the reader is looking at", async () => {
