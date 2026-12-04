@@ -44,6 +44,7 @@ import {
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import {
 	createEmptyWorkspaceChangesResponse,
+	getTaskChangesPage,
 	getWorkspaceChanges,
 	getWorkspaceChangesBetweenRefs,
 	getWorkspaceChangesFromRef,
@@ -51,8 +52,10 @@ import {
 import { readTaskDeliveryReceipt } from "../workspace/git-delivery";
 import { getCommitDiff, getGitLog, getGitRefs } from "../workspace/git-history";
 import { discardGitChanges, getGitSyncSummary, runGitCheckoutAction, runGitSyncAction } from "../workspace/git-sync";
+import { getGitStdout } from "../workspace/git-utils";
 import { searchWorkspaceFiles } from "../workspace/search-workspace-files";
 import { acquireTaskGitActionPrompt, releaseTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
+import { readTaskInitialStartRecord } from "../workspace/task-initial-start";
 import {
 	findTasksEnteringReviewWithoutPullRequests,
 	fireReviewPullRequestLookup,
@@ -311,6 +314,8 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 		},
 		loadChanges: async (workspaceScope, input) => {
 			const normalizedInput = normalizeRequiredTaskWorkspaceScopeInput(input);
+			const paginated = input.pageOffset !== undefined || input.filePath !== undefined;
+			const pagination = { pageOffset: input.pageOffset, filePath: input.filePath };
 			let taskCwd: string;
 			try {
 				taskCwd = await resolveTaskCwd({
@@ -341,6 +346,15 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				if (!toCheckpoint) {
 					return await createEmptyWorkspaceChangesResponse(taskCwd);
 				}
+				if (paginated) {
+					const compareToWorktree = summary?.state === "running" || !fromCheckpoint;
+					return await getTaskChangesPage({
+						cwd: taskCwd,
+						fromRef: compareToWorktree ? toCheckpoint.commit : fromCheckpoint.commit,
+						toRef: compareToWorktree ? undefined : toCheckpoint.commit,
+						...pagination,
+					});
+				}
 				if (summary?.state === "running" || !fromCheckpoint) {
 					return await getWorkspaceChangesFromRef({
 						cwd: taskCwd,
@@ -352,6 +366,23 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					fromRef: fromCheckpoint.commit,
 					toRef: toCheckpoint.commit,
 				});
+			}
+			if (paginated) {
+				const start = await readTaskInitialStartRecord(normalizedInput.taskId);
+				let baseline = start?.state === "prepared" ? start.baselineSha : null;
+				if (!baseline) {
+					// Older tasks may predate the persisted starting commit.
+					const options = { timeoutMs: 8_000 };
+					const base = await getGitStdout(
+						["rev-parse", "--verify", "--end-of-options", `${normalizedInput.baseRef}^{commit}`],
+						taskCwd,
+						options,
+					).catch(() => null);
+					baseline = base
+						? await getGitStdout(["merge-base", base, "HEAD"], taskCwd, options).catch(() => null)
+						: null;
+				}
+				return await getTaskChangesPage({ cwd: taskCwd, fromRef: baseline ?? "HEAD", ...pagination });
 			}
 			return await getWorkspaceChanges(taskCwd);
 		},

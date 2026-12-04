@@ -111,6 +111,48 @@ describe("useRuntimeWorkspaceChanges", () => {
 		}
 	});
 
+	it("loads file metadata first and requests only the selected preview", async () => {
+		const file = createWorkspaceChangesResponse("selected.ts");
+		getChangesQueryMock.mockImplementation(async ({ filePath }: { filePath?: string }) =>
+			filePath ? file : { ...file, page: { offset: 100, size: 100, total: 150 }, files: [] },
+		);
+		function PaginatedHarness({ path }: { path: string | null }) {
+			const result = useRuntimeWorkspaceChanges(
+				"task-a",
+				"project-1",
+				"main",
+				"working_copy",
+				0,
+				null,
+				null,
+				true,
+				true,
+				{
+					offset: 100,
+					selectedPath: path,
+					previewVisible: true,
+				},
+			);
+			return <div>{result.preview?.newText}</div>;
+		}
+		await act(async () => root.render(<PaginatedHarness path={null} />));
+		expect(getChangesQueryMock).toHaveBeenCalledExactlyOnceWith({
+			taskId: "task-a",
+			baseRef: "main",
+			mode: "working_copy",
+			pageOffset: 100,
+		});
+		await act(async () => root.render(<PaginatedHarness path="selected.ts" />));
+		expect(getChangesQueryMock).toHaveBeenCalledTimes(2);
+		expect(getChangesQueryMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			baseRef: "main",
+			mode: "working_copy",
+			filePath: "selected.ts",
+		});
+		expect(container.textContent).toBe("new line\n");
+	});
+
 	it("clears the previous task diff immediately when switching tasks", async () => {
 		const taskBDiffDeferred = createDeferred<RuntimeWorkspaceChangesResponse>();
 		getChangesQueryMock.mockResolvedValueOnce(createWorkspaceChangesResponse("task-a.ts"));

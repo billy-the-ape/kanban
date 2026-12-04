@@ -46,7 +46,7 @@ import { TaskPrTrackingPanel } from "./detail-panels/task-pr-tracking-panel";
 
 // We still poll the open detail diff because line content can change without changing
 // the overall file or line counts that drive the shared workspace metadata stream.
-const DETAIL_DIFF_POLL_INTERVAL_MS = 1_000;
+const DETAIL_DIFF_POLL_INTERVAL_MS = 4_000;
 const DIFF_MODE_ACTIVE_BACKGROUND = "color-mix(in srgb, var(--color-surface-3) 80%, var(--color-text-primary))";
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -191,6 +191,28 @@ function BottomTerminalSection({
 				/>
 			</div>
 		</ResizableBottomPane>
+	);
+}
+
+function WorkspaceChangesMessage({
+	text,
+	retry,
+}: {
+	text: string;
+	retry?: () => Promise<unknown>;
+}): React.ReactElement {
+	return (
+		<div
+			className="kb-empty-state-center flex-1 flex-col gap-2 p-4 text-center text-sm text-text-secondary"
+			role="status"
+		>
+			{text}
+			{retry ? (
+				<Button size="sm" onClick={() => void retry()}>
+					Retry
+				</Button>
+			) : null}
+		</div>
 	);
 }
 
@@ -538,6 +560,11 @@ export function CardDetailView({
 	const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
 	const terminalThemeColors = useTerminalThemeColors();
 	const [selectedPath, setSelectedPath] = useState<string | null>(null);
+	const [changesPageOffset, setChangesPageOffset] = useState(0);
+	const changeChangesPage = (offset: number) => {
+		setSelectedPath(null);
+		setChangesPageOffset(offset);
+	};
 	const [diffComments, setDiffComments] = useState<Map<string, DiffLineComment>>(new Map());
 	// PRLINK-10: the detail content view is independent of the diff mode so
 	// selecting PRs does not clobber the remembered diff mode.
@@ -606,7 +633,14 @@ export function CardDetailView({
 			? mobileTab === "files" || (mobileTab === "diff" && detailView === "changes")
 			: detailView === "changes");
 	const prViewVisible = detailView === "pull_requests" && (isMobile ? mobileTab === "diff" : true);
-	const { changes: workspaceChanges, isRuntimeAvailable } = useRuntimeWorkspaceChanges(
+	const {
+		changes: workspaceChanges,
+		isRuntimeAvailable,
+		refresh,
+		preview,
+		previewError,
+		refreshPreview,
+	} = useRuntimeWorkspaceChanges(
 		selection.card.id,
 		currentProjectId,
 		selection.card.baseRef,
@@ -616,12 +650,25 @@ export function CardDetailView({
 		lastTurnViewKey,
 		true,
 		changesViewVisible,
+		{ offset: changesPageOffset, selectedPath, previewVisible: !isMobile || mobileTab === "diff" },
 	);
 	const runtimeFiles = workspaceChanges?.files ?? null;
 	const isWorkspaceChangesPending = isRuntimeAvailable && workspaceChanges === null;
 	const hasNoWorkspaceFileChanges =
 		isRuntimeAvailable && workspaceChanges !== null && runtimeFiles !== null && runtimeFiles.length === 0;
-	const emptyDiffTitle = diffMode === "last_turn" ? "No changes since last turn" : "No working changes";
+	const emptyDiffTitle = diffMode === "last_turn" ? "No changes since last turn" : "No task changes";
+	const changesPage = workspaceChanges?.page;
+	const previewFiles = changesPage ? (preview ? [preview] : null) : runtimeFiles;
+	const previewMessage = changesPage
+		? !selectedPath
+			? "Select a changed file to see its diff."
+			: previewError
+				? "Could not load this file’s diff."
+				: preview
+					? null
+					: "Loading file diff…"
+		: null;
+	const diffViewerFiles = isRuntimeAvailable ? previewFiles : null;
 	const taskCardsPanelPercent = `${(taskCardsPanelRatio * 100).toFixed(1)}%`;
 	const detailContentPanelPercent = `${((1 - taskCardsPanelRatio) * 100).toFixed(1)}%`;
 	const agentPanelPercent = `${(agentPanelRatio * 100).toFixed(1)}%`;
@@ -720,14 +767,16 @@ export function CardDetailView({
 		if (selectedPath && availablePaths.includes(selectedPath)) {
 			return;
 		}
-		setSelectedPath(availablePaths[0] ?? null);
-	}, [availablePaths, selectedPath]);
+		setSelectedPath(changesPage ? null : (availablePaths[0] ?? null));
+	}, [availablePaths, changesPage, selectedPath]);
 
 	// PRLINK-10: switching tasks or workspaces resets the detail view to
 	// "All Changes" + the changes view, and mobile back to the Chat tab, so a
 	// task's remembered diff mode never leaks into the next task.
 	useEffect(() => {
 		setDiffComments(new Map());
+		setChangesPageOffset(0);
+		setSelectedPath(null);
 		setDiffMode("working_copy");
 		setDetailView("changes");
 		setMobileTab("chat");
@@ -741,6 +790,8 @@ export function CardDetailView({
 			setDetailView("pull_requests");
 			return;
 		}
+		setChangesPageOffset(0);
+		setSelectedPath(null);
 		setDiffMode(next);
 		setDetailView("changes");
 	}, []);
@@ -948,13 +999,20 @@ export function CardDetailView({
 										visible={prViewVisible}
 										mobile={isMobile}
 									/>
+								) : !isRuntimeAvailable ? (
+									<WorkspaceChangesMessage text="Could not load task changes." retry={refresh} />
 								) : isWorkspaceChangesPending ? (
 									<WorkspaceChangesLoadingPanel panelFlex="1 1 0" />
 								) : hasNoWorkspaceFileChanges ? (
 									<WorkspaceChangesEmptyPanel title={emptyDiffTitle} />
+								) : previewMessage ? (
+									<WorkspaceChangesMessage
+										text={previewMessage}
+										retry={previewError ? refreshPreview : undefined}
+									/>
 								) : (
 									<DiffViewerPanel
-										workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
+										workspaceFiles={diffViewerFiles}
 										selectedPath={selectedPath}
 										onSelectedPathChange={setSelectedPath}
 										viewMode="unified"
@@ -975,18 +1033,28 @@ export function CardDetailView({
 							className="min-h-0 min-w-0 flex-1 flex-col"
 							style={{ display: mobileTab === "files" ? "flex" : "none" }}
 						>
-							<FileTreePanel
-								workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
-								selectedPath={selectedPath}
-								onSelectPath={(path: string) => {
-									// Return the Diff tab to the changes view: a file
-									// selection is about the diff, not the PRs view.
-									setDetailView("changes");
-									setSelectedPath(path);
-									setMobileTab("diff");
-								}}
-								panelFlex="1 1 0"
-							/>
+							{!isRuntimeAvailable ? (
+								<WorkspaceChangesMessage text="Could not load task changes." retry={refresh} />
+							) : isWorkspaceChangesPending ? (
+								<WorkspaceChangesMessage text="Loading changed files…" />
+							) : hasNoWorkspaceFileChanges ? (
+								<WorkspaceChangesEmptyPanel title={emptyDiffTitle} />
+							) : (
+								<FileTreePanel
+									workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
+									selectedPath={selectedPath}
+									onSelectPath={(path: string) => {
+										// Return the Diff tab to the changes view: a file
+										// selection is about the diff, not the PRs view.
+										setDetailView("changes");
+										setSelectedPath(path);
+										setMobileTab("diff");
+									}}
+									page={changesPage}
+									onPageChange={changeChangesPage}
+									panelFlex="1 1 0"
+								/>
+							)}
 						</div>
 					</div>
 					{/* Terminal panel — bottom overlay */}
@@ -1109,6 +1177,8 @@ export function CardDetailView({
 											visible={prViewVisible}
 											mobile={isMobile}
 										/>
+									) : !isRuntimeAvailable ? (
+										<WorkspaceChangesMessage text="Could not load task changes." retry={refresh} />
 									) : isWorkspaceChangesPending ? (
 										<WorkspaceChangesLoadingPanel panelFlex={detailDiffFileTreePanelFlex} />
 									) : hasNoWorkspaceFileChanges ? (
@@ -1119,24 +1189,31 @@ export function CardDetailView({
 												className="flex min-h-0 min-w-0"
 												style={{ flex: `0 0 ${detailDiffContentPanelPercent}` }}
 											>
-												<DiffViewerPanel
-													workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
-													selectedPath={selectedPath}
-													onSelectedPathChange={setSelectedPath}
-													viewMode={isDiffExpanded ? "split" : "unified"}
-													onAddToTerminal={
-														onAddReviewComments || showClineAgentChatPanel
-															? handleAddDiffComments
-															: undefined
-													}
-													onSendToTerminal={
-														onSendReviewComments || showClineAgentChatPanel
-															? handleSendDiffComments
-															: undefined
-													}
-													comments={diffComments}
-													onCommentsChange={setDiffComments}
-												/>
+												{previewMessage ? (
+													<WorkspaceChangesMessage
+														text={previewMessage}
+														retry={previewError ? refreshPreview : undefined}
+													/>
+												) : (
+													<DiffViewerPanel
+														workspaceFiles={diffViewerFiles}
+														selectedPath={selectedPath}
+														onSelectedPathChange={setSelectedPath}
+														viewMode={isDiffExpanded ? "split" : "unified"}
+														onAddToTerminal={
+															onAddReviewComments || showClineAgentChatPanel
+																? handleAddDiffComments
+																: undefined
+														}
+														onSendToTerminal={
+															onSendReviewComments || showClineAgentChatPanel
+																? handleSendDiffComments
+																: undefined
+														}
+														comments={diffComments}
+														onCommentsChange={setDiffComments}
+													/>
+												)}
 											</div>
 											<ResizeHandle
 												orientation="vertical"
@@ -1152,6 +1229,8 @@ export function CardDetailView({
 													workspaceFiles={isRuntimeAvailable ? runtimeFiles : null}
 													selectedPath={selectedPath}
 													onSelectPath={setSelectedPath}
+													page={changesPage}
+													onPageChange={changeChangesPage}
 													panelFlex="1 1 0"
 												/>
 											</div>

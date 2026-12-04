@@ -1268,7 +1268,7 @@ describe("CardDetailView", () => {
 		// A visible changes view schedules the initial read and the poll.
 		const call = lastDiffHookCall();
 		expect(call[3]).toBe("working_copy");
-		expect(call[5]).toBe(1_000);
+		expect(call[5]).toBe(4_000);
 		expect(call[8]).toBe(true);
 	});
 

@@ -26,6 +26,7 @@ interface FileDiffGroup {
 	entries: Array<{
 		id: string;
 		isBinary: boolean;
+		previewUnavailable?: RuntimeWorkspaceFileChange["previewUnavailable"];
 		oldText: string | null;
 		newText: string;
 	}>;
@@ -533,7 +534,8 @@ export function DiffViewerPanel({
 		return (workspaceFiles ?? []).map((file, index) => ({
 			id: `workspace-${file.path}-${index}`,
 			path: file.path,
-			isBinary: isBinaryFilePath(file.path),
+			isBinary: file.previewUnavailable === "binary" || isBinaryFilePath(file.path),
+			previewUnavailable: file.previewUnavailable,
 			oldText: file.oldText,
 			newText: file.newText ?? "",
 			additions: file.additions,
@@ -562,6 +564,7 @@ export function DiffViewerPanel({
 			group.entries.push({
 				id: entry.id,
 				isBinary: entry.isBinary,
+				previewUnavailable: entry.previewUnavailable,
 				oldText: entry.oldText,
 				newText: entry.newText,
 			});
@@ -889,7 +892,13 @@ export function DiffViewerPanel({
 										>
 											{group.entries.map((entry) => (
 												<div key={entry.id} className="kb-diff-entry">
-													{entry.isBinary ? null : viewMode === "split" ? (
+													{entry.previewUnavailable && entry.previewUnavailable !== "binary" ? (
+														<p className="p-3 text-sm text-text-secondary">
+															{entry.previewUnavailable === "too_large"
+																? "This diff is too large to preview."
+																: "A preview is unavailable for this file."}
+														</p>
+													) : entry.isBinary ? null : viewMode === "split" ? (
 														<SplitDiff
 															path={group.path}
 															oldText={entry.oldText}

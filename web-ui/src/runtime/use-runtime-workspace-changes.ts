@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef } from "react";
 
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import type { RuntimeWorkspaceChangesMode, RuntimeWorkspaceChangesResponse } from "@/runtime/types";
+import type {
+	RuntimeWorkspaceChangesMode,
+	RuntimeWorkspaceChangesResponse,
+	RuntimeWorkspaceFileChange,
+} from "@/runtime/types";
 import { useTrpcQuery } from "@/runtime/use-trpc-query";
 
 export interface UseRuntimeWorkspaceChangesResult {
@@ -9,6 +13,9 @@ export interface UseRuntimeWorkspaceChangesResult {
 	isLoading: boolean;
 	isRuntimeAvailable: boolean;
 	refresh: () => Promise<void>;
+	preview: RuntimeWorkspaceFileChange | null;
+	previewError: boolean;
+	refreshPreview: () => Promise<unknown>;
 }
 
 export function useRuntimeWorkspaceChanges(
@@ -25,32 +32,71 @@ export function useRuntimeWorkspaceChanges(
 	// poll interval. Setting pollIntervalMs to null alone is not sufficient.
 	// In-flight reads are invalidated by useTrpcQuery when the gate turns off.
 	enabled = true,
+	page?: { offset: number; selectedPath: string | null; previewVisible: boolean },
 ): UseRuntimeWorkspaceChangesResult {
 	const hasWorkspaceScope = taskId !== null && workspaceId !== null && baseRef !== null;
 	// PRLINK-10: the changes view is only active when scoped AND visible;
 	// every read below is gated on this, not just the poll interval.
 	const isChangesViewActive = hasWorkspaceScope && enabled;
 	const normalizedViewKey = viewKey ?? "__default__";
-	const requestKey = `${workspaceId ?? "__none__"}:${taskId ?? "__none__"}:${baseRef ?? "__none__"}:${mode}:${normalizedViewKey}`;
+	const pageOffset = page?.offset;
+	const requestKey = `${workspaceId ?? "__none__"}:${taskId ?? "__none__"}:${baseRef ?? "__none__"}:${mode}:${normalizedViewKey}:${pageOffset ?? "all"}`;
 	const previousRequestKeyRef = useRef(requestKey);
 	const isRequestTransitioning = hasWorkspaceScope && previousRequestKeyRef.current !== requestKey;
+	const load = useCallback(
+		async (selection?: { pageOffset: number } | { filePath: string }) => {
+			if (!taskId || !workspaceId || !baseRef) {
+				throw new Error("Missing workspace scope.");
+			}
+			const trpcClient = getRuntimeTrpcClient(workspaceId);
+			return await trpcClient.workspace.getChanges.query({
+				taskId,
+				baseRef,
+				mode,
+				...selection,
+			});
+		},
+		[baseRef, mode, taskId, workspaceId],
+	);
+	const inFlight = useRef<{ key: string; promise: Promise<RuntimeWorkspaceChangesResponse> } | null>(null);
 	const queryFn = useCallback(async () => {
-		if (!taskId || !workspaceId || !baseRef) {
-			throw new Error("Missing workspace scope.");
+		if (inFlight.current?.key === requestKey) {
+			return await inFlight.current.promise;
 		}
-		void normalizedViewKey;
-		const trpcClient = getRuntimeTrpcClient(workspaceId);
-		return await trpcClient.workspace.getChanges.query({
-			taskId,
-			baseRef,
-			mode,
-		});
-	}, [baseRef, mode, normalizedViewKey, taskId, workspaceId]);
+		const promise = load(pageOffset === undefined ? undefined : { pageOffset });
+		inFlight.current = { key: requestKey, promise };
+		try {
+			return await promise;
+		} finally {
+			if (inFlight.current?.promise === promise) {
+				inFlight.current = null;
+			}
+		}
+	}, [load, pageOffset, requestKey]);
 	const { refetch, setData, data, isError } = useTrpcQuery<RuntimeWorkspaceChangesResponse>({
 		enabled: isChangesViewActive,
 		queryFn,
 		noLoading: true,
 	});
+
+	const path = page?.selectedPath;
+	const previewEnabled = isChangesViewActive && Boolean(page?.previewVisible && path && data?.page);
+	const previewKey = JSON.stringify([requestKey, path, stateVersion]);
+	const queryPreview = useCallback(async () => {
+		if (!path) {
+			throw new Error("Missing selected file.");
+		}
+		const result = await load({ filePath: path });
+		return { key: previewKey, file: result.files[0] ?? null };
+	}, [load, path, previewKey]);
+	const previewQuery = useTrpcQuery({ enabled: previewEnabled, queryFn: queryPreview });
+	const previewState = {
+		preview: previewEnabled && previewQuery.data?.key === previewKey ? previewQuery.data.file : null,
+		previewError:
+			previewEnabled &&
+			(previewQuery.isError || (previewQuery.data?.key === previewKey && previewQuery.data.file === null)),
+		refreshPreview: previewQuery.refetch,
+	};
 
 	const refresh = useCallback(async () => {
 		if (!isChangesViewActive) {
@@ -100,12 +146,25 @@ export function useRuntimeWorkspaceChanges(
 		};
 	}, [refetch, isChangesViewActive, pollIntervalMs]);
 
+	useEffect(() => {
+		if (!previewEnabled || pollIntervalMs == null) {
+			return;
+		}
+		const interval = window.setInterval(() => {
+			if (!previewQuery.isLoading) {
+				void previewQuery.refetch();
+			}
+		}, pollIntervalMs);
+		return () => window.clearInterval(interval);
+	}, [pollIntervalMs, previewEnabled, previewQuery.isLoading, previewQuery.refetch]);
+
 	if (!taskId) {
 		return {
 			changes: null,
 			isLoading: false,
 			isRuntimeAvailable: true,
 			refresh,
+			...previewState,
 		};
 	}
 
@@ -115,6 +174,7 @@ export function useRuntimeWorkspaceChanges(
 			isLoading: false,
 			isRuntimeAvailable: false,
 			refresh,
+			...previewState,
 		};
 	}
 
@@ -128,5 +188,6 @@ export function useRuntimeWorkspaceChanges(
 		isLoading: visibleIsLoading,
 		isRuntimeAvailable: visibleIsRuntimeAvailable,
 		refresh,
+		...previewState,
 	};
 }

@@ -1,5 +1,6 @@
-import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { constants } from "node:fs";
+import { open, readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import type {
 	RuntimeWorkspaceChangesResponse,
@@ -494,5 +495,193 @@ export async function getWorkspaceChangesFromRef(input: ChangesFromRefInput): Pr
 		repoRoot,
 		generatedAt: Date.now(),
 		files,
+	};
+}
+
+const CHANGES_PAGE_SIZE = 100;
+const CHANGES_GIT_OPTIONS = { trimStdout: false, timeoutMs: 8_000 };
+const PREVIEW_MAX_BYTES = 128 * 1024;
+const PREVIEW_MAX_LINES = 2_500;
+
+interface TaskChangesPageInput {
+	cwd: string;
+	fromRef: string;
+	toRef?: string;
+	pageOffset?: number;
+	filePath?: string;
+}
+
+function parseNameStatusRecords(output: string): NameStatusEntry[] {
+	const records = output.split("\0");
+	const entries: NameStatusEntry[] = [];
+	for (let index = 0; index < records.length - 1; ) {
+		const status = mapNameStatus(records[index++]);
+		const previousPath = status === "renamed" || status === "copied" ? records[index++] : undefined;
+		entries.push({ status, previousPath, path: records[index++] });
+	}
+	return entries;
+}
+
+function parseNumstatRecords(output: string): Map<string, DiffStat> {
+	const records = output.split("\0");
+	const stats = new Map<string, DiffStat>();
+	for (let index = 0; index < records.length - 1; ) {
+		const record = records[index++];
+		const firstTab = record.indexOf("\t");
+		const secondTab = record.indexOf("\t", firstTab + 1);
+		let path = record.slice(secondTab + 1);
+		if (!path) {
+			// Rename/copy records carry the old and new paths in separate NUL fields.
+			index++;
+			path = records[index++];
+		}
+		stats.set(path, {
+			additions: Number(record.slice(0, firstTab)) || 0,
+			deletions: Number(record.slice(firstTab + 1, secondTab)) || 0,
+		});
+	}
+	return stats;
+}
+
+type PreviewPart = { text: string | null; reason?: RuntimeWorkspaceFileChange["previewUnavailable"] };
+
+function validatePreview(text: string): PreviewPart {
+	if (text.includes("\0")) {
+		return { text: null, reason: "binary" };
+	}
+	if (
+		Buffer.byteLength(text) > PREVIEW_MAX_BYTES ||
+		text.split("\n", PREVIEW_MAX_LINES + 1).length > PREVIEW_MAX_LINES
+	) {
+		return { text: null, reason: "too_large" };
+	}
+	return { text };
+}
+
+async function readBlobPreview(cwd: string, ref: string, path: string): Promise<PreviewPart> {
+	const object = `${ref}:${path}`;
+	try {
+		const size = Number(await getGitStdout(["cat-file", "-s", object], cwd, CHANGES_GIT_OPTIONS));
+		if (size > PREVIEW_MAX_BYTES) {
+			return { text: null, reason: "too_large" };
+		}
+		return validatePreview(await getGitStdout(["cat-file", "blob", object], cwd, CHANGES_GIT_OPTIONS));
+	} catch {
+		return { text: null, reason: "unavailable" };
+	}
+}
+
+async function readWorktreePreview(cwd: string, path: string): Promise<PreviewPart> {
+	try {
+		const root = await realpath(cwd);
+		const target = join(root, path);
+		const resolved = await realpath(target);
+		const within = relative(root, resolved);
+		// A task can create symlinks. A review read must stay within its worktree.
+		if (resolved !== target || !within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
+			return { text: null, reason: "unavailable" };
+		}
+		const file = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const info = await file.stat();
+			if (!info.isFile()) {
+				return { text: null, reason: "unavailable" };
+			}
+			if (info.size > PREVIEW_MAX_BYTES) {
+				return { text: null, reason: "too_large" };
+			}
+			const buffer = Buffer.alloc(PREVIEW_MAX_BYTES + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			if (length > PREVIEW_MAX_BYTES) {
+				return { text: null, reason: "too_large" };
+			}
+			return validatePreview(buffer.toString("utf8", 0, length));
+		} finally {
+			await file.close();
+		}
+	} catch {
+		return { text: null, reason: "unavailable" };
+	}
+}
+
+async function buildPreview(
+	input: TaskChangesPageInput,
+	entry: RuntimeWorkspaceFileChange,
+): Promise<RuntimeWorkspaceFileChange> {
+	const [old, next]: [PreviewPart, PreviewPart] = await Promise.all([
+		entry.status === "added" || entry.status === "untracked"
+			? { text: null }
+			: readBlobPreview(input.cwd, input.fromRef, entry.previousPath ?? entry.path),
+		entry.status === "deleted"
+			? { text: null }
+			: input.toRef
+				? readBlobPreview(input.cwd, input.toRef, entry.path)
+				: readWorktreePreview(input.cwd, entry.path),
+	]);
+	const reason = old.reason ?? next.reason;
+	return {
+		...entry,
+		oldText: reason ? null : old.text,
+		newText: reason ? null : next.text,
+		additions:
+			entry.status === "untracked" && next.text ? next.text.replace(/\n$/, "").split("\n").length : entry.additions,
+		previewUnavailable: reason,
+	};
+}
+
+export async function getTaskChangesPage(input: TaskChangesPageInput): Promise<RuntimeWorkspaceChangesResponse> {
+	const { cwd, fromRef, toRef, filePath } = input;
+	const refs = toRef ? [fromRef, toRef] : [fromRef];
+	const diff = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "-z"];
+	const [names, numstat, untracked] = await Promise.all([
+		getGitStdout([...diff, "--name-status", ...refs, "--"], cwd, CHANGES_GIT_OPTIONS),
+		filePath === undefined ? getGitStdout([...diff, "--numstat", ...refs, "--"], cwd, CHANGES_GIT_OPTIONS) : "",
+		toRef ? "" : getGitStdout(["ls-files", "-z", "--others", "--exclude-standard"], cwd, CHANGES_GIT_OPTIONS),
+	]);
+	const entries = new Map(parseNameStatusRecords(names).map((entry) => [entry.path, entry]));
+	for (const path of untracked.split("\0")) {
+		if (path && !entries.has(path)) {
+			entries.set(path, { path, status: "untracked" });
+		}
+	}
+	const stats = parseNumstatRecords(numstat);
+	const selected = filePath === undefined ? undefined : entries.get(filePath);
+	if (selected && selected.status !== "untracked") {
+		const pathspecs = selected.previousPath ? [selected.previousPath, selected.path] : [selected.path];
+		const output = await getGitStdout(
+			["--literal-pathspecs", ...diff, "--numstat", ...refs, "--", ...pathspecs],
+			cwd,
+			CHANGES_GIT_OPTIONS,
+		);
+		const selectedStats = parseNumstatRecords(output).get(selected.path);
+		if (selectedStats) {
+			stats.set(selected.path, selectedStats);
+		}
+	}
+	const metadata = (entry: NameStatusEntry): RuntimeWorkspaceFileChange => ({
+		...entry,
+		additions: stats.get(entry.path)?.additions ?? 0,
+		deletions: stats.get(entry.path)?.deletions ?? 0,
+		oldText: null,
+		newText: null,
+	});
+	const result = { repoRoot: cwd, generatedAt: Date.now() };
+	if (filePath !== undefined) {
+		return { ...result, files: selected ? [await buildPreview(input, metadata(selected))] : [] };
+	}
+
+	const total = entries.size;
+	const lastOffset = Math.max(0, Math.ceil(total / CHANGES_PAGE_SIZE) - 1) * CHANGES_PAGE_SIZE;
+	const offset = Math.min(input.pageOffset ?? 0, lastOffset);
+	const paths = [...entries.values()].sort((a, b) => a.path.localeCompare(b.path) || (a.path < b.path ? -1 : 1));
+	return {
+		...result,
+		files: paths.slice(offset, offset + CHANGES_PAGE_SIZE).map(metadata),
+		page: { offset, size: CHANGES_PAGE_SIZE, total },
 	};
 }

@@ -1,5 +1,6 @@
 import { FileText, Folder, FolderOpen } from "lucide-react";
 import { useMemo } from "react";
+import { Button } from "@/components/ui/button";
 import type { RuntimeWorkspaceFileChange } from "@/runtime/types";
 import { buildFileTree, type FileTreeNode } from "@/utils/file-tree";
 
@@ -72,18 +73,22 @@ export function FileTreePanel({
 	selectedPath,
 	onSelectPath,
 	panelFlex,
+	page,
+	onPageChange,
 }: {
 	workspaceFiles: RuntimeWorkspaceFileChange[] | null;
 	selectedPath: string | null;
 	onSelectPath: (path: string) => void;
 	panelFlex?: string;
+	page?: { offset: number; size: number; total: number };
+	onPageChange?: (offset: number) => void;
 }): React.ReactElement {
 	const referencedPaths = useMemo(() => {
 		return workspaceFiles?.map((file) => file.path) ?? [];
 	}, [workspaceFiles]);
 	const tree = useMemo(() => buildFileTree(referencedPaths), [referencedPaths]);
 	const diffStatsByPath = useMemo(() => {
-		const stats: Record<string, FileDiffStats> = {};
+		const stats: Record<string, FileDiffStats> = Object.create(null);
 		for (const file of workspaceFiles ?? []) {
 			stats[file.path] = {
 				added: file.additions,
@@ -126,6 +131,23 @@ export function FileTreePanel({
 					</div>
 				)}
 			</div>
+			{page && page.total > page.size && onPageChange ? (
+				<div className="flex flex-wrap items-center justify-between gap-1 border-t border-divider p-2">
+					<Button size="sm" disabled={page.offset === 0} onClick={() => onPageChange(page.offset - page.size)}>
+						Previous
+					</Button>
+					<span className="text-xs text-text-secondary">
+						{page.offset + 1}–{Math.min(page.offset + page.size, page.total)} of {page.total}
+					</span>
+					<Button
+						size="sm"
+						disabled={page.offset + page.size >= page.total}
+						onClick={() => onPageChange(page.offset + page.size)}
+					>
+						Next
+					</Button>
+				</div>
+			) : null}
 		</div>
 	);
 }
