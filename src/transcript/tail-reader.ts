@@ -66,8 +66,17 @@ export async function readTailLines(input: ReadTailLinesInput): Promise<TailLine
 		const chunks: Buffer[] = [];
 		let reachedStart = false;
 		while (bytesRead < maxBytes) {
-			const size = Math.min(CHUNK_BYTES, maxBytes - bytesRead);
-			const offset = Math.max(0, info.size - bytesRead - size);
+			// Clamped by the bytes of the file that are not covered yet: without that
+			// third term the final pass clamps its offset to 0 and re-reads bytes the
+			// previous pass already stored, so the joined text repeats every record in
+			// the overlap and glues two partial lines together at the join point.
+			// Duplicated records mean duplicated entry ids downstream.
+			const size = Math.min(CHUNK_BYTES, maxBytes - bytesRead, info.size - bytesRead);
+			if (size <= 0) {
+				reachedStart = true;
+				break;
+			}
+			const offset = info.size - bytesRead - size;
 			const buffer = Buffer.alloc(size);
 			const { bytesRead: read } = await handle.read(buffer, 0, size, offset);
 			// Buffers are joined before decoding so a chunk boundary in the middle

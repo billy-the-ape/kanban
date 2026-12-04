@@ -344,6 +344,116 @@ describe("useTaskTranscript", () => {
 		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-b" });
 	});
 
+	it("lands the older page a reader asked for while a poll fires", async () => {
+		let releaseOlder: (value: RuntimeTaskTranscriptResponse) => void = () => undefined;
+		const olderPromise = new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+			releaseOlder = resolve;
+		});
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e5"), entry("e6")], hasOlder: true }))
+			.mockImplementation((input: { before?: string }) =>
+				input.before ? olderPromise : Promise.resolve(page({ entries: [entry("e7", "polled newer")] })),
+			);
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e5", "e6"]));
+
+		let olderApplied: boolean | null = null;
+		let pending: Promise<void> = Promise.resolve();
+		await act(async () => {
+			pending = Promise.resolve(controls.current?.loadOlder()).then((applied) => {
+				olderApplied = applied ?? false;
+			});
+			await Promise.resolve();
+		});
+
+		// A poll that fires mid-read is skipped rather than racing it, because its
+		// response would otherwise be the one the shared counter kept.
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+		expect(transcriptQueryMock.mock.calls.some((call) => (call[0] as { after?: string }).after !== undefined)).toBe(
+			false,
+		);
+
+		releaseOlder(page({ entries: [entry("e3"), entry("e4")], hasOlder: true }));
+		await act(async () => {
+			await pending;
+		});
+
+		expect(olderApplied).toBe(true);
+		expect(read().ids).toEqual(["e3", "e4", "e5", "e6"]);
+	});
+
+	it("does not discard an older page because a poll started first", async () => {
+		let releaseOlder: (value: RuntimeTaskTranscriptResponse) => void = () => undefined;
+		let releaseLive: (value: RuntimeTaskTranscriptResponse) => void = () => undefined;
+		const olderPromise = new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+			releaseOlder = resolve;
+		});
+		const livePromise = new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+			releaseLive = resolve;
+		});
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e5"), entry("e6")], hasOlder: true }))
+			.mockImplementation((input: { before?: string; after?: string }) => {
+				if (input.after) {
+					return livePromise;
+				}
+				return olderPromise;
+			});
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e5", "e6"]));
+
+		let olderApplied: boolean | null = null;
+		let olderCall: Promise<void> = Promise.resolve();
+		await act(async () => {
+			// The poll goes out first, then the reader presses Load older.
+			void controls.current?.refresh();
+			await Promise.resolve();
+			olderCall = Promise.resolve(controls.current?.loadOlder()).then((applied) => {
+				olderApplied = applied ?? false;
+			});
+			await Promise.resolve();
+		});
+
+		releaseOlder(page({ entries: [entry("e3"), entry("e4")], hasOlder: false }));
+		await act(async () => {
+			await olderCall;
+		});
+
+		// Two kinds of read, two lanes: the later one cannot invalidate the earlier.
+		expect(olderApplied).toBe(true);
+		expect(read().ids).toEqual(["e3", "e4", "e5", "e6"]);
+
+		releaseLive(page({ entries: [entry("e7", "polled newer")] }));
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(read().ids).toContain("e7");
+	});
+
+	it("keeps the live-edge flag when older history is loaded", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e5"), entry("e6")], hasOlder: true, hasNewer: false }))
+			.mockResolvedValueOnce(page({ entries: [entry("e3"), entry("e4")], hasOlder: true, hasNewer: true }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e5", "e6"]));
+		expect(read().hasNewer).toBe(false);
+
+		await act(async () => {
+			await controls.current?.loadOlder();
+		});
+
+		// An older page reports newer activity past it, which says nothing about a
+		// reader who is already at the live end, and on an idle card no poll is
+		// coming to correct it.
+		expect(read().ids).toEqual(["e3", "e4", "e5", "e6"]);
+		expect(read().hasNewer).toBe(false);
+	});
+
 	it("surfaces the fallback reason so the panel can offer the terminal", async () => {
 		transcriptQueryMock.mockResolvedValue(
 			page({ entries: [], unsupported: "agent", message: "claude does not expose a structured history to Kanban." }),

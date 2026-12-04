@@ -66,7 +66,8 @@ export interface UseTaskTranscriptResult {
 	message: string | null;
 	error: string | null;
 	turn: RuntimeTaskTranscriptResponse["turn"];
-	loadOlder: () => Promise<void>;
+	/** Walks one page of older activity. Resolves true when it landed. */
+	loadOlder: () => Promise<boolean>;
 	jumpToLatest: () => Promise<void>;
 	refresh: () => Promise<void>;
 }
@@ -124,6 +125,15 @@ function isOpenToolEntry(entry: RuntimeTranscriptEntry): boolean {
 	return entry.kind === "tool" && entry.toolStatus === "running";
 }
 
+/**
+ * Which read a response belongs to. Invalidation is per kind on purpose: one
+ * shared request counter let a 2.5-second live poll invalidate the older page the
+ * reader had just asked for, so their click silently did nothing - and on a
+ * slower read (an OpenCode export spawn) every page was invalidated by the next
+ * poll before it landed.
+ */
+type TranscriptReadKind = "tail" | "older" | "live";
+
 export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscriptResult {
 	const { taskId, workspaceId, enabled, pollIntervalMs, turnKey } = input;
 	const [entries, setEntries] = useState<RuntimeTranscriptEntry[]>([]);
@@ -135,8 +145,12 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	const scopeKey = `${workspaceId ?? "__none__"}:${taskId ?? "__none__"}`;
 	const scopeKeyRef = useRef<string | null>(null);
 	const loadedScopeRef = useRef<string | null>(null);
-	// A late response from a task the reader left must not land on this one.
-	const requestIdRef = useRef(0);
+	// A response that belongs to a superseded request must not be applied. Only a
+	// task or workspace switch invalidates across kinds.
+	const requestTokenRef = useRef({ tail: 0, older: 0, live: 0 });
+	// What a render-time flag cannot answer: whether a read the reader started is
+	// still in flight when the next poll fires.
+	const busyRef = useRef({ tail: false, older: false, live: false });
 	const isMountedRef = useRef(true);
 
 	useEffect(() => {
@@ -146,55 +160,70 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		};
 	}, []);
 
-	const isStale = useCallback((requestId: number, requestedScope: string) => {
-		return !isMountedRef.current || requestIdRef.current !== requestId || scopeKeyRef.current !== requestedScope;
+	const isStale = useCallback((kind: TranscriptReadKind, token: number, requestedScope: string) => {
+		return !isMountedRef.current || requestTokenRef.current[kind] !== token || scopeKeyRef.current !== requestedScope;
 	}, []);
 
 	const read = useCallback(
-		async (cursor: {
-			before?: string | null;
-			after?: string | null;
-			limit?: number;
-		}): Promise<RuntimeTaskTranscriptResponse | null> => {
+		async (
+			cursor: {
+				before?: string | null;
+				after?: string | null;
+				limit?: number;
+			},
+			kind: TranscriptReadKind,
+		): Promise<RuntimeTaskTranscriptResponse | null> => {
 			if (!taskId || !workspaceId || !enabled) {
 				return null;
 			}
 			const requestedScope = scopeKey;
-			const requestId = requestIdRef.current + 1;
-			requestIdRef.current = requestId;
+			const requestId = requestTokenRef.current[kind] + 1;
+			requestTokenRef.current[kind] = requestId;
 			const client = getRuntimeTrpcClient(workspaceId);
 			const response = await client.runtime.taskTranscript.query({ taskId, ...cursor });
-			return isStale(requestId, requestedScope) ? null : response;
+			return isStale(kind, requestId, requestedScope) ? null : response;
 		},
 		[enabled, isStale, scopeKey, taskId, workspaceId],
 	);
 
 	const loadNewest = useCallback(async (): Promise<boolean> => {
-		const response = await read({});
-		if (!response) {
+		if (busyRef.current.tail) {
 			return false;
 		}
-		setEntries(response.entries);
-		setMeta(toMeta(response));
-		setError(response.error ?? null);
-		return true;
+		busyRef.current.tail = true;
+		try {
+			const response = await read({}, "tail");
+			if (!response) {
+				return false;
+			}
+			setEntries(response.entries);
+			setMeta(toMeta(response));
+			setError(response.error ?? null);
+			return true;
+		} finally {
+			busyRef.current.tail = false;
+		}
 	}, [read]);
 
-	const loadOlder = useCallback(async (): Promise<void> => {
-		if (isLoadingOlder || !enabled) {
-			return;
+	const loadOlder = useCallback(async (): Promise<boolean> => {
+		if (isLoadingOlder || busyRef.current.older || !enabled) {
+			return false;
 		}
 		// The displayed edge, so a page trimmed by the client limit is simply
 		// where reading continues from rather than a cursor nobody can resolve.
 		const before = entries[0]?.id ?? meta?.prevCursor ?? null;
 		if (!before) {
-			return;
+			return false;
 		}
 		setIsLoadingOlder(true);
+		busyRef.current.older = true;
 		try {
-			const response = await read({ before });
+			const response = await read({ before }, "older");
 			if (!response) {
-				return;
+				// Superseded by a task switch or a jump, so nothing was prepended -
+				// the caller has to know, because it already staked the scroll
+				// position on a page that is never coming.
+				return false;
 			}
 			setEntries((current) => mergeTranscriptEntries(current, response.entries, "above").entries);
 			setMeta((current) =>
@@ -205,16 +234,23 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 							// outside what Kanban reads: stop here and say so.
 							hasOlder: response.cursorUnresolved ? false : response.hasOlder,
 							nextCursor: current.nextCursor,
+							// An older page always reports newer activity past it, which is
+							// true of the server and irrelevant to a reader who is already at
+							// the live end: only the live edge may clear this flag.
+							hasNewer: current.hasNewer,
 							turn: response.turn ?? current.turn,
 						}
 					: toMeta(response),
 			);
 			setError(response.error ?? null);
+			return true;
 		} catch (loadError) {
 			if (isMountedRef.current) {
 				setError(loadError instanceof Error ? loadError.message : String(loadError));
 			}
+			return false;
 		} finally {
+			busyRef.current.older = false;
 			if (isMountedRef.current) {
 				setIsLoadingOlder(false);
 			}
@@ -248,6 +284,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			cursorRequested === null
 				? { limit: TRANSCRIPT_LIVE_PAGE_ENTRIES }
 				: { after: cursorRequested, limit: TRANSCRIPT_LIVE_PAGE_ENTRIES },
+			"live",
 		);
 		if (!response) {
 			return;
@@ -270,10 +307,12 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	}, [entries, loadNewest, read]);
 
 	const refresh = useCallback(async (): Promise<void> => {
-		if (isLoading) {
+		// Live catch-up never displaces a read the reader started.
+		if (isLoading || busyRef.current.older || busyRef.current.tail || busyRef.current.live) {
 			return;
 		}
 		setIsRefreshing(true);
+		busyRef.current.live = true;
 		try {
 			await followLive();
 		} catch (refreshError) {
@@ -281,6 +320,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
 			}
 		} finally {
+			busyRef.current.live = false;
 			if (isMountedRef.current) {
 				setIsRefreshing(false);
 			}
@@ -288,9 +328,13 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	}, [followLive, isLoading]);
 
 	const jumpToLatest = useCallback(async (): Promise<void> => {
-		if (isLoading) {
+		if (isLoading || busyRef.current.tail) {
 			return;
 		}
+		// A jump belongs to the live end: an older page still on its way and a live
+		// catch-up from before the press both describe where the reader was.
+		requestTokenRef.current.older += 1;
+		requestTokenRef.current.live += 1;
 		setIsRefreshing(true);
 		try {
 			await loadNewest();
@@ -311,7 +355,9 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		if (scopeKeyRef.current !== scopeKey) {
 			scopeKeyRef.current = scopeKey;
 			loadedScopeRef.current = null;
-			requestIdRef.current += 1;
+			requestTokenRef.current.tail += 1;
+			requestTokenRef.current.older += 1;
+			requestTokenRef.current.live += 1;
 			setEntries([]);
 			setMeta(null);
 			setError(null);
@@ -352,7 +398,9 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 
 	useInterval(
 		() => {
-			if (!enabled || isLoading) {
+			// The reader's own reads win the lane: a poll that fired while an older
+			// page or a jump was in flight is dropped rather than racing it.
+			if (!enabled || isLoading || busyRef.current.older || busyRef.current.tail || busyRef.current.live) {
 				return;
 			}
 			void refresh();

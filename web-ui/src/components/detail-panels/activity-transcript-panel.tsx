@@ -181,7 +181,16 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 			pendingPrependRef.current = { scrollHeight: container.scrollHeight, scrollTop: container.scrollTop };
 			isFollowingRef.current = false;
 		}
-		await transcript.loadOlder();
+		const applied = await transcript.loadOlder();
+		if (!applied) {
+			// Nothing was prepended, so the staked scroll position must not survive to
+			// some later layout pass, and the reader is still where they were.
+			pendingPrependRef.current = null;
+			if (container) {
+				isFollowingRef.current = isNearBottom(container);
+				setIsAtLiveEdge(isFollowingRef.current);
+			}
+		}
 	}, [transcript.loadOlder]);
 
 	const handleJumpToLatest = useCallback(async () => {
