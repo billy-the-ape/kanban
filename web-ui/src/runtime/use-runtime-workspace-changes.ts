@@ -81,14 +81,19 @@ export function useRuntimeWorkspaceChanges(
 
 	const path = page?.selectedPath;
 	const previewEnabled = isChangesViewActive && Boolean(page?.previewVisible && path && data?.page);
-	const previewKey = JSON.stringify([requestKey, path, stateVersion]);
+	// A preview is identified by what it shows (scope + selected file), never by the workspace state
+	// version it was read at. `stateVersion` bumps whenever the task's metadata changes, so gating the
+	// returned file on it would blank the diff and unmount the viewer — resetting its scroll and
+	// expanded state — on every bump while an agent works. It stays a dependency of the query below
+	// instead, so a bump just refetches the body behind the file already on screen.
+	const previewKey = JSON.stringify([requestKey, path]);
 	const queryPreview = useCallback(async () => {
 		if (!path) {
 			throw new Error("Missing selected file.");
 		}
 		const result = await load({ filePath: path });
 		return { key: previewKey, file: result.files[0] ?? null };
-	}, [load, path, previewKey]);
+	}, [load, path, previewKey, stateVersion]);
 	const previewQuery = useTrpcQuery({ enabled: previewEnabled, queryFn: queryPreview });
 	const previewState = {
 		preview: previewEnabled && previewQuery.data?.key === previewKey ? previewQuery.data.file : null,

@@ -27,7 +27,7 @@ function createDeferred<T>() {
 	return { promise, resolve, reject };
 }
 
-function createWorkspaceChangesResponse(path: string): RuntimeWorkspaceChangesResponse {
+function createWorkspaceChangesResponse(path: string, newText = "new line\n"): RuntimeWorkspaceChangesResponse {
 	return {
 		repoRoot: "/tmp/project",
 		generatedAt: Date.now(),
@@ -38,10 +38,38 @@ function createWorkspaceChangesResponse(path: string): RuntimeWorkspaceChangesRe
 				additions: 3,
 				deletions: 1,
 				oldText: "old line\n",
-				newText: "new line\n",
+				newText,
 			},
 		],
 	};
+}
+
+/**
+ * Renders only the selected file's preview body, so a test can assert on what the diff panel would
+ * see: the body itself, or nothing at all (which is what unmounts `DiffViewerPanel`).
+ */
+function PreviewHarness({
+	path,
+	offset = 100,
+	stateVersion = 0,
+}: {
+	path: string | null;
+	offset?: number;
+	stateVersion?: number;
+}): React.ReactElement {
+	const result = useRuntimeWorkspaceChanges(
+		"task-a",
+		"project-1",
+		"main",
+		"working_copy",
+		stateVersion,
+		null,
+		null,
+		true,
+		true,
+		{ offset, selectedPath: path, previewVisible: true },
+	);
+	return <div>{result.preview?.newText}</div>;
 }
 
 interface HookSnapshot {
@@ -116,33 +144,14 @@ describe("useRuntimeWorkspaceChanges", () => {
 		getChangesQueryMock.mockImplementation(async ({ filePath }: { filePath?: string }) =>
 			filePath ? file : { ...file, page: { offset: 100, size: 100, total: 150 }, files: [] },
 		);
-		function PaginatedHarness({ path }: { path: string | null }) {
-			const result = useRuntimeWorkspaceChanges(
-				"task-a",
-				"project-1",
-				"main",
-				"working_copy",
-				0,
-				null,
-				null,
-				true,
-				true,
-				{
-					offset: 100,
-					selectedPath: path,
-					previewVisible: true,
-				},
-			);
-			return <div>{result.preview?.newText}</div>;
-		}
-		await act(async () => root.render(<PaginatedHarness path={null} />));
+		await act(async () => root.render(<PreviewHarness path={null} />));
 		expect(getChangesQueryMock).toHaveBeenCalledExactlyOnceWith({
 			taskId: "task-a",
 			baseRef: "main",
 			mode: "working_copy",
 			pageOffset: 100,
 		});
-		await act(async () => root.render(<PaginatedHarness path="selected.ts" />));
+		await act(async () => root.render(<PreviewHarness path="selected.ts" />));
 		expect(getChangesQueryMock).toHaveBeenCalledTimes(2);
 		expect(getChangesQueryMock).toHaveBeenLastCalledWith({
 			taskId: "task-a",
@@ -151,6 +160,58 @@ describe("useRuntimeWorkspaceChanges", () => {
 			filePath: "selected.ts",
 		});
 		expect(container.textContent).toBe("new line\n");
+	});
+
+	it("keeps the loaded file diff mounted while a state-version bump refetches it", async () => {
+		// A task's workspace state version bumps whenever its metadata changes, which is frequent
+		// while an agent works. Each bump must refetch the selected body, but never replace it with
+		// the loading state: that would unmount the diff viewer and reset scroll/expanded state.
+		const firstPreview = createDeferred<RuntimeWorkspaceChangesResponse>();
+		const secondPreview = createDeferred<RuntimeWorkspaceChangesResponse>();
+		// Any further preview read (there should be none here) blocks forever, so the test can only
+		// move on the two responses it controls.
+		const blockedPreview = createDeferred<RuntimeWorkspaceChangesResponse>();
+		let previewCallCount = 0;
+		getChangesQueryMock.mockImplementation(async ({ filePath }: { filePath?: string }) => {
+			if (!filePath) {
+				return {
+					...createWorkspaceChangesResponse(""),
+					page: { offset: 0, size: 100, total: 150 },
+					files: [],
+				};
+			}
+			previewCallCount += 1;
+			if (previewCallCount === 1) {
+				return await firstPreview.promise;
+			}
+			if (previewCallCount === 2) {
+				return await secondPreview.promise;
+			}
+			return await blockedPreview.promise;
+		});
+
+		await act(async () => {
+			root.render(<PreviewHarness path="selected.ts" offset={0} stateVersion={0} />);
+		});
+		await act(async () => {
+			firstPreview.resolve(createWorkspaceChangesResponse("selected.ts"));
+			await firstPreview.promise;
+		});
+		expect(container.textContent).toBe("new line\n");
+		expect(previewCallCount).toBe(1);
+
+		await act(async () => {
+			root.render(<PreviewHarness path="selected.ts" offset={0} stateVersion={1} />);
+		});
+		expect(previewCallCount).toBe(2);
+		expect(container.textContent).toBe("new line\n");
+
+		await act(async () => {
+			secondPreview.resolve(createWorkspaceChangesResponse("selected.ts", "changed line\n"));
+			await secondPreview.promise;
+		});
+		expect(container.textContent).toBe("changed line\n");
+		expect(previewCallCount).toBe(2);
 	});
 
 	it("clears the previous task diff immediately when switching tasks", async () => {

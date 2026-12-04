@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getTaskChangesPage } from "../../../src/workspace/get-workspace-changes";
+import { createGitTestEnv } from "../../utilities/git-env";
 
 describe("task Changes pagination", () => {
 	let cwd: string;
 	let baseline: string;
 
 	function git(...args: string[]): string {
-		return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+		// Fixture git calls must not be routed to the surrounding checkout by hook-exported GIT_* vars.
+		return execFileSync("git", args, { cwd, encoding: "utf8", env: createGitTestEnv() }).trim();
 	}
 
 	beforeEach(async () => {
