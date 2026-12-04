@@ -3,7 +3,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeTaskTranscriptResponse, RuntimeTranscriptEntry } from "@/runtime/types";
-import { mergeTranscriptEntries, useTaskTranscript } from "@/runtime/use-task-transcript";
+import {
+	mergeTranscriptEntries,
+	TRANSCRIPT_CLIENT_ENTRY_LIMIT,
+	useTaskTranscript,
+} from "@/runtime/use-task-transcript";
 
 const transcriptQueryMock = vi.hoisted(() => vi.fn());
 
@@ -140,6 +144,33 @@ describe("mergeTranscriptEntries", () => {
 	it("prepends older pages and keeps the order", () => {
 		const merged = mergeTranscriptEntries([entry("c")], [entry("a"), entry("b")], "above");
 		expect(merged.entries.map((item) => item.id)).toEqual(["a", "b", "c"]);
+	});
+
+	it("takes only the part of an older page that fits in the window", () => {
+		const existing = Array.from({ length: TRANSCRIPT_CLIENT_ENTRY_LIMIT - 10 }, (_, index) => entry(`e${index}`));
+		const incoming = Array.from({ length: 40 }, (_, index) => entry(`older-${index}`));
+
+		const merged = mergeTranscriptEntries(existing, incoming, "above");
+
+		// Only the newest 10 of the older page fit, and the window says it is full
+		// rather than pretending there is nothing older.
+		expect(merged.entries.length).toBe(TRANSCRIPT_CLIENT_ENTRY_LIMIT);
+		expect(merged.entries[0]?.id).toBe("older-30");
+		expect(merged.added).toBe(10);
+		expect(merged.blocked).toBe(true);
+	});
+
+	it("refuses to page once the window is full instead of dropping the page it added", () => {
+		const existing = Array.from({ length: TRANSCRIPT_CLIENT_ENTRY_LIMIT }, (_, index) => entry(`e${index}`));
+		const incoming = Array.from({ length: 40 }, (_, index) => entry(`older-${index}`));
+
+		const merged = mergeTranscriptEntries(existing, incoming, "above");
+
+		// Trimming the front here would slice back off the page just prepended, so
+		// entries[0] never moves and every click refetches the same page.
+		expect(merged.entries.map((item) => item.id)).toEqual(existing.map((item) => item.id));
+		expect(merged.added).toBe(0);
+		expect(merged.blocked).toBe(true);
 	});
 });
 
@@ -452,6 +483,65 @@ describe("useTaskTranscript", () => {
 		// coming to correct it.
 		expect(read().ids).toEqual(["e3", "e4", "e5", "e6"]);
 		expect(read().hasNewer).toBe(false);
+	});
+
+	it("stops paging once the window is full and says why", async () => {
+		const window = Array.from({ length: TRANSCRIPT_CLIENT_ENTRY_LIMIT }, (_, index) => entry(`e${index}`));
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: window, hasOlder: true }))
+			.mockResolvedValue(
+				page({ entries: Array.from({ length: 40 }, (_, index) => entry(`older-${index}`)), hasOlder: true }),
+			);
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids.length).toBe(TRANSCRIPT_CLIENT_ENTRY_LIMIT));
+		const oldest = read().ids[0];
+
+		let applied: boolean | null = null;
+		await act(async () => {
+			applied = (await controls.current?.loadOlder()) ?? null;
+		});
+
+		expect(applied).toBe(false);
+		expect(read().ids[0]).toBe(oldest);
+		expect(read().hasOlder).toBe(false);
+		expect(read().message).toContain("terminal");
+		const calls = transcriptQueryMock.mock.calls.length;
+
+		// A second click must not fetch the same unreachable page again.
+		await act(async () => {
+			await controls.current?.loadOlder();
+		});
+		expect(transcriptQueryMock.mock.calls.length).toBe(calls);
+	});
+
+	it("loads the new card while the previous card's read is still running", async () => {
+		let releaseCardA: (value: RuntimeTaskTranscriptResponse) => void = () => undefined;
+		transcriptQueryMock
+			.mockImplementationOnce(
+				() =>
+					// Card A's tail read hangs: an OpenCode export can take seconds.
+					new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+						releaseCardA = resolve;
+					}),
+			)
+			.mockImplementation((input: { taskId: string }) =>
+				Promise.resolve(page({ taskId: input.taskId, entries: [entry("b1", "second card")] })),
+			);
+
+		await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(transcriptQueryMock.mock.calls.length).toBe(1));
+
+		const readCardB = await mount({ taskId: "task-b" });
+
+		// The stale read is dropped, but it must not hold the new card's own read
+		// off, or an idle card sits on an empty panel until it is reselected.
+		await vi.waitFor(() => expect(readCardB().ids).toEqual(["b1"]));
+		releaseCardA(page({ taskId: "task-a", entries: [entry("a1", "first card")] }));
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(readCardB().ids).toEqual(["b1"]);
 	});
 
 	it("surfaces the fallback reason so the panel can offer the terminal", async () => {

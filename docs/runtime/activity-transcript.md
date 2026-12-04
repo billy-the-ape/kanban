@@ -41,14 +41,25 @@ Entry ids are the agent's own ids (Pi record ids, OpenCode part ids), so the
 same entry is the same id across refreshes, reconnects, and restarts. The browser
 merges by id: a repeated id is the **same row updated in place** — both servers
 fold a tool's result into the entry they first wrote — never a second row and
-never an ignored update. Older
-history is requested with `before: <oldest id shown>` while live catch-up starts
-one entry before the oldest tool row still waiting for its result, so a call the
-reader caught in flight cannot stay stuck on "running". A cursor Kanban cannot
-locate any more (older than
-the window it reads) answers `cursorUnresolved: true`, which stops "Load older"
-rather than stitching a wrong page together — and drops the panel's note pointing
-at the terminal.
+never an ignored update. Older history is requested with `before: <oldest id shown>`
+while live catch-up starts one entry before the oldest tool row still waiting for its
+result, so a call the reader caught in flight cannot stay stuck on "running". A cursor
+Kanban cannot locate any more (older than the window it reads) answers
+`cursorUnresolved: true`, which stops "Load older" rather than stitching a wrong page
+together — and leaves the panel's note pointing at the terminal.
+
+The two directions evict differently, on purpose. A live page makes room by dropping
+the **oldest** entries shown, because the reader is at the live end and older history is
+one click away. An older page never evicts anything: the newest entries are where the
+reader came from, and a live poll would simply fetch them back. When the browser window
+is already full, "Load older" stops and says the rest is only in the terminal, instead
+of prepending a page and slicing the same page back off again.
+
+Requests are lane-scoped by kind (`tail`, `older`, `live`). A poll stands down while a
+read the reader started is in flight, a jump supersedes an in-flight older page, and
+every busy flag is stamped with the request token that raised it — so switching cards
+while the previous card's read is still running loads the new card immediately instead
+of leaving it blank until it is reselected.
 
 Every side is bounded; nothing reads a whole session:
 
@@ -59,7 +70,7 @@ Every side is bounded; nothing reads a whole session:
 | `TRANSCRIPT_TEXT_ENTRY_LIMIT` / `TRANSCRIPT_NOTICE_ENTRY_LIMIT` | 8 000 / 600 | text per entry |
 | `TRANSCRIPT_TOOL_INPUT_LIMIT` / `TRANSCRIPT_TOOL_OUTPUT_LIMIT` | 800 / 6 000 | tool input summary / output per entry |
 | `TRANSCRIPT_EXPORT_BYTE_LIMIT` / `TRANSCRIPT_EXPORT_TIMEOUT_MS` | 32 MiB / 10 s | one `opencode export` |
-| `TRANSCRIPT_CLIENT_ENTRY_LIMIT` | 1 000 | entries the browser keeps while paging |
+| `TRANSCRIPT_CLIENT_ENTRY_LIMIT` | 1 000 | entries the browser holds at once; a live page evicts the oldest shown, an older page never evicts |
 | live polling | 2.5 s, one page, only while the session is working | stops when the card is not running |
 
 Truncation is always labelled: a cut entry says so and states that the terminal

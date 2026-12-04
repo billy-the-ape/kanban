@@ -37,6 +37,11 @@ export const TRANSCRIPT_CLIENT_ENTRY_LIMIT = 1_000;
 /** One live round is one bounded page, whatever the server has to offer. */
 const TRANSCRIPT_LIVE_PAGE_ENTRIES = 100;
 
+/** Shown when the reader pages past what the window can hold. */
+export const TRANSCRIPT_WINDOW_FULL_MESSAGE = `This view holds the newest ${TRANSCRIPT_CLIENT_ENTRY_LIMIT.toLocaleString(
+	"en-US",
+)} entries. Older activity than that is only in the terminal.`;
+
 export interface UseTaskTranscriptInput {
 	taskId: string | null;
 	workspaceId: string | null;
@@ -87,12 +92,17 @@ function toMeta(response: RuntimeTaskTranscriptResponse): TranscriptPageMeta {
  * back later with the same id and its real output and status. Dropping the id
  * would freeze that row until the reader jumped to the latest page, so the
  * incoming entry replaces the one on screen and keeps its position.
+ *
+ * The window holds the newest `TRANSCRIPT_CLIENT_ENTRY_LIMIT` entries. A live page
+ * makes room by evicting the oldest entries shown; an older page never evicts
+ * anything, because the newest entries are where the reader came from - if it
+ * cannot fit, `blocked` says so and the caller stops paging instead of looping.
  */
 export function mergeTranscriptEntries(
 	existing: readonly RuntimeTranscriptEntry[],
 	incoming: readonly RuntimeTranscriptEntry[],
 	position: "above" | "below",
-): { entries: RuntimeTranscriptEntry[]; added: number; updated: number } {
+): { entries: RuntimeTranscriptEntry[]; added: number; updated: number; blocked: boolean } {
 	const replacements = new Map<string, RuntimeTranscriptEntry>();
 	const seen = new Set(existing.map((entry) => entry.id));
 	const fresh: RuntimeTranscriptEntry[] = [];
@@ -106,18 +116,39 @@ export function mergeTranscriptEntries(
 	}
 	const displayed = existing.map((entry) => replacements.get(entry.id) ?? entry);
 	if (fresh.length === 0 && replacements.size === 0) {
-		return { entries: existing.slice(), added: 0, updated: 0 };
+		return { entries: existing.slice(), added: 0, updated: 0, blocked: false };
 	}
-	const merged = position === "above" ? [...fresh, ...displayed] : [...displayed, ...fresh];
-	// The oldest shown entries are the cheapest thing to give up: dropping from
-	// the front keeps the reading position and the live end intact, and paging
-	// starts from the displayed edge, so nothing becomes unreachable.
-	const overflow = Math.max(0, merged.length - TRANSCRIPT_CLIENT_ENTRY_LIMIT);
+	const overflow = displayed.length + fresh.length - TRANSCRIPT_CLIENT_ENTRY_LIMIT;
+	if (overflow <= 0) {
+		const merged = position === "above" ? [...fresh, ...displayed] : [...displayed, ...fresh];
+		return { entries: merged, added: fresh.length, updated: replacements.size, blocked: false };
+	}
+	if (position === "below") {
+		// Live catch-up: the oldest shown entries are the cheapest thing to give up.
+		// Dropping from the front keeps the reading position and the live end intact,
+		// and older history is one page away, so nothing becomes unreachable.
+		const merged = [...displayed, ...fresh].slice(overflow);
+		return { entries: merged, added: countAdded(merged, existing), updated: replacements.size, blocked: false };
+	}
+	// Paging up is the opposite direction: trimming from the front here would slice
+	// back off the page that was just prepended, so `entries[0]` never moves, every
+	// click refetches the same page, and the panel never says why. Take only what
+	// fits and report the window as full.
+	if (displayed.length >= TRANSCRIPT_CLIENT_ENTRY_LIMIT) {
+		return { entries: displayed, added: 0, updated: replacements.size, blocked: true };
+	}
+	const room = TRANSCRIPT_CLIENT_ENTRY_LIMIT - displayed.length;
 	return {
-		entries: overflow > 0 ? merged.slice(overflow) : merged,
-		added: fresh.length,
+		entries: [...fresh.slice(fresh.length - room), ...displayed],
+		added: room,
 		updated: replacements.size,
+		blocked: true,
 	};
+}
+
+function countAdded(entries: readonly RuntimeTranscriptEntry[], existing: readonly RuntimeTranscriptEntry[]): number {
+	const shown = new Set(existing.map((entry) => entry.id));
+	return entries.filter((entry) => !shown.has(entry.id)).length;
 }
 
 /** A tool row the agent has not answered yet, whose result is still to come. */
@@ -142,15 +173,23 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	const [isLoadingOlder, setIsLoadingOlder] = useState(false);
 	const [isRefreshing, setIsRefreshing] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	// Set when the reader has paged to the edge of what this window can hold, which
+	// the server has no way to know.
+	const [windowNote, setWindowNote] = useState<string | null>(null);
 	const scopeKey = `${workspaceId ?? "__none__"}:${taskId ?? "__none__"}`;
 	const scopeKeyRef = useRef<string | null>(null);
 	const loadedScopeRef = useRef<string | null>(null);
 	// A response that belongs to a superseded request must not be applied. Only a
 	// task or workspace switch invalidates across kinds.
 	const requestTokenRef = useRef({ tail: 0, older: 0, live: 0 });
-	// What a render-time flag cannot answer: whether a read the reader started is
-	// still in flight when the next poll fires.
+	// What a render-time flag cannot answer: whether a read is still in flight when
+	// the next poll fires. Each flag is stamped with the request token that set it,
+	// because a read superseded by a card switch must stop blocking: one reused
+	// hook instance serves every card, and a previous card's in-flight read used to
+	// hold the new card's own first read off, leaving an idle card blank with
+	// nothing left to retry it.
 	const busyRef = useRef({ tail: false, older: false, live: false });
+	const busyTokenRef = useRef({ tail: 0, older: 0, live: 0 });
 	const isMountedRef = useRef(true);
 
 	useEffect(() => {
@@ -163,6 +202,13 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	const isStale = useCallback((kind: TranscriptReadKind, token: number, requestedScope: string) => {
 		return !isMountedRef.current || requestTokenRef.current[kind] !== token || scopeKeyRef.current !== requestedScope;
 	}, []);
+
+	/** True only while the in-flight read is still the current one for its kind. */
+	const isBusy = useCallback(
+		(kind: TranscriptReadKind) =>
+			busyRef.current[kind] && busyTokenRef.current[kind] === requestTokenRef.current[kind],
+		[],
+	);
 
 	const read = useCallback(
 		async (
@@ -179,34 +225,41 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			const requestedScope = scopeKey;
 			const requestId = requestTokenRef.current[kind] + 1;
 			requestTokenRef.current[kind] = requestId;
-			const client = getRuntimeTrpcClient(workspaceId);
-			const response = await client.runtime.taskTranscript.query({ taskId, ...cursor });
-			return isStale(kind, requestId, requestedScope) ? null : response;
+			busyRef.current[kind] = true;
+			busyTokenRef.current[kind] = requestId;
+			try {
+				const client = getRuntimeTrpcClient(workspaceId);
+				const response = await client.runtime.taskTranscript.query({ taskId, ...cursor });
+				return isStale(kind, requestId, requestedScope) ? null : response;
+			} finally {
+				// Only the request that raised this flag may clear it: a superseded
+				// read returning late must not free a read that is genuinely running.
+				if (busyTokenRef.current[kind] === requestId) {
+					busyRef.current[kind] = false;
+				}
+			}
 		},
 		[enabled, isStale, scopeKey, taskId, workspaceId],
 	);
 
 	const loadNewest = useCallback(async (): Promise<boolean> => {
-		if (busyRef.current.tail) {
+		const response = await read({}, "tail");
+		if (!response) {
 			return false;
 		}
-		busyRef.current.tail = true;
-		try {
-			const response = await read({}, "tail");
-			if (!response) {
-				return false;
-			}
-			setEntries(response.entries);
-			setMeta(toMeta(response));
-			setError(response.error ?? null);
-			return true;
-		} finally {
-			busyRef.current.tail = false;
-		}
+		setEntries(response.entries);
+		setMeta(toMeta(response));
+		setError(response.error ?? null);
+		return true;
 	}, [read]);
 
 	const loadOlder = useCallback(async (): Promise<boolean> => {
-		if (isLoadingOlder || busyRef.current.older || !enabled) {
+		if (isLoadingOlder || isBusy("older") || !enabled) {
+			return false;
+		}
+		// The window already reported itself full, so another page would be refused
+		// again - asking twice only refetches a page that cannot be shown.
+		if (windowNote !== null) {
 			return false;
 		}
 		// The displayed edge, so a page trimmed by the client limit is simply
@@ -216,7 +269,6 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			return false;
 		}
 		setIsLoadingOlder(true);
-		busyRef.current.older = true;
 		try {
 			const response = await read({ before }, "older");
 			if (!response) {
@@ -225,7 +277,16 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				// position on a page that is never coming.
 				return false;
 			}
-			setEntries((current) => mergeTranscriptEntries(current, response.entries, "above").entries);
+			// Safe to build from this render's entries: no live page can land while an
+			// older read is in flight, because the poll and `refresh` both stand down.
+			const merge = mergeTranscriptEntries(entries, response.entries, "above");
+			if (merge.blocked) {
+				setWindowNote(TRANSCRIPT_WINDOW_FULL_MESSAGE);
+				setMeta((current) => (current ? { ...current, hasOlder: false } : current));
+				return merge.added > 0;
+			}
+			setWindowNote(null);
+			setEntries(merge.entries);
 			setMeta((current) =>
 				current
 					? {
@@ -250,12 +311,11 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			}
 			return false;
 		} finally {
-			busyRef.current.older = false;
 			if (isMountedRef.current) {
 				setIsLoadingOlder(false);
 			}
 		}
-	}, [enabled, entries, isLoadingOlder, meta?.prevCursor, read]);
+	}, [enabled, entries, isBusy, isLoadingOlder, meta?.prevCursor, read, windowNote]);
 
 	/**
 	 * Pulls what is newer than the newest entry shown, plus anything still open,
@@ -308,11 +368,10 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 
 	const refresh = useCallback(async (): Promise<void> => {
 		// Live catch-up never displaces a read the reader started.
-		if (isLoading || busyRef.current.older || busyRef.current.tail || busyRef.current.live) {
+		if (isLoading || isBusy("older") || isBusy("tail") || isBusy("live")) {
 			return;
 		}
 		setIsRefreshing(true);
-		busyRef.current.live = true;
 		try {
 			await followLive();
 		} catch (refreshError) {
@@ -320,21 +379,21 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
 			}
 		} finally {
-			busyRef.current.live = false;
 			if (isMountedRef.current) {
 				setIsRefreshing(false);
 			}
 		}
-	}, [followLive, isLoading]);
+	}, [followLive, isBusy, isLoading]);
 
 	const jumpToLatest = useCallback(async (): Promise<void> => {
-		if (isLoading || busyRef.current.tail) {
+		if (isLoading || isBusy("tail")) {
 			return;
 		}
 		// A jump belongs to the live end: an older page still on its way and a live
 		// catch-up from before the press both describe where the reader was.
 		requestTokenRef.current.older += 1;
 		requestTokenRef.current.live += 1;
+		setWindowNote(null);
 		setIsRefreshing(true);
 		try {
 			await loadNewest();
@@ -361,6 +420,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			setEntries([]);
 			setMeta(null);
 			setError(null);
+			setWindowNote(null);
 		}
 		if (loadedScopeRef.current === scopeKey) {
 			return;
@@ -400,7 +460,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		() => {
 			// The reader's own reads win the lane: a poll that fired while an older
 			// page or a jump was in flight is dropped rather than racing it.
-			if (!enabled || isLoading || busyRef.current.older || busyRef.current.tail || busyRef.current.live) {
+			if (!enabled || isLoading || isBusy("older") || isBusy("tail") || isBusy("live")) {
 				return;
 			}
 			void refresh();
@@ -418,7 +478,9 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		hasOlder: meta?.hasOlder ?? false,
 		hasNewer: meta?.hasNewer ?? false,
 		unsupported: meta?.unsupported ?? null,
-		message: meta?.message ?? null,
+		// A window note outranks the server's note: it is about what this browser can
+		// hold, which the server cannot see.
+		message: windowNote ?? meta?.message ?? null,
 		error,
 		turn: meta?.turn ?? null,
 		loadOlder,
