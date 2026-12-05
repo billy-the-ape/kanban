@@ -169,7 +169,9 @@ function isOpenToolEntry(entry: RuntimeTranscriptEntry): boolean {
  * slower read (an OpenCode export spawn) every page was invalidated by the next
  * poll before it landed.
  */
-type TranscriptReadKind = "tail" | "older" | "live";
+const TRANSCRIPT_READ_KINDS = ["tail", "older", "live"] as const;
+
+type TranscriptReadKind = (typeof TRANSCRIPT_READ_KINDS)[number];
 
 export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscriptResult {
 	const { taskId, workspaceId, enabled, pollIntervalMs, turnKey } = input;
@@ -196,6 +198,16 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	// nothing left to retry it.
 	const busyRef = useRef({ tail: false, older: false, live: false });
 	const busyTokenRef = useRef({ tail: 0, older: 0, live: 0 });
+	// The read itself, per kind, while it runs. A caller that must not displace one
+	// can wait for it instead of giving up on it; `busyRef` alone cannot express that,
+	// because it answers "is something running", not "when does it land".
+	const inFlightRef = useRef<{
+		[K in TranscriptReadKind]: Promise<RuntimeTaskTranscriptResponse | null> | null;
+	}>({
+		tail: null,
+		older: null,
+		live: null,
+	});
 	const isMountedRef = useRef(true);
 	// The state as of the last *write*, not the last render. React renders
 	// asynchronously, and a caller that continues in a microtask - a catch-up loop
@@ -235,7 +247,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	);
 
 	const read = useCallback(
-		async (
+		(
 			cursor: {
 				before?: string | null;
 				after?: string | null;
@@ -244,27 +256,54 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			kind: TranscriptReadKind,
 		): Promise<RuntimeTaskTranscriptResponse | null> => {
 			if (!taskId || !workspaceId || !enabled) {
-				return null;
+				return Promise.resolve(null);
 			}
 			const requestedScope = scopeKey;
 			const requestId = requestTokenRef.current[kind] + 1;
 			requestTokenRef.current[kind] = requestId;
 			busyRef.current[kind] = true;
 			busyTokenRef.current[kind] = requestId;
-			try {
-				const client = getRuntimeTrpcClient(workspaceId);
-				const response = await client.runtime.taskTranscript.query({ taskId, ...cursor });
-				return isStale(kind, requestId, requestedScope) ? null : response;
-			} finally {
-				// Only the request that raised this flag may clear it: a superseded
-				// read returning late must not free a read that is genuinely running.
-				if (busyTokenRef.current[kind] === requestId) {
-					busyRef.current[kind] = false;
+			const attempt = (async () => {
+				try {
+					const client = getRuntimeTrpcClient(workspaceId);
+					const response = await client.runtime.taskTranscript.query({ taskId, ...cursor });
+					return isStale(kind, requestId, requestedScope) ? null : response;
+				} finally {
+					// Only the request that raised this flag may clear it: a superseded
+					// read returning late must not free a read that is genuinely running.
+					if (busyTokenRef.current[kind] === requestId) {
+						busyRef.current[kind] = false;
+					}
 				}
-			}
+			})();
+			// Published before the first await, so a caller that starts afterwards
+			// still sees this read as outstanding.
+			inFlightRef.current[kind] = attempt;
+			return attempt;
 		},
 		[enabled, isStale, scopeKey, taskId, workspaceId],
 	);
+
+	/**
+	 * Waits out the reads that are already running, without displacing them. Their
+	 * responses describe the live edge as it looked when they were sent, so a caller
+	 * that wants to catch up to *now* has to let them land first - and a caller that
+	 * cannot afford to skip the catch-up at all (a turn that just ended) has to wait
+	 * rather than refuse, because nothing else is coming.
+	 */
+	const awaitOutstandingReads = useCallback(async (): Promise<void> => {
+		for (const kind of TRANSCRIPT_READ_KINDS) {
+			const outstanding = inFlightRef.current[kind];
+			if (!outstanding) {
+				continue;
+			}
+			try {
+				await outstanding;
+			} catch {
+				// The read surfaced its own failure; waiting for it is still over.
+			}
+		}
+	}, []);
 
 	const loadNewest = useCallback(async (): Promise<boolean> => {
 		const response = await read({}, "tail");
@@ -471,7 +510,13 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	 * the entries it left unread are exactly the ones the reader is waiting for.
 	 */
 	const catchUpLive = useCallback(async (): Promise<void> => {
-		if (isLoading || isBusy("older") || isBusy("tail") || isBusy("live")) {
+		// Unlike a poll, which is one round of a conversation that will be asked again
+		// in 2.5 seconds and can afford to stand down when the reader is busy paging,
+		// this is the last read a finished turn will ever get. Refusing it because a
+		// read was already running dropped the turn's tail for good: the key had been
+		// spent, and polling is off once the session stopped working. So wait instead.
+		await awaitOutstandingReads();
+		if (!isMountedRef.current) {
 			return;
 		}
 		setIsRefreshing(true);
@@ -481,12 +526,18 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 					return;
 				}
 			}
+		} catch (catchUpError) {
+			// A round that failed outright (the transport, not an empty page) still has
+			// to say so, or the header would read as a turn that ended quietly.
+			if (isMountedRef.current) {
+				setError(catchUpError instanceof Error ? catchUpError.message : String(catchUpError));
+			}
 		} finally {
 			if (isMountedRef.current) {
 				setIsRefreshing(false);
 			}
 		}
-	}, [followLive, isBusy, isLoading]);
+	}, [awaitOutstandingReads, followLive]);
 
 	const jumpToLatest = useCallback(async (): Promise<void> => {
 		if (isLoading || isBusy("tail")) {
@@ -564,6 +615,9 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			return;
 		}
 		const first = turnKeyRef.current === null;
+		// Consumed here rather than after the catch-up resolves, because the catch-up
+		// always runs now: it waits out whatever read is in flight instead of refusing,
+		// so the key buys a read instead of being spent on a refusal.
 		turnKeyRef.current = turnKey;
 		if (!first) {
 			void catchUpLive();

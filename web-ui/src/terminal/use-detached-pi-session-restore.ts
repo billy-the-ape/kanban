@@ -19,17 +19,28 @@ import type { RuntimeTaskSessionSummary } from "@/runtime/types";
  * way to open a task. A Pi card now opens on the Activity transcript, so a hook
  * mounted only by the terminal would leave an `interrupted` card reading a dead
  * conversation until the reader pressed `Open terminal` - a silent change to
- * restart recovery. Both lanes call this hook, and the attempt cap is module-level
- * so the two lanes can never both ask about the same task.
+ * restart recovery. Both lanes call this hook, so the dedupe that keeps a card to one
+ * request lives in this module rather than in either lane.
  */
 
 /**
- * Attempts already made, keyed by the task *and by the state of the record that
- * made asking worth it*. A key answers "have I already asked about this card while
- * it looked like this", which is the question a crash loop is measured against.
- * Keying on the task alone would be too coarse: a `running` card spends the key on
- * a request the server ignores, and the same card after the next Kanban restart is
- * `interrupted` and genuinely needs the request - from either lane.
+ * Requests still outstanding, keyed by the task *and the shape of the record that
+ * prompted the ask* (state, and whether a pid exists). A key is added just before a
+ * request and dropped the moment that request settles, so it dedupes asks that would
+ * otherwise overlap - the transcript lane and the terminal lane mount the same card at
+ * the same time, and one lane's unanswered request must not decide what happens to a
+ * record that looks different from the one it was made about (`running` with a pid is
+ * a request the server ignores; `interrupted` with no pid is the request that recovers
+ * a conversation).
+ *
+ * Nothing here bounds how *often* a card may ask: re-asking takes a change of scope,
+ * base ref, agent, state, or pid, because the effect below depends on exactly those.
+ * That is what keeps a crash loop bounded, and it is deliberately not delegated to
+ * this set. A key that outlived its attempt blocked recovery for the rest of the page
+ * session in both directions - a failed ask left the card with nothing to retry, and a
+ * *successful* one spent the key for `interrupted` with no pid, which is the shape the
+ * *next* Kanban restart returns to, when that conversation is once again exactly as
+ * lost as it was before the first restore.
  */
 const attemptedKeys = new Set<string>();
 
@@ -78,10 +89,9 @@ export function useDetachedPiSessionRestore(input: UseDetachedPiSessionRestoreIn
 		if (!recoverable) {
 			return;
 		}
-		// One attempt per card per shape of its record: not one per render or per
-		// restarted process (that is the crash loop this cap exists for), and not one
-		// per lane either, because the transcript and the terminal are two views of
-		// the same card while its record is unchanged.
+		// At most one outstanding request per card per shape of its record: not one per
+		// render or per restarted process (that is the crash loop), and not one per lane
+		// either, because the transcript and the terminal are two views of the same card.
 		const key = attemptKey(current.workspaceId, current.taskId, summary);
 		if (attemptedKeys.has(key)) {
 			return;
@@ -99,22 +109,19 @@ export function useDetachedPiSessionRestore(input: UseDetachedPiSessionRestoreIn
 		void getRuntimeTrpcClient(workspaceId)
 			.runtime.startTaskSession.mutate(request)
 			.then((response) => {
-				if (response.ok && response.summary) {
-					if (!cancelled) {
-						current.onRestored?.(response.summary);
-					}
-					return;
+				if (!cancelled && response.ok && response.summary) {
+					current.onRestored?.(response.summary);
 				}
-				// Nothing was reattached, so the cap must not outlive the attempt. A
-				// refusal or a response without a summary leaves the conversation
-				// exactly where it was, and the record can become worth asking about
-				// again later in the same page session; a spent key would silence the
-				// only request that can bring it back, for both lanes at once.
-				attemptedKeys.delete(key);
 			})
 			.catch(() => {
-				// Same reasoning for a transport failure, and still no fallback to
-				// starting a new conversation if reattachment fails.
+				// Still no fallback to starting a new conversation if reattachment fails.
+			})
+			.finally(() => {
+				// Released whatever the attempt achieved. Success is the case that looks
+				// safe and is not: the restore moves the record on, the card comes back
+				// `interrupted` with no pid after the next restart, and that is exactly
+				// the key this request spent - so neither lane would ask again and the
+				// card would sit on a dead conversation for the rest of the page session.
 				attemptedKeys.delete(key);
 			});
 		return () => {

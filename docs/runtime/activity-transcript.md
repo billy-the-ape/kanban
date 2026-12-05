@@ -74,7 +74,11 @@ hidden while a turn finished. In both cases the session has stopped working, so 
 already off, and the entries left unread are exactly the ones the reader is waiting for.
 The turn key is therefore consumed only while the panel can act on it — consuming it while
 hidden would mark the tail as seen without ever reading it, and the scope effect will not
-reload a card that is already loaded.
+reload a card that is already loaded. The same rule has to hold **inside** the catch-up: a
+catch-up that refused to run because a poll or an older page happened to be in flight spent
+the key just as quietly (an OpenCode round that waits on an export makes that window
+seconds wide, and the turn often ends inside it), so it now waits for the outstanding reads
+to land and then walks forward, rather than returning without reading anything.
 
 Every side is bounded; nothing reads a whole session:
 
@@ -108,12 +112,16 @@ conversation. That request used to be a side effect of the terminal panel mounti
 so opening a Pi card on the transcript would have quietly stopped restart recovery —
 an `interrupted` card reading a dead conversation until the reader pressed **Open
 terminal**. [`use-detached-pi-session-restore.ts`](../../web-ui/src/terminal/use-detached-pi-session-restore.ts)
-owns the rule and is called by whichever lane owns the card view. Its attempt cap is
+owns the rule and is called by whichever lane owns the card view. Its request dedupe is
 module-level and keyed per task **and per shape of the session record** (state, and
-whether a pid exists), so the two lanes never ask twice about a card that looks the
-same, while a card that only becomes recoverable later — `running` when it was opened,
-`interrupted` after the next restart — is still allowed to ask. A failed or no-op
-attempt releases its key rather than spending it for the rest of the page session.
+whether a pid exists), so the two lanes never ask twice about a card that looks the same
+while a request is outstanding, and a key is released **as soon as its request settles,
+a successful restore included**. Keying on the task alone, or keeping a key after its
+request resolved, silently blocks recovery for the rest of the page session: opening a
+`running` card spends the key on a request the server ignores, and a successful restore
+spends the `interrupted`/no-pid key that the *next* Kanban restart returns to. Nothing in
+that set bounds how often a card asks — the effect's own dependencies (scope, base ref,
+agent, state, pid) do, and that is what keeps a crash loop bounded.
 
 ## Fallbacks are explicit
 
@@ -177,7 +185,8 @@ new entries arrive.
   export, control-character repair, non-session-id refusal.
 - [`web-ui/src/runtime/use-task-transcript.test.tsx`](../../web-ui/src/runtime/use-task-transcript.test.tsx)
   — newest-page open, de-duplicating live merge, older paging, task switch,
-  catch-up after a hidden tab, an unanswered tool row losing its anchor.
+  catch-up after a hidden tab or a turn that ended mid-poll, an unanswered tool
+  row losing its anchor, an older page that landed nothing.
 - [`web-ui/src/components/detail-panels/transcript-anchor.test.ts`](../../web-ui/src/components/detail-panels/transcript-anchor.ts)
   — holding the reader's row across a page added above it and a live page added
   below it.

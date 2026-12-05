@@ -745,6 +745,43 @@ describe("useTaskTranscript", () => {
 		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", after: "a1", limit: 100 });
 	});
 
+	it("catches up a turn that ends while a poll is still running", async () => {
+		let releaseLive: ((value: RuntimeTaskTranscriptResponse) => void) | null = null;
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1")] }))
+			.mockImplementationOnce((input: { after?: string }) => {
+				// A round that takes seconds, because an OpenCode export is being written.
+				expect(input.after).toBe("e1");
+				return new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+					releaseLive = resolve;
+				});
+			})
+			.mockResolvedValue(page({ entries: [entry("e1"), entry("t1", "the turn's last message")] }));
+
+		const read = await mount({ taskId: "task-a", turnKey: "running:1" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1"]));
+
+		let pollDone: Promise<void> = Promise.resolve();
+		await act(async () => {
+			pollDone = controls.current?.refresh() ?? Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(releaseLive).not.toBeNull();
+
+		// The turn ends while that round is still outstanding. The response on its way
+		// describes a live edge from before the turn ended, so the catch-up has to wait
+		// for it rather than refuse it: this is the last read this turn will ever get,
+		// because polling is off for a session that already stopped working.
+		await mount({ taskId: "task-a", turnKey: "awaiting_review:1" });
+
+		await act(async () => {
+			releaseLive?.(page({ entries: [entry("e1")], hasNewer: false }));
+			await pollDone;
+		});
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1", "t1"]));
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", after: "e1", limit: 100 });
+	});
+
 	it("stops anchoring live catch-up to a tool row the run left behind", async () => {
 		const orphan = { ...entry("t1"), kind: "tool" as const, toolName: "bash", toolStatus: "running" as const };
 		const shown = [orphan, ...Array.from({ length: 150 }, (_, index) => entry(`a${index}`))];

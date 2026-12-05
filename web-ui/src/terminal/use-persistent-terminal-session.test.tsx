@@ -152,6 +152,31 @@ describe("usePersistentTerminalSession", () => {
 		});
 	}
 
+	it("asks again after a restore when the card goes detached a second time", async () => {
+		// First restart, in one browser tab: the request reattaches the conversation,
+		// so it answers with a live process, and the record moves on.
+		const restored = createPiSummary({ state: "running", pid: 5678 });
+		restoreTaskSessionMock.mockResolvedValue({ ok: true, summary: restored });
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		// Kanban restarts a second time and the tab reconnects. The card is `interrupted`
+		// with no pid again - the very shape the successful restore was asked about - so
+		// an attempt that kept its key on success leaves both lanes silent and the card
+		// on a dead conversation for the rest of the session.
+		await renderPiCard(restored);
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(3);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
+	});
+
 	it("asks again once the same card turns genuinely recoverable", async () => {
 		// Opened while the process was alive: the server ignores the request, but that
 		// must not be allowed to spend the one request that can recover the
