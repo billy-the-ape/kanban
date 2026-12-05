@@ -11,6 +11,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useTaskTranscript } from "@/runtime/use-task-transcript";
+import { captureAnchor, restoreAnchor, type TranscriptAnchor, type TranscriptRowPosition } from "./transcript-anchor";
 
 /**
  * AA-ACTIVITY: the Activity transcript for a Pi or OpenCode task.
@@ -75,6 +76,29 @@ function isNearBottom(element: HTMLElement): boolean {
 	return element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_BOTTOM_THRESHOLD_PX;
 }
 
+/**
+ * Rendered rows, top to bottom, as distances from the container's top edge. Each
+ * row carries its stable entry id, so an anchor survives paging, polling, and a
+ * session restart without a registered ref per row.
+ */
+function rowPositions(container: HTMLElement): TranscriptRowPosition[] {
+	const containerRect = container.getBoundingClientRect();
+	const positions: TranscriptRowPosition[] = [];
+	for (const row of container.querySelectorAll<HTMLElement>("[data-entry-id]")) {
+		const id = row.dataset.entryId;
+		if (!id) {
+			continue;
+		}
+		const rect = row.getBoundingClientRect();
+		positions.push({
+			id,
+			top: rect.top - containerRect.top,
+			bottom: rect.bottom - containerRect.top,
+		});
+	}
+	return positions;
+}
+
 export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): ReactElement {
 	const {
 		taskId,
@@ -96,8 +120,13 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 	// Tool output stays collapsed per entry id; ids are stable, so an expansion
 	// survives paging, polling, and a re-render of the same page.
 	const [openOutputIds, setOpenOutputIds] = useState<Set<string>>(new Set());
-	// Scroll restore for a prepended page: the height delta, not a stored index.
-	const pendingPrependRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+	// Reading position across a prepended page, held as the row the reader was
+	// looking at rather than a height delta. A height delta cannot tell the page the
+	// reader asked for apart from a live page that happened to land first — and a
+	// page above the anchor and a page appended below it need opposite treatment, so
+	// one formula covering both shifted the reader for one of them. Re-positioning
+	// the anchor row is correct for either, and a no-op when nothing moved.
+	const pendingAnchorRef = useRef<TranscriptAnchor | null>(null);
 
 	const turnKey = useMemo(
 		() => [summary?.state ?? "none", summary?.startedAt ?? "none", summary?.exitCode ?? "none"].join(":"),
@@ -139,10 +168,15 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 		if (!container) {
 			return;
 		}
-		const pending = pendingPrependRef.current;
+		const pending = pendingAnchorRef.current;
 		if (pending) {
-			pendingPrependRef.current = null;
-			container.scrollTop = container.scrollHeight - pending.scrollHeight + pending.scrollTop;
+			const restored = restoreAnchor(pending, rowPositions(container), container.scrollTop);
+			if (restored.scrollTop !== container.scrollTop) {
+				container.scrollTop = restored.scrollTop;
+			}
+			if (restored.release) {
+				pendingAnchorRef.current = null;
+			}
 			return;
 		}
 		if (isFollowingRef.current) {
@@ -178,14 +212,14 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 	const handleLoadOlder = useCallback(async () => {
 		const container = scrollRef.current;
 		if (container) {
-			pendingPrependRef.current = { scrollHeight: container.scrollHeight, scrollTop: container.scrollTop };
+			pendingAnchorRef.current = captureAnchor(rowPositions(container));
 			isFollowingRef.current = false;
 		}
 		const applied = await transcript.loadOlder();
 		if (!applied) {
-			// Nothing was prepended, so the staked scroll position must not survive to
-			// some later layout pass, and the reader is still where they were.
-			pendingPrependRef.current = null;
+			// Nothing was prepended, so the staked reading position must not survive
+			// to some later layout pass, and the reader is still where they were.
+			pendingAnchorRef.current = null;
 			if (container) {
 				isFollowingRef.current = isNearBottom(container);
 				setIsAtLiveEdge(isFollowingRef.current);
@@ -344,7 +378,7 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 						<div
 							ref={scrollRef}
 							onScroll={handleScroll}
-							className="kb-transcript-scroll min-h-0 flex-1 overflow-y-auto select-text"
+							className="min-h-0 flex-1 overflow-y-auto select-text"
 							tabIndex={0}
 							aria-label="Task activity transcript"
 							role="log"

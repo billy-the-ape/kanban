@@ -103,7 +103,9 @@ function toSpawnEnv(env: Record<string, string | undefined> | undefined): NodeJS
 
 interface FileCaptureResult {
 	exitCode: number | null;
-	/** Whole-file stdout, cut at `maxOutputBytes` with `stdoutTruncated` set. */
+	/** Whole-file stdout, or `""` when the file was larger than `maxOutputBytes`
+	 * (then `stdoutTruncated` is true): the file size is checked before it is read,
+	 * so an oversized export is never partially returned as if it were a history. */
 	stdout: string;
 	stderr: string;
 	timedOut: boolean;
@@ -291,7 +293,7 @@ function spawnCapture(
 		let timedOut = false;
 		let settled = false;
 		let closed = false;
-		let exitCode = null as number | null;
+		let exitCode: number | null = null;
 		// A version probe needs kilobytes; a session export needs megabytes, and
 		// stopping one mid-JSON would read as a corrupt history, so stopping is
 		// reported instead of hidden.

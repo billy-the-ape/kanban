@@ -605,6 +605,98 @@ describe("useTaskTranscript", () => {
 		expect(readCardB().ids).toEqual(["b1"]);
 	});
 
+	it("catches a finished turn up when the panel becomes visible again", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("a1")] }))
+			.mockResolvedValue(page({ entries: [entry("a2", "the last message")] }));
+
+		const read = await mount({ taskId: "task-a", turnKey: "running:1" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["a1"]));
+
+		// The turn ends while the reader is on another tab, so nothing may consume
+		// the key: this panel cannot read, and this is the only signal coming.
+		await mount({ taskId: "task-a", enabled: false, turnKey: "awaiting_review:1" });
+		expect(transcriptQueryMock.mock.calls.length).toBe(1);
+
+		// Coming back is the only chance to read what that turn wrote last - polling
+		// is off for a session that already stopped working.
+		await mount({ taskId: "task-a", turnKey: "awaiting_review:1" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["a1", "a2"]));
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", after: "a1", limit: 100 });
+	});
+
+	it("stops anchoring live catch-up to a tool row the run left behind", async () => {
+		const orphan = { ...entry("t1"), kind: "tool" as const, toolName: "bash", toolStatus: "running" as const };
+		const shown = [orphan, ...Array.from({ length: 150 }, (_, index) => entry(`a${index}`))];
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: shown, hasOlder: true }))
+			.mockResolvedValue(page({ entries: [entry("a150", "still going")], hasOlder: true }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids.length).toBe(151));
+
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+
+		// A session interrupted mid-call leaves a row that never gets its result, and
+		// 150 entries have piled up behind it. Anchoring to it would refetch the same
+		// hundred entries on every round and never reach the live end again.
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", after: "a149", limit: 100 });
+		expect(read().ids.at(-1)).toBe("a150");
+	});
+
+	it("merges an older page into what is on screen, not into what was", async () => {
+		let releaseLive: ((value: RuntimeTaskTranscriptResponse) => void) | null = null;
+		let releaseOlder: ((value: RuntimeTaskTranscriptResponse) => void) | null = null;
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1"), entry("e2")], hasOlder: true }))
+			.mockImplementation((input: { after?: string; before?: string }) => {
+				if (input.after === "e2") {
+					return new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+						releaseLive = resolve;
+					});
+				}
+				return new Promise<RuntimeTaskTranscriptResponse>((resolve) => {
+					releaseOlder = resolve;
+				});
+			});
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1", "e2"]));
+
+		let liveDone: Promise<void> = Promise.resolve();
+		let olderDone: Promise<boolean> = Promise.resolve(false);
+		await act(async () => {
+			// A live round already in flight when the reader clicks, and the older page
+			// it does not know about.
+			const manager = controls.current;
+			if (manager) {
+				liveDone = manager.refresh();
+				olderDone = manager.loadOlder();
+			}
+			await Promise.resolve();
+		});
+		expect(releaseLive).not.toBeNull();
+		expect(releaseOlder).not.toBeNull();
+
+		// The live page commits first, then the reader's page arrives.
+		await act(async () => {
+			releaseLive?.(page({ entries: [entry("e3", "live")] }));
+			await liveDone;
+		});
+		expect(read().ids).toEqual(["e1", "e2", "e3"]);
+
+		await act(async () => {
+			releaseOlder?.(page({ entries: [entry("e0", "older")], hasOlder: false }));
+			await olderDone;
+		});
+
+		// Merging into the snapshot the click started from would publish ["e0","e1",
+		// "e2"] here and drop the live row for good on an idle card.
+		expect(read().ids).toEqual(["e0", "e1", "e2", "e3"]);
+	});
+
 	it("surfaces the fallback reason so the panel can offer the terminal", async () => {
 		transcriptQueryMock.mockResolvedValue(
 			page({ entries: [], unsupported: "agent", message: "claude does not expose a structured history to Kanban." }),

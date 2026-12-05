@@ -91,7 +91,9 @@ export function ActivityEntryRow({
 	onToggleOutput,
 }: ActivityEntryRowProps): ReactElement {
 	return (
-		<div className="border-b border-border/60 last:border-b-0">
+		// The panel re-anchors the reader's row across a prepended page, and a stable
+		// entry id in the DOM is what makes that possible without a ref per row.
+		<div className="border-b border-border/60 last:border-b-0" data-entry-id={entry.id}>
 			{entry.kind === "tool" ? (
 				<ToolRow
 					entry={entry}
@@ -211,7 +213,7 @@ function ToolRow({
 			</button>
 			{isOutputOpen && hasOutput ? (
 				<div className="px-3 pb-2">
-					<pre className="kb-transcript-code max-h-64 overflow-auto rounded-md bg-surface-2 p-2 font-mono text-[11px] leading-relaxed text-text-secondary">
+					<pre className="max-h-64 overflow-auto rounded-md bg-surface-2 p-2 font-mono text-[11px] leading-relaxed text-text-secondary">
 						{entry.toolOutput}
 					</pre>
 					{entry.toolOutputTruncated ? (

@@ -36,6 +36,12 @@ import { useInterval } from "@/utils/react-use";
 export const TRANSCRIPT_CLIENT_ENTRY_LIMIT = 1_000;
 /** One live round is one bounded page, whatever the server has to offer. */
 const TRANSCRIPT_LIVE_PAGE_ENTRIES = 100;
+/**
+ * How far one catch-up may walk forward. Live polling deliberately takes one page
+ * per round; a turn that has ended is never polled again, so its unread tail is
+ * walked in bounded rounds instead.
+ */
+const TRANSCRIPT_CATCH_UP_ROUNDS = 8;
 
 /** Shown when the reader pages past what the window can hold. */
 export const TRANSCRIPT_WINDOW_FULL_MESSAGE = `This view holds the newest ${TRANSCRIPT_CLIENT_ENTRY_LIMIT.toLocaleString(
@@ -191,6 +197,11 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	const busyRef = useRef({ tail: false, older: false, live: false });
 	const busyTokenRef = useRef({ tail: 0, older: 0, live: 0 });
 	const isMountedRef = useRef(true);
+	// The freshest state, read when a response lands. `entries` and `meta` are only
+	// current as of the last render, so a page merged from them is built from a
+	// snapshot taken before any read that has committed since the request was made.
+	const entriesRef = useRef<RuntimeTranscriptEntry[]>(entries);
+	const metaRef = useRef<TranscriptPageMeta | null>(meta);
 
 	useEffect(() => {
 		isMountedRef.current = true;
@@ -198,6 +209,14 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			isMountedRef.current = false;
 		};
 	}, []);
+
+	useEffect(() => {
+		entriesRef.current = entries;
+	}, [entries]);
+
+	useEffect(() => {
+		metaRef.current = meta;
+	}, [meta]);
 
 	const isStale = useCallback((kind: TranscriptReadKind, token: number, requestedScope: string) => {
 		return !isMountedRef.current || requestTokenRef.current[kind] !== token || scopeKeyRef.current !== requestedScope;
@@ -263,8 +282,11 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			return false;
 		}
 		// The displayed edge, so a page trimmed by the client limit is simply
-		// where reading continues from rather than a cursor nobody can resolve.
-		const before = entries[0]?.id ?? meta?.prevCursor ?? null;
+		// where reading continues from rather than a cursor nobody can resolve. Read
+		// from the freshest state: a live round that was already in flight when this
+		// click landed may have committed by now, and paging from an edge that left the
+		// screen would walk the same page twice.
+		const before = entriesRef.current[0]?.id ?? meta?.prevCursor ?? null;
 		if (!before) {
 			return false;
 		}
@@ -277,9 +299,13 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				// position on a page that is never coming.
 				return false;
 			}
-			// Safe to build from this render's entries: no live page can land while an
-			// older read is in flight, because the poll and `refresh` both stand down.
-			const merge = mergeTranscriptEntries(entries, response.entries, "above");
+			// Merged into what is on screen now, not into this render's entries. The
+			// poll stands down while an older read runs, but a live or tail read that
+			// started *before* this one can still land first, and merging into the
+			// snapshot this click started from would drop those rows while `meta` had
+			// already moved on with them - and an idle card has no next poll to fetch
+			// them back.
+			const merge = mergeTranscriptEntries(entriesRef.current, response.entries, "above");
 			// Applied before deciding how to report it, blocked or not: on a partial
 			// fit the newest rows of the older page belong at the front of the window,
 			// and a repeated id may carry the tool result the reader is waiting on.
@@ -323,31 +349,49 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				setIsLoadingOlder(false);
 			}
 		}
-	}, [enabled, entries, isBusy, isLoadingOlder, meta?.prevCursor, read, windowNote]);
+	}, [enabled, isBusy, isLoadingOlder, meta?.prevCursor, read, windowNote]);
 
 	/**
 	 * Pulls what is newer than the newest entry shown, plus anything still open,
 	 * in one bounded page.
 	 *
-	 * The cursor cannot be the newest entry alone. A tool call the browser caught
-	 * in flight is the same entry the agent will later answer, and `after` that
-	 * entry's id excludes it - so the row would sit showing "running" with no
-	 * output until the reader jumped. The page therefore starts before the oldest
-	 * entry that is still open, which is also the newest entry when nothing is
-	 * open.
+	 * The cursor is the newest entry alone unless an open tool row sits close enough
+	 * to the live edge for one page to reach both. A tool call the browser caught in
+	 * flight is the same entry the agent will later answer, and `after` that entry's
+	 * id excludes it, so the page has to start before it or the row sits showing
+	 * "running" with no output. That anchor is only worth having while it can still
+	 * reach the live edge, though: a session interrupted mid-call leaves a row that
+	 * never gets a result, and once more than a page of activity has piled up behind
+	 * it the anchor refetches the same hundred entries every round with `hasNewer`
+	 * stuck true - the live end is never followed again. Such a row is provably
+	 * unanswered, because a result would have been folded into it before anything
+	 * else was written, so it stops anchoring and the live end takes over.
 	 */
 	const followLive = useCallback(async (): Promise<void> => {
-		const newestId = entries.at(-1)?.id ?? null;
+		const shown = entriesRef.current;
+		const newestId = shown.at(-1)?.id ?? null;
 		if (newestId === null) {
 			await loadNewest();
 			return;
 		}
-		const openIndex = entries.findIndex(isOpenToolEntry);
+		// The oldest open row a bounded page can still reach from the live edge.
+		const reachable = Math.max(0, shown.length - TRANSCRIPT_LIVE_PAGE_ENTRIES);
+		let openIndex = -1;
+		for (let index = reachable; index < shown.length; index += 1) {
+			const entry = shown[index];
+			if (entry && isOpenToolEntry(entry)) {
+				openIndex = index;
+				break;
+			}
+		}
 		// An open row at the very front is older than any page this browser can ask
 		// for by cursor, so re-read the newest page and merge it instead: that
-		// updates the row without dropping anything already on screen.
-		const cursorRequested =
-			openIndex === 0 ? null : (entries[openIndex > 0 ? openIndex - 1 : entries.length - 1]?.id ?? newestId);
+		// updates the row without dropping anything already on screen, and only while
+		// one page still holds everything this window shows.
+		const reReadNewestPage = openIndex === 0 && shown.length <= TRANSCRIPT_LIVE_PAGE_ENTRIES;
+		const cursorRequested = reReadNewestPage
+			? null
+			: ((openIndex > 0 ? shown[openIndex - 1]?.id : undefined) ?? newestId);
 		const response = await read(
 			cursorRequested === null
 				? { limit: TRANSCRIPT_LIVE_PAGE_ENTRIES }
@@ -372,7 +416,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				? { ...toMeta(response), prevCursor: current.prevCursor, hasOlder: current.hasOlder }
 				: toMeta(response),
 		);
-	}, [entries, loadNewest, read]);
+	}, [loadNewest, read]);
 
 	const refresh = useCallback(async (): Promise<void> => {
 		// Live catch-up never displaces a read the reader started.
@@ -385,6 +429,31 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		} catch (refreshError) {
 			if (isMountedRef.current) {
 				setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
+			}
+		} finally {
+			if (isMountedRef.current) {
+				setIsRefreshing(false);
+			}
+		}
+	}, [followLive, isBusy, isLoading]);
+
+	/**
+	 * Walks forward to the live edge in bounded rounds. One page per round is what a
+	 * poll promises and can afford, because another poll follows; a turn that has
+	 * ended, or a panel that was hidden while one ended, has nothing else coming, and
+	 * the entries it left unread are exactly the ones the reader is waiting for.
+	 */
+	const catchUpLive = useCallback(async (): Promise<void> => {
+		if (isLoading || isBusy("older") || isBusy("tail") || isBusy("live")) {
+			return;
+		}
+		setIsRefreshing(true);
+		try {
+			for (let round = 0; round < TRANSCRIPT_CATCH_UP_ROUNDS; round += 1) {
+				await followLive();
+				if (!metaRef.current?.hasNewer) {
+					return;
+				}
 			}
 		} finally {
 			if (isMountedRef.current) {
@@ -452,17 +521,28 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 
 	// A turn that just ended wrote its last entries after the previous poll, so
 	// the session record changing state pulls whatever is new.
+	//
+	// The key is consumed only while the panel can act on it. A turn that ended while
+	// the tab was hidden would otherwise be marked seen without anything being read,
+	// and nothing pulls afterwards: the scope effect short-circuits because this card
+	// is already loaded, and polling is off for a session that stopped working. The
+	// reader gets a header saying the turn finished above a transcript missing its
+	// last entries - with no newer-activity banner either, because no response ever
+	// described the live edge.
 	const turnKeyRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (turnKeyRef.current === turnKey) {
 			return;
 		}
+		if (!enabled) {
+			return;
+		}
 		const first = turnKeyRef.current === null;
 		turnKeyRef.current = turnKey;
-		if (!first && enabled) {
-			void refresh();
+		if (!first) {
+			void catchUpLive();
 		}
-	}, [enabled, refresh, turnKey]);
+	}, [enabled, catchUpLive, turnKey]);
 
 	useInterval(
 		() => {

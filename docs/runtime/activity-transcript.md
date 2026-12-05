@@ -41,10 +41,15 @@ Entry ids are the agent's own ids (Pi record ids, OpenCode part ids), so the
 same entry is the same id across refreshes, reconnects, and restarts. The browser
 merges by id: a repeated id is the **same row updated in place** — both servers
 fold a tool's result into the entry they first wrote — never a second row and
-never an ignored update. Older history is requested with `before: <oldest id shown>`
-while live catch-up starts one entry before the oldest tool row still waiting for its
-result, so a call the reader caught in flight cannot stay stuck on "running". A cursor
-Kanban cannot locate any more (older than the window it reads) answers
+never an ignored update. Older history is requested with `before: <oldest id shown>`.
+Live catch-up starts one entry before the oldest tool row still waiting for its result,
+so a call the reader caught in flight cannot stay stuck on "running" — but only while
+that row is within one bounded page of the live edge, so the same page can answer it and
+reach the newest entries. A session interrupted mid-call leaves a row that never receives
+a result, and past a page of later activity that anchor would refetch the same hundred
+entries every round forever; such a row is provably unanswered (a result would have been
+folded in before anything else was written), so it stops anchoring and the live edge takes
+over. A cursor Kanban cannot locate any more (older than the window it reads) answers
 `cursorUnresolved: true`, which stops "Load older" rather than stitching a wrong page
 together — and leaves the panel's note pointing at the terminal.
 
@@ -63,6 +68,14 @@ every busy flag is stamped with the request token that raised it — so switchin
 while the previous card's read is still running loads the new card immediately instead
 of leaving it blank until it is reselected.
 
+Two moments need more than one page and get it in bounded rounds instead of waiting for a
+poll that will never come: a turn whose record says it has finished, and a panel that was
+hidden while a turn finished. In both cases the session has stopped working, so polling is
+already off, and the entries left unread are exactly the ones the reader is waiting for.
+The turn key is therefore consumed only while the panel can act on it — consuming it while
+hidden would mark the tail as seen without ever reading it, and the scope effect will not
+reload a card that is already loaded.
+
 Every side is bounded; nothing reads a whole session:
 
 | Limit | Value | Meaning |
@@ -74,12 +87,16 @@ Every side is bounded; nothing reads a whole session:
 | `TRANSCRIPT_EXPORT_BYTE_LIMIT` / `TRANSCRIPT_EXPORT_TIMEOUT_MS` | 32 MiB / 10 s | one `opencode export` |
 | `TRANSCRIPT_CLIENT_ENTRY_LIMIT` | 1 000 | entries the browser holds at once; a live page evicts the oldest shown, an older page never evicts |
 | live polling | 2.5 s, one page, only while the session is working | stops when the card is not running |
+| catch-up rounds | 8 pages | how far one turn-end or return-to-visible refresh walks forward |
 
 Truncation is always labelled: a cut entry says so and states that the terminal
 holds the full text. Tool output starts collapsed so a long run reads as a run,
 and the panel opens on the newest page, follows live output only while the reader
-is near the bottom, keeps its scroll position when older entries are prepended,
-and offers **Jump to latest**. Text is ordinary selectable, scrollable DOM on
+is near the bottom, and offers **Jump to latest**. A page loaded from history holds the
+**row** the reader was looking at (by entry id, plus its distance from the top edge)
+rather than a height delta: a page added above that row has to move the view, a live page
+added below it must not, and one height formula cannot tell the two apart — which
+matters because a poll can commit between the click and the page it asked for. Text is ordinary selectable, scrollable DOM on
 desktop and mobile.
 
 ## Fallbacks are explicit
@@ -124,7 +141,11 @@ and confirm the note about older history appears and no entry repeats; open an
 OpenCode card and confirm its tool rows show output, then compare the session id
 in the panel header with `opencode session list` for that project; on either card
 confirm **Open terminal** still reaches the live terminal and **Stop session**
-still stops the run.
+still stops the run. Two things only show up in the browser: start a long run,
+switch to another tab until the card reports the turn finished, come back, and
+confirm the tail of that turn appears without a click; then scroll back a page of
+history and let it keep running, and confirm the rows on screen do not move when
+new entries arrive.
 
 ## Test surfaces
 
@@ -139,7 +160,11 @@ still stops the run.
   — export through a file (including a CLI that loses a piped tail), oversized
   export, control-character repair, non-session-id refusal.
 - [`web-ui/src/runtime/use-task-transcript.test.tsx`](../../web-ui/src/runtime/use-task-transcript.test.tsx)
-  — newest-page open, de-duplicating live merge, older paging, task switch.
+  — newest-page open, de-duplicating live merge, older paging, task switch,
+  catch-up after a hidden tab, an unanswered tool row losing its anchor.
+- [`web-ui/src/components/detail-panels/transcript-anchor.test.ts`](../../web-ui/src/components/detail-panels/transcript-anchor.ts)
+  — holding the reader's row across a page added above it and a live page added
+  below it.
 - [`web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx)
   — collapsed tool output, truncation labels, fallback with terminal, card
   switching, Stop.
