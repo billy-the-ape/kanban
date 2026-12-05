@@ -23,12 +23,27 @@ import type { RuntimeTaskSessionSummary } from "@/runtime/types";
  * so the two lanes can never both ask about the same task.
  */
 
-/** Tasks already reattached - or already refused - in this page session. */
-const attemptedTaskKeys = new Set<string>();
+/**
+ * Attempts already made, keyed by the task *and by the state of the record that
+ * made asking worth it*. A key answers "have I already asked about this card while
+ * it looked like this", which is the question a crash loop is measured against.
+ * Keying on the task alone would be too coarse: a `running` card spends the key on
+ * a request the server ignores, and the same card after the next Kanban restart is
+ * `interrupted` and genuinely needs the request - from either lane.
+ */
+const attemptedKeys = new Set<string>();
 
-/** Test seam: forget which tasks have been attempted. */
+function attemptKey(
+	workspaceId: string,
+	taskId: string,
+	summary: Pick<RuntimeTaskSessionSummary, "state" | "pid">,
+): string {
+	return `${workspaceId}:${taskId}:${summary.state}:${summary.pid === null ? "detached" : "pid"}`;
+}
+
+/** Test seam: forget which attempts have been recorded. */
 export function resetDetachedPiSessionRestore(): void {
-	attemptedTaskKeys.clear();
+	attemptedKeys.clear();
 }
 
 export interface UseDetachedPiSessionRestoreInput {
@@ -63,14 +78,15 @@ export function useDetachedPiSessionRestore(input: UseDetachedPiSessionRestoreIn
 		if (!recoverable) {
 			return;
 		}
-		// One attempt per task per page session: not one per restarted process (that
-		// is a client-side crash loop), and not one per lane, because the transcript
-		// and the terminal are two views of the same card.
-		const key = `${current.workspaceId}:${current.taskId}`;
-		if (attemptedTaskKeys.has(key)) {
+		// One attempt per card per shape of its record: not one per render or per
+		// restarted process (that is the crash loop this cap exists for), and not one
+		// per lane either, because the transcript and the terminal are two views of
+		// the same card while its record is unchanged.
+		const key = attemptKey(current.workspaceId, current.taskId, summary);
+		if (attemptedKeys.has(key)) {
 			return;
 		}
-		attemptedTaskKeys.add(key);
+		attemptedKeys.add(key);
 		let cancelled = false;
 		const workspaceId = current.workspaceId;
 		const request = {
@@ -83,12 +99,23 @@ export function useDetachedPiSessionRestore(input: UseDetachedPiSessionRestoreIn
 		void getRuntimeTrpcClient(workspaceId)
 			.runtime.startTaskSession.mutate(request)
 			.then((response) => {
-				if (!cancelled && response.ok && response.summary) {
-					current.onRestored?.(response.summary);
+				if (response.ok && response.summary) {
+					if (!cancelled) {
+						current.onRestored?.(response.summary);
+					}
+					return;
 				}
+				// Nothing was reattached, so the cap must not outlive the attempt. A
+				// refusal or a response without a summary leaves the conversation
+				// exactly where it was, and the record can become worth asking about
+				// again later in the same page session; a spent key would silence the
+				// only request that can bring it back, for both lanes at once.
+				attemptedKeys.delete(key);
 			})
 			.catch(() => {
-				// Do not fall back to starting a new conversation if reattachment fails.
+				// Same reasoning for a transport failure, and still no fallback to
+				// starting a new conversation if reattachment fails.
+				attemptedKeys.delete(key);
 			});
 		return () => {
 			cancelled = true;

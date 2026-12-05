@@ -117,6 +117,85 @@ describe("usePersistentTerminalSession", () => {
 		}
 	});
 
+	function createPiSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): RuntimeTaskSessionSummary {
+		return {
+			taskId: "task-a",
+			state: "running",
+			agentId: "pi",
+			workspacePath: "/tmp/task-a",
+			pid: 1234,
+			startedAt: 100,
+			updatedAt: 100,
+			lastOutputAt: 90,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: 90,
+			latestHookActivity: null,
+			...overrides,
+		};
+	}
+
+	function renderPiCard(summary: RuntimeTaskSessionSummary, onSummary?: (summary: RuntimeTaskSessionSummary) => void) {
+		return act(async () => {
+			root.render(
+				<HookHarness
+					taskId="task-a"
+					workspaceId="project-1"
+					sessionStartedAt={summary.startedAt}
+					sessionSummary={summary}
+					baseRef="main"
+					onSummary={onSummary}
+				/>,
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+	}
+
+	it("asks again once the same card turns genuinely recoverable", async () => {
+		// Opened while the process was alive: the server ignores the request, but that
+		// must not be allowed to spend the one request that can recover the
+		// conversation after a later Kanban restart, in the same browser tab.
+		await renderPiCard(createPiSummary({ state: "running", pid: 1234 }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(2);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
+	});
+
+	it("lets a later attempt through after a reattach failed", async () => {
+		// A transport failure leaves the conversation exactly where it was, so the cap
+		// must not outlive the attempt: reopening the card has to be able to try again.
+		restoreTaskSessionMock.mockRejectedValueOnce(new Error("connection lost"));
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		// Reopening the card is a fresh mount, and the failed attempt must not have
+		// spent the card's key for the rest of the page session.
+		act(() => {
+			root.unmount();
+		});
+		root = createRoot(container);
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(2);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
+	});
+
 	it("reattaches a persisted Pi review session exactly once without a prompt", async () => {
 		const onSummary = vi.fn();
 		const saved = {

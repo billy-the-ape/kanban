@@ -346,7 +346,15 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 					: toMeta(response),
 			);
 			setError(response.error ?? null);
-			return true;
+			// Whether the page prepended anything, not merely whether it was refused: a
+			// page can legitimately come back empty (a cursor the server can no longer
+			// see after a resume starts a new session) or be entirely rows already on
+			// screen. The panel releases the staked reading position on `false`, and the
+			// anchor is only retired by a page that changed the first row, so reporting a
+			// page that landed nothing keeps the anchor armed - which parks the layout
+			// effect in its pending branch and silently stops live-follow from scrolling
+			// new entries into view when the reader returns to the bottom.
+			return merge.added > 0;
 		} catch (loadError) {
 			if (isMountedRef.current) {
 				setError(loadError instanceof Error ? loadError.message : String(loadError));

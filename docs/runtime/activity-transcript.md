@@ -108,9 +108,12 @@ conversation. That request used to be a side effect of the terminal panel mounti
 so opening a Pi card on the transcript would have quietly stopped restart recovery —
 an `interrupted` card reading a dead conversation until the reader pressed **Open
 terminal**. [`use-detached-pi-session-restore.ts`](../../web-ui/src/terminal/use-detached-pi-session-restore.ts)
-owns the rule and is called by whichever lane owns the card view; its attempt cap is
-module-level per task, so switching between the transcript and the terminal cannot
-ask twice.
+owns the rule and is called by whichever lane owns the card view. Its attempt cap is
+module-level and keyed per task **and per shape of the session record** (state, and
+whether a pid exists), so the two lanes never ask twice about a card that looks the
+same, while a card that only becomes recoverable later — `running` when it was opened,
+`interrupted` after the next restart — is still allowed to ask. A failed or no-op
+attempt releases its key rather than spending it for the rest of the page session.
 
 ## Fallbacks are explicit
 

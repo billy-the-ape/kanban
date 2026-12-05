@@ -472,6 +472,36 @@ describe("useTaskTranscript", () => {
 		expect(read().ids).toContain("e7");
 	});
 
+	it("tells the panel when an older page landed nothing", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1")], hasOlder: true }))
+			// A resume started a new session, so the cursor this browser would page
+			// from is gone and the page comes back empty.
+			.mockResolvedValueOnce(page({ entries: [], hasOlder: true, cursorUnresolved: true }))
+			// A page of rows that are all already on screen lands nothing either.
+			.mockResolvedValue(page({ entries: [entry("e1")], hasOlder: true }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1"]));
+
+		// `false` is what releases the reading position the panel staked. Reporting a
+		// page that landed nothing keeps the anchor armed, which parks the layout
+		// effect in its pending branch and stops live-follow from following.
+		let applied: boolean | null = null;
+		await act(async () => {
+			applied = (await controls.current?.loadOlder()) ?? null;
+		});
+		expect(applied).toBe(false);
+		expect(read().ids).toEqual(["e1"]);
+
+		let second: boolean | null = null;
+		await act(async () => {
+			second = (await controls.current?.loadOlder()) ?? null;
+		});
+		expect(second).toBe(false);
+		expect(read().ids).toEqual(["e1"]);
+	});
+
 	it("keeps walking back after an older page has landed", async () => {
 		transcriptQueryMock
 			.mockResolvedValueOnce(page({ entries: [entry("e1"), entry("e2")], hasOlder: true }))
