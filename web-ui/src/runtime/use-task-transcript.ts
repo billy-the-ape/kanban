@@ -280,13 +280,21 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			// Safe to build from this render's entries: no live page can land while an
 			// older read is in flight, because the poll and `refresh` both stand down.
 			const merge = mergeTranscriptEntries(entries, response.entries, "above");
+			// Applied before deciding how to report it, blocked or not: on a partial
+			// fit the newest rows of the older page belong at the front of the window,
+			// and a repeated id may carry the tool result the reader is waiting on.
+			// Dropping the result here would show a page that never arrived while
+			// returning true, so the panel would hold a scroll stake for nothing.
+			setEntries(merge.entries);
 			if (merge.blocked) {
+				// The rest of this page, and everything older than it, cannot be shown.
+				// `added > 0` still means rows landed, which is exactly what the panel
+				// needs to keep or release the scroll position it staked.
 				setWindowNote(TRANSCRIPT_WINDOW_FULL_MESSAGE);
 				setMeta((current) => (current ? { ...current, hasOlder: false } : current));
 				return merge.added > 0;
 			}
 			setWindowNote(null);
-			setEntries(merge.entries);
 			setMeta((current) =>
 				current
 					? {

@@ -66,6 +66,7 @@ function page(overrides: Partial<RuntimeTaskTranscriptResponse> = {}): RuntimeTa
 
 interface Snapshot {
 	ids: string[];
+	texts: (string | null)[];
 	hasOlder: boolean;
 	hasNewer: boolean;
 	isLoading: boolean;
@@ -75,6 +76,7 @@ interface Snapshot {
 
 const EMPTY_SNAPSHOT: Snapshot = {
 	ids: [],
+	texts: [],
 	hasOlder: false,
 	hasNewer: false,
 	isLoading: false,
@@ -108,6 +110,7 @@ function Harness({
 	useEffect(() => {
 		onSnapshot({
 			ids: transcript.entries.map((item) => item.id),
+			texts: transcript.entries.map((item) => item.text),
 			hasOlder: transcript.hasOlder,
 			hasNewer: transcript.hasNewer,
 			isLoading: transcript.isLoading,
@@ -513,6 +516,64 @@ describe("useTaskTranscript", () => {
 			await controls.current?.loadOlder();
 		});
 		expect(transcriptQueryMock.mock.calls.length).toBe(calls);
+	});
+
+	it("lands the part of an older page that fits, then stops paging there", async () => {
+		const shown = Array.from({ length: TRANSCRIPT_CLIENT_ENTRY_LIMIT - 10 }, (_, index) => entry(`e${index}`));
+		const olderPage = Array.from({ length: 40 }, (_, index) => entry(`older-${index}`));
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: shown, hasOlder: true }))
+			.mockResolvedValue(page({ entries: olderPage, hasOlder: true }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids.length).toBe(TRANSCRIPT_CLIENT_ENTRY_LIMIT - 10));
+
+		let applied: boolean | null = null;
+		await act(async () => {
+			applied = (await controls.current?.loadOlder()) ?? null;
+		});
+
+		// `true` is the panel's signal that rows really landed, so it keeps the
+		// scroll position it staked before the fetch; the newest 10 of the page fit.
+		expect(applied).toBe(true);
+		expect(read().ids.length).toBe(TRANSCRIPT_CLIENT_ENTRY_LIMIT);
+		expect(read().ids[0]).toBe("older-30");
+		expect(read().ids[1]).toBe("older-31");
+		expect(read().hasOlder).toBe(false);
+		expect(read().message).toContain("terminal");
+	});
+
+	it("keeps the in-place updates of a page the full window could not take", async () => {
+		// The last row shown is a tool call still waiting for its result.
+		const openTool = entry("t1", "running");
+		const shown = [
+			...Array.from({ length: TRANSCRIPT_CLIENT_ENTRY_LIMIT - 1 }, (_, index) => entry(`e${index}`)),
+			openTool,
+		];
+		const fresh = Array.from({ length: 40 }, (_, index) => entry(`older-${index}`));
+		transcriptQueryMock.mockResolvedValueOnce(page({ entries: shown, hasOlder: true })).mockResolvedValue(
+			page({
+				// Nothing here fits, but one row is a tool result for something
+				// already on screen.
+				entries: [{ ...openTool, text: "answered", toolStatus: "completed" }, ...fresh],
+				hasOlder: true,
+			}),
+		);
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids.length).toBe(TRANSCRIPT_CLIENT_ENTRY_LIMIT));
+
+		let applied: boolean | null = null;
+		await act(async () => {
+			applied = (await controls.current?.loadOlder()) ?? null;
+		});
+
+		// Nothing was prepended, so the panel must release the scroll position it
+		// staked...
+		expect(applied).toBe(false);
+		expect(read().ids).toEqual(shown.map((item) => item.id));
+		// ...but the row updated in place cannot be thrown away with the page.
+		expect(read().texts[TRANSCRIPT_CLIENT_ENTRY_LIMIT - 1]).toBe("answered");
 	});
 
 	it("loads the new card while the previous card's read is still running", async () => {

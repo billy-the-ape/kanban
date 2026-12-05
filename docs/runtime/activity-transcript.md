@@ -51,9 +51,11 @@ together — and leaves the panel's note pointing at the terminal.
 The two directions evict differently, on purpose. A live page makes room by dropping
 the **oldest** entries shown, because the reader is at the live end and older history is
 one click away. An older page never evicts anything: the newest entries are where the
-reader came from, and a live poll would simply fetch them back. When the browser window
-is already full, "Load older" stops and says the rest is only in the terminal, instead
-of prepending a page and slicing the same page back off again.
+reader came from, and a live poll would simply fetch them back. If only part of an
+older page fits, that part is shown and paging stops there: the window says the rest is
+only in the terminal, instead of prepending a page and slicing the same page back off
+again. Whatever a page returns is applied before the window reports itself full, so a
+tool result that arrived inside a refused page still updates the row already on screen.
 
 Requests are lane-scoped by kind (`tail`, `older`, `live`). A poll stands down while a
 read the reader started is in flight, a jump supersedes an in-flight older page, and
