@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getTerminalThemeColors, saveThemeId } from "@/hooks/use-theme";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import { resetDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 import { usePersistentTerminalSession } from "@/terminal/use-persistent-terminal-session";
 
 const ensurePersistentTerminalMock = vi.hoisted(() => vi.fn());
@@ -84,6 +85,9 @@ describe("usePersistentTerminalSession", () => {
 		registerTerminalControllerMock.mockReset();
 		restoreTaskSessionMock.mockReset();
 		restoreTaskSessionMock.mockResolvedValue({ ok: true, summary: null });
+		// The reattach cap is deliberately module-level (two lanes must not both ask
+		// about one task), so it has to be released between tests.
+		resetDetachedPiSessionRestore();
 		registerTerminalControllerMock.mockReturnValue(() => {});
 		ensurePersistentTerminalMock.mockImplementation(() => createPersistentTerminalMock());
 		window.localStorage.clear();

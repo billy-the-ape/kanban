@@ -41,6 +41,7 @@ import type {
 import { useRuntimeWorkspaceChanges } from "@/runtime/use-runtime-workspace-changes";
 import { useTaskWorkspaceStateVersionValue } from "@/stores/workspace-metadata-store";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
+import { useDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
 import { useWindowEvent } from "@/utils/react-use";
 import { formatPullRequestLabel } from "@/utils/task-pull-requests";
@@ -714,6 +715,20 @@ export function CardDetailView({
 		agentPanelKeyRef.current = agentPanelKey;
 		setAgentPanelView("activity");
 	}, [agentPanelKey]);
+	// AA-ACTIVITY / AA-P1: opening a Pi card is what reattaches a conversation whose
+	// process was lost with the previous Kanban process. That used to happen only as
+	// a side effect of the terminal panel being mounted, so it now runs from whichever
+	// lane owns the card view - otherwise a Pi card that opens on the transcript reads
+	// a dead conversation until the reader presses `Open terminal`. The hook caps
+	// itself to one attempt per task, so switching lanes cannot ask twice.
+	useDetachedPiSessionRestore({
+		enabled: showActivityTranscript && agentPanelView === "activity" && isTaskTerminalEnabled,
+		workspaceId: currentProjectId,
+		taskId: selection.card.id,
+		baseRef: selection.card.baseRef,
+		sessionSummary,
+		onRestored: onSessionSummary,
+	});
 	const availablePaths = useMemo(() => {
 		if (!runtimeFiles || runtimeFiles.length === 0) {
 			return [];

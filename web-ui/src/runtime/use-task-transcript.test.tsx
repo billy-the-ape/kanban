@@ -67,6 +67,7 @@ function page(overrides: Partial<RuntimeTaskTranscriptResponse> = {}): RuntimeTa
 interface Snapshot {
 	ids: string[];
 	texts: (string | null)[];
+	error: string | null;
 	hasOlder: boolean;
 	hasNewer: boolean;
 	isLoading: boolean;
@@ -77,6 +78,7 @@ interface Snapshot {
 const EMPTY_SNAPSHOT: Snapshot = {
 	ids: [],
 	texts: [],
+	error: null,
 	hasOlder: false,
 	hasNewer: false,
 	isLoading: false,
@@ -111,6 +113,7 @@ function Harness({
 		onSnapshot({
 			ids: transcript.entries.map((item) => item.id),
 			texts: transcript.entries.map((item) => item.text),
+			error: transcript.error,
 			hasOlder: transcript.hasOlder,
 			hasNewer: transcript.hasNewer,
 			isLoading: transcript.isLoading,
@@ -119,6 +122,7 @@ function Harness({
 		});
 	}, [
 		transcript.entries,
+		transcript.error,
 		transcript.hasNewer,
 		transcript.hasOlder,
 		transcript.isLoading,
@@ -603,6 +607,46 @@ describe("useTaskTranscript", () => {
 			await Promise.resolve();
 		});
 		expect(readCardB().ids).toEqual(["b1"]);
+	});
+
+	it("clears a failed poll once the transcript moves on", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1")] }))
+			.mockRejectedValueOnce(new Error("runtime unavailable"))
+			.mockResolvedValue(page({ entries: [entry("e2", "back to normal")] }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1"]));
+
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+		expect(read().error).toBe("runtime unavailable");
+
+		// The banner's own dismiss button runs this same path, so a live round that
+		// answered has to be what retires it.
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+		expect(read().ids).toEqual(["e1", "e2"]);
+		expect(read().error).toBeNull();
+	});
+
+	it("walks every page a finished turn left unread", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("a1")] }))
+			.mockResolvedValueOnce(page({ entries: [entry("a2")], hasNewer: true }))
+			.mockResolvedValue(page({ entries: [entry("a3")], hasNewer: false }));
+
+		const read = await mount({ taskId: "task-a", turnKey: "running:1" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["a1"]));
+
+		await mount({ taskId: "task-a", turnKey: "awaiting_review:1" });
+
+		// Each round must ask past what the previous round actually applied, so a
+		// second page is fetched from the new edge rather than the old one.
+		await vi.waitFor(() => expect(read().ids).toEqual(["a1", "a2", "a3"]));
+		expect(transcriptQueryMock.mock.calls.slice(1).map((call) => call[0]?.after)).toEqual(["a1", "a2"]);
 	});
 
 	it("catches a finished turn up when the panel becomes visible again", async () => {

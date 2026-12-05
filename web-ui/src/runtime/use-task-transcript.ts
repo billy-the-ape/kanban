@@ -197,9 +197,12 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	const busyRef = useRef({ tail: false, older: false, live: false });
 	const busyTokenRef = useRef({ tail: 0, older: 0, live: 0 });
 	const isMountedRef = useRef(true);
-	// The freshest state, read when a response lands. `entries` and `meta` are only
-	// current as of the last render, so a page merged from them is built from a
-	// snapshot taken before any read that has committed since the request was made.
+	// The state as of the last *write*, not the last render. React renders
+	// asynchronously, and a caller that continues in a microtask - a catch-up loop
+	// reading the flag the previous round just applied - runs before the component
+	// re-renders or flushes its effects, so a ref synced from state in `useEffect`
+	// would hand it the value from before that round. Every write goes through
+	// `applyEntries`/`applyMeta`, which set the ref and the state together.
 	const entriesRef = useRef<RuntimeTranscriptEntry[]>(entries);
 	const metaRef = useRef<TranscriptPageMeta | null>(meta);
 
@@ -210,13 +213,15 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		};
 	}, []);
 
-	useEffect(() => {
-		entriesRef.current = entries;
-	}, [entries]);
+	const applyEntries = useCallback((next: RuntimeTranscriptEntry[]) => {
+		entriesRef.current = next;
+		setEntries(next);
+	}, []);
 
-	useEffect(() => {
-		metaRef.current = meta;
-	}, [meta]);
+	const applyMeta = useCallback((next: TranscriptPageMeta | null) => {
+		metaRef.current = next;
+		setMeta(next);
+	}, []);
 
 	const isStale = useCallback((kind: TranscriptReadKind, token: number, requestedScope: string) => {
 		return !isMountedRef.current || requestTokenRef.current[kind] !== token || scopeKeyRef.current !== requestedScope;
@@ -266,11 +271,11 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		if (!response) {
 			return false;
 		}
-		setEntries(response.entries);
-		setMeta(toMeta(response));
+		applyEntries(response.entries);
+		applyMeta(toMeta(response));
 		setError(response.error ?? null);
 		return true;
-	}, [read]);
+	}, [applyEntries, applyMeta, read]);
 
 	const loadOlder = useCallback(async (): Promise<boolean> => {
 		if (isLoadingOlder || isBusy("older") || !enabled) {
@@ -317,23 +322,26 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				// `added > 0` still means rows landed, which is exactly what the panel
 				// needs to keep or release the scroll position it staked.
 				setWindowNote(TRANSCRIPT_WINDOW_FULL_MESSAGE);
-				setMeta((current) => (current ? { ...current, hasOlder: false } : current));
+				if (metaRef.current) {
+					applyMeta({ ...metaRef.current, hasOlder: false });
+				}
 				return merge.added > 0;
 			}
 			setWindowNote(null);
-			setMeta((current) =>
-				current
+			const shownMeta = metaRef.current;
+			applyMeta(
+				shownMeta
 					? {
 							...toMeta(response),
 							// A cursor the server cannot see means the older history is
 							// outside what Kanban reads: stop here and say so.
 							hasOlder: response.cursorUnresolved ? false : response.hasOlder,
-							nextCursor: current.nextCursor,
+							nextCursor: shownMeta.nextCursor,
 							// An older page always reports newer activity past it, which is
 							// true of the server and irrelevant to a reader who is already at
 							// the live end: only the live edge may clear this flag.
-							hasNewer: current.hasNewer,
-							turn: response.turn ?? current.turn,
+							hasNewer: shownMeta.hasNewer,
+							turn: response.turn ?? shownMeta.turn,
 						}
 					: toMeta(response),
 			);
@@ -349,7 +357,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				setIsLoadingOlder(false);
 			}
 		}
-	}, [enabled, isBusy, isLoadingOlder, meta?.prevCursor, read, windowNote]);
+	}, [applyEntries, applyMeta, enabled, isBusy, isLoadingOlder, meta?.prevCursor, read, windowNote]);
 
 	/**
 	 * Pulls what is newer than the newest entry shown, plus anything still open,
@@ -367,12 +375,12 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 	 * unanswered, because a result would have been folded into it before anything
 	 * else was written, so it stops anchoring and the live end takes over.
 	 */
-	const followLive = useCallback(async (): Promise<void> => {
+	const followLive = useCallback(async (): Promise<boolean> => {
 		const shown = entriesRef.current;
 		const newestId = shown.at(-1)?.id ?? null;
 		if (newestId === null) {
 			await loadNewest();
-			return;
+			return metaRef.current?.hasNewer ?? false;
 		}
 		// The oldest open row a bounded page can still reach from the live edge.
 		const reachable = Math.max(0, shown.length - TRANSCRIPT_LIVE_PAGE_ENTRIES);
@@ -399,24 +407,35 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			"live",
 		);
 		if (!response) {
-			return;
+			// Superseded, so this round applied nothing and reports nothing about the
+			// live edge; the caller stops rather than looping on a stale flag.
+			return false;
 		}
 		if (cursorRequested !== null && response.cursorUnresolved) {
 			// The entry this browser holds is gone from the readable window (a resume
 			// started a new session), so there is nothing to stitch: re-open on the
 			// newest page.
 			await loadNewest();
-			return;
+			return metaRef.current?.hasNewer ?? false;
 		}
 		if (response.entries.length > 0) {
-			setEntries((current) => mergeTranscriptEntries(current, response.entries, "below").entries);
+			applyEntries(mergeTranscriptEntries(entriesRef.current, response.entries, "below").entries);
 		}
-		setMeta((current) =>
-			current
-				? { ...toMeta(response), prevCursor: current.prevCursor, hasOlder: current.hasOlder }
+		const shownMeta = metaRef.current;
+		applyMeta(
+			shownMeta
+				? { ...toMeta(response), prevCursor: shownMeta.prevCursor, hasOlder: shownMeta.hasOlder }
 				: toMeta(response),
 		);
-	}, [loadNewest, read]);
+		// A read that answered has nothing to warn about. `loadNewest` and `loadOlder`
+		// already rewrite `error` from their own responses; a live round that left the
+		// previous failure in place kept the banner - and a banner whose dismiss button
+		// runs this same code could never clear itself.
+		setError(response.error ?? null);
+		// Returned rather than re-read from `metaRef` by the caller, so a catch-up loop
+		// cannot be one render behind the round that decided it.
+		return response.hasNewer;
+	}, [applyEntries, applyMeta, loadNewest, read]);
 
 	const refresh = useCallback(async (): Promise<void> => {
 		// Live catch-up never displaces a read the reader started.
@@ -450,8 +469,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 		setIsRefreshing(true);
 		try {
 			for (let round = 0; round < TRANSCRIPT_CATCH_UP_ROUNDS; round += 1) {
-				await followLive();
-				if (!metaRef.current?.hasNewer) {
+				if (!(await followLive())) {
 					return;
 				}
 			}
@@ -494,8 +512,8 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			requestTokenRef.current.tail += 1;
 			requestTokenRef.current.older += 1;
 			requestTokenRef.current.live += 1;
-			setEntries([]);
-			setMeta(null);
+			applyEntries([]);
+			applyMeta(null);
 			setError(null);
 			setWindowNote(null);
 		}
@@ -517,7 +535,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 				}
 			}
 		})();
-	}, [enabled, loadNewest, scopeKey]);
+	}, [applyEntries, applyMeta, enabled, loadNewest, scopeKey]);
 
 	// A turn that just ended wrote its last entries after the previous poll, so
 	// the session record changing state pulls whatever is new.
