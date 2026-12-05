@@ -160,6 +160,8 @@ import type {
 	RuntimeTaskSessionStopResponse,
 	RuntimeTaskTrackingStateRequest,
 	RuntimeTaskTrackingStateResponse,
+	RuntimeTaskTranscriptRequest,
+	RuntimeTaskTranscriptResponse,
 	RuntimeTaskWorkspaceInfoRequest,
 	RuntimeTaskWorkspaceInfoResponse,
 	RuntimeTaskWorkspaceMaintenanceReport,
@@ -332,6 +334,8 @@ import {
 	runtimeTaskSessionStopResponseSchema,
 	runtimeTaskTrackingStateRequestSchema,
 	runtimeTaskTrackingStateResponseSchema,
+	runtimeTaskTranscriptRequestSchema,
+	runtimeTaskTranscriptResponseSchema,
 	runtimeTaskWorkspaceInfoRequestSchema,
 	runtimeTaskWorkspaceInfoResponseSchema,
 	runtimeTaskWorkspaceMaintenanceReportSchema,
@@ -477,6 +481,14 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskChatMessagesRequest,
 		) => Promise<RuntimeTaskChatMessagesResponse>;
+		// AA-ACTIVITY: one bounded page of a task's structured transcript (Pi and
+		// OpenCode). Cursor-paged by the agent's own entry ids so a refresh, a
+		// reconnect, or a switch to another card can neither duplicate a page nor
+		// pull in another task's conversation.
+		getTaskTranscript: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskTranscriptRequest,
+		) => Promise<RuntimeTaskTranscriptResponse>;
 		getClineSlashCommands: (scope: RuntimeTrpcWorkspaceScope | null) => Promise<RuntimeSlashCommandsResponse>;
 		sendTaskChatMessage: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -954,6 +966,13 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeTaskChatMessagesResponseSchema)
 			.query(async ({ ctx, input }) => {
 				return await ctx.runtimeApi.getTaskChatMessages(ctx.workspaceScope, input);
+			}),
+		// AA-ACTIVITY: browser-native Activity transcript for Pi and OpenCode cards.
+		taskTranscript: workspaceProcedure
+			.input(runtimeTaskTranscriptRequestSchema)
+			.output(runtimeTaskTranscriptResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.runtimeApi.getTaskTranscript(ctx.workspaceScope, input);
 			}),
 		getClineSlashCommands: t.procedure.output(runtimeSlashCommandsResponseSchema).query(async ({ ctx }) => {
 			return await ctx.runtimeApi.getClineSlashCommands(ctx.workspaceScope);

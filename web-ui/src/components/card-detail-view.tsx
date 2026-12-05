@@ -1,10 +1,12 @@
 import type { DropResult } from "@hello-pangea/dnd";
+import { isTaskTranscriptAgent } from "@runtime-agent-transcript-support";
 import { getOrderedTaskPullRequests } from "@runtime-pull-request-links";
 import { Files, GitCompareArrows, GitPullRequest, Link, Maximize2, MessageSquare, Minimize2, X } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { notifyError } from "@/components/app-toaster";
+import { ActivityTranscriptPanel } from "@/components/detail-panels/activity-transcript-panel";
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { ClineAgentChatPanel, type ClineAgentChatPanelHandle } from "@/components/detail-panels/cline-agent-chat-panel";
 import { ColumnContextPanel } from "@/components/detail-panels/column-context-panel";
@@ -39,6 +41,7 @@ import type {
 import { useRuntimeWorkspaceChanges } from "@/runtime/use-runtime-workspace-changes";
 import { useTaskWorkspaceStateVersionValue } from "@/stores/workspace-metadata-store";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
+import { useDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
 import { useWindowEvent } from "@/utils/react-use";
 import { formatPullRequestLabel } from "@/utils/task-pull-requests";
@@ -476,6 +479,7 @@ export function CardDetailView({
 	onBottomTerminalSendAgentCommand,
 	isBottomTerminalExpanded,
 	onBottomTerminalToggleExpand,
+	onStopTaskSession,
 	isDocumentVisible = true,
 	onClineSettingsSaved,
 	onTaskClineSettingsChanged,
@@ -548,6 +552,8 @@ export function CardDetailView({
 	onBottomTerminalSendAgentCommand?: () => void;
 	isBottomTerminalExpanded?: boolean;
 	onBottomTerminalToggleExpand?: () => void;
+	/** Stops the card's agent session through the same path the terminal lane uses. */
+	onStopTaskSession?: (taskId: string) => Promise<void> | void;
 	isDocumentVisible?: boolean;
 	onClineSettingsSaved?: () => void;
 	onTaskClineSettingsChanged?: (settings: {
@@ -692,6 +698,37 @@ export function CardDetailView({
 	const isTaskTerminalEnabled = selection.column.id === "in_progress" || selection.column.id === "review";
 	const effectiveTaskAgentId = sessionSummary?.agentId ?? selection.card.agentId ?? selectedAgentId;
 	const showClineAgentChatPanel = isNativeClineAgentSelected(effectiveTaskAgentId);
+	// AA-ACTIVITY: Pi and OpenCode detail views open on the structured transcript.
+	// The rule is the runtime's own, so the lane never offers a transcript for an
+	// agent whose history the server would then fail to read.
+	const showActivityTranscript = !showClineAgentChatPanel && isTaskTranscriptAgent(effectiveTaskAgentId);
+	// The terminal stays in this same slot for input and approvals, and the switch
+	// belongs to the card being read: opening it here must not leave the next card
+	// opened on the terminal.
+	const [agentPanelView, setAgentPanelView] = useState<"activity" | "terminal">("activity");
+	const agentPanelKey = `${currentProjectId ?? "none"}:${selection.card.id}`;
+	const agentPanelKeyRef = useRef(agentPanelKey);
+	useEffect(() => {
+		if (agentPanelKeyRef.current === agentPanelKey) {
+			return;
+		}
+		agentPanelKeyRef.current = agentPanelKey;
+		setAgentPanelView("activity");
+	}, [agentPanelKey]);
+	// AA-ACTIVITY / AA-P1: opening a Pi card is what reattaches a conversation whose
+	// process was lost with the previous Kanban process. That used to happen only as
+	// a side effect of the terminal panel being mounted, so it now runs from whichever
+	// lane owns the card view - otherwise a Pi card that opens on the transcript reads
+	// a dead conversation until the reader presses `Open terminal`. The hook caps
+	// itself to one attempt per task, so switching lanes cannot ask twice.
+	useDetachedPiSessionRestore({
+		enabled: showActivityTranscript && agentPanelView === "activity" && isTaskTerminalEnabled,
+		workspaceId: currentProjectId,
+		taskId: selection.card.id,
+		baseRef: selection.card.baseRef,
+		sessionSummary,
+		onRestored: onSessionSummary,
+	});
 	const availablePaths = useMemo(() => {
 		if (!runtimeFiles || runtimeFiles.length === 0) {
 			return [];
@@ -870,6 +907,36 @@ export function CardDetailView({
 					: null
 			}
 		/>
+	) : showActivityTranscript && agentPanelView === "activity" ? (
+		<ActivityTranscriptPanel
+			taskId={selection.card.id}
+			workspaceId={currentProjectId}
+			summary={sessionSummary}
+			taskColumnId={selection.column.id}
+			isVisible={isDocumentVisible}
+			onOpenTerminal={() => setAgentPanelView("terminal")}
+			onStopSession={onStopTaskSession ? () => onStopTaskSession(selection.card.id) : undefined}
+			onCommit={onAgentCommitTask ? () => onAgentCommitTask(selection.card.id) : undefined}
+			onOpenPr={onAgentOpenPrTask ? () => onAgentOpenPrTask(selection.card.id) : undefined}
+			isCommitLoading={agentCommitTaskLoadingById?.[selection.card.id] ?? false}
+			isOpenPrLoading={agentOpenPrTaskLoadingById?.[selection.card.id] ?? false}
+			showMoveToTrash={showMoveToTrashActions}
+			onMoveToTrash={onMoveToTrash}
+			isMoveToTrashLoading={isMoveToTrashLoading}
+			showComplete={showCompleteActions}
+			onComplete={onComplete}
+			isCompleteLoading={isCompleteLoading}
+			onCancelAutomaticAction={
+				selection.card.autoReviewEnabled === true && onCancelAutomaticTaskAction
+					? () => onCancelAutomaticTaskAction(selection.card.id)
+					: undefined
+			}
+			cancelAutomaticActionLabel={
+				selection.card.autoReviewEnabled === true
+					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
+					: null
+			}
+		/>
 	) : (
 		<AgentTerminalPanel
 			taskId={selection.card.id}
@@ -884,6 +951,7 @@ export function CardDetailView({
 			isOpenPrLoading={agentOpenPrTaskLoadingById?.[selection.card.id] ?? false}
 			showSessionToolbar={false}
 			showStopControl={isTaskTerminalEnabled}
+			onBackToActivity={showActivityTranscript ? () => setAgentPanelView("activity") : undefined}
 			autoFocus
 			showMoveToTrash={showMoveToTrashActions}
 			onMoveToTrash={onMoveToTrash}

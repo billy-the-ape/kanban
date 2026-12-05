@@ -8,6 +8,7 @@ import {
 	buildOpenCodeOverlayConfigContent,
 	buildOpenCodePluginManifestContent,
 	describeOpenCodeCompatibility,
+	exportOpenCodeSession,
 	extractOpenCodeModelFromConfig,
 	formatOpenCodeVersion,
 	getOpenCodeConfigLocationHints,
@@ -19,6 +20,7 @@ import {
 	KANBAN_OPENCODE_MODEL_ENV,
 	OPENCODE_MINIMUM_VERSION,
 	OPENCODE_PINNED_VERSION,
+	parseOpenCodeExportJson,
 	parseOpenCodeUserConfig,
 	parseOpenCodeVersion,
 	probeOpenCodeVersion,
@@ -380,5 +382,152 @@ describe("OpenCode session probe (AA-O1a)", () => {
 		).resolves.toBeNull();
 		// A value too short to be a real id is rejected before the CLI is asked.
 		await expect(verifyOpenCodeSession("no", { binary: failingPath, cwd: tempWorkspace ?? "" })).resolves.toBe(false);
+	});
+});
+
+describe("exportOpenCodeSession", () => {
+	const sessionId = "ses_08f7c2a9b1eF4d";
+
+	it("returns the exported document for a session the CLI knows", async () => {
+		const exportPath = writeFixtureScript(
+			"opencode-export-ok.sh",
+			`cat <<'JSON'
+{
+  "info": { "id": "ses_08f7c2a9b1eF4d", "title": "Fix the flaky test" },
+  "messages": [{ "parts": [{ "type": "text", "text": "Reading the spec." }] }]
+}
+JSON`,
+		);
+
+		const result = await exportOpenCodeSession({ sessionId, binary: exportPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.ok).toBe(true);
+		expect((result.payload?.info as { title?: string }).title).toBe("Fix the flaky test");
+	});
+
+	it("keeps a history whose strings carried raw terminal bytes", async () => {
+		// A tool result holding terminal output reaches the export with a literal
+		// newline and a literal escape sequence inside the JSON string, which stops
+		// a strict parse and would otherwise throw the session's whole history away.
+		const exportPath = writeFixtureScript(
+			"opencode-export-control-chars.sh",
+			`cat <<'JSON'
+{"info":{"id":"ses_08f7c2a9b1eF4d"},"messages":[{"parts":[{"type":"tool","state":{"output":"first line
+second line\u001b[0m"}}]}]}
+JSON`,
+		);
+
+		const result = await exportOpenCodeSession({ sessionId, binary: exportPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.error).toBe(null);
+		expect(result.ok).toBe(true);
+		const messages = result.payload?.messages as { parts: { state: { output: string } }[] }[];
+		const output = messages[0]?.parts[0]?.state.output ?? "";
+		expect(output).toContain("first line\nsecond line");
+		expect(output).toContain("[0m");
+	});
+
+	it("says so when the document is not readable at all", async () => {
+		const exportPath = writeFixtureScript("opencode-export-broken.sh", "echo 'opencode is thinking...'");
+
+		const result = await exportOpenCodeSession({ sessionId, binary: exportPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("Could not read opencode export");
+		expect(result.payload).toBeNull();
+	});
+
+	it("waits for output a child left in the pipe after it exited", async () => {
+		// A CLI that forks a server exits while its output is still flowing, and
+		// Node reports `close` before the streams drain. Settling there used to hand
+		// back an empty or half-a-document read that looked like a broken history.
+		const payloadPath = join(tempWorkspace ?? "", "opencode-export-deferred-payload.json");
+		const scriptPath = join(tempWorkspace ?? "", "opencode-export-deferred.sh");
+		const text = "b".repeat(200_000);
+		writeFileSync(
+			payloadPath,
+			`{"info":{"id":"ses_08f7c2a9b1eF4d"},"messages":[{"parts":[{"type":"text","text":"${text}"}]}]}`,
+			"utf8",
+		);
+		writeFileSync(
+			scriptPath,
+			`#!/bin/sh
+cat ${JSON.stringify(payloadPath)} &
+exit 0
+`,
+			{ mode: 0o755 },
+		);
+
+		const result = await exportOpenCodeSession({ sessionId, binary: scriptPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.error).toBe(null);
+		const messages = result.payload?.messages as { parts: { text?: string }[] }[];
+		expect(messages[0]?.parts[0]?.text?.length).toBe(text.length);
+	});
+
+	it("reads the export through a file, never a pipe", async () => {
+		// The pinned CLI loses the tail of a large export when stdout is a pipe, so a
+		// CLI with that behavior has to be readable anyway. The fixture reports what
+		// its stdout actually is: a regular file means Kanban redirected the output,
+		// anything else means a pipe would have eaten the tail.
+		const payloadPath = join(tempWorkspace ?? "", "opencode-export-stdout-kind.json");
+		const scriptPath = join(tempWorkspace ?? "", "opencode-export-stdout-kind.sh");
+		writeFileSync(
+			payloadPath,
+			`{"info":{"id":"ses_08f7c2a9b1eF4d"},"messages":[{"parts":[{"type":"text","text":"whole document"}]}]}`,
+			"utf8",
+		);
+		writeFileSync(
+			scriptPath,
+			`#!/bin/sh
+if [ ! -f /dev/stdout ]; then printf 'cut off mid-string'; exit 0; fi
+cat ${JSON.stringify(payloadPath)}
+`,
+			{ mode: 0o755 },
+		);
+
+		const result = await exportOpenCodeSession({ sessionId, binary: scriptPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.error).toBe(null);
+		const messages = result.payload?.messages as { parts: { text?: string }[] }[];
+		expect(messages[0]?.parts[0]?.text).toBe("whole document");
+	});
+
+	it("captures a large export whole", async () => {
+		// A finished agent turn is megabytes of tool output, and the CLI exits the
+		// moment it has written everything, so the capture has to wait for the
+		// streams to drain: otherwise the history arrives cut off mid-string.
+		const text = "a".repeat(300_000);
+		const document = `{"info":{"id":"ses_08f7c2a9b1eF4d"},"messages":[{"parts":[{"type":"text","text":"${text}"}]}]}`;
+		const exportPath = join(tempWorkspace ?? "", "opencode-export-large.sh");
+		writeFileSync(exportPath, `#!/bin/sh\nprintf '%s' ${JSON.stringify(document)}\n`, { mode: 0o755 });
+
+		const result = await exportOpenCodeSession({ sessionId, binary: exportPath, cwd: tempWorkspace ?? "" });
+
+		expect(result.error).toBe(null);
+		const messages = result.payload?.messages as { parts: { text?: string }[] }[];
+		expect(messages[0]?.parts[0]?.text?.length).toBe(text.length);
+	});
+
+	it("never asks the CLI about a value that is not a session id", async () => {
+		const exportPath = writeFixtureScript("opencode-export-must-not-run.sh", "exit 1");
+
+		const result = await exportOpenCodeSession({
+			sessionId: "../../etc/passwd",
+			binary: exportPath,
+			cwd: tempWorkspace ?? "",
+		});
+
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("Not an OpenCode session id");
+	});
+
+	it("repairs only strings, so a pretty-printed document still parses", () => {
+		const pretty = `{
+  "info": { "id": "ses_08f7c2a9b1eF4d" },
+  "messages": []
+}`;
+		expect(parseOpenCodeExportJson(pretty)).toEqual({ info: { id: "ses_08f7c2a9b1eF4d" }, messages: [] });
+		expect(() => parseOpenCodeExportJson("still not json")).toThrow();
 	});
 });

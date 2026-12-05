@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdtemp, open, readFile, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+
+import { TRANSCRIPT_EXPORT_BYTE_LIMIT, TRANSCRIPT_EXPORT_TIMEOUT_MS } from "../core/api-contract";
 
 /**
  * AA-O1: the single boundary where Kanban encodes OpenCode-specific facts.
@@ -99,23 +101,168 @@ function toSpawnEnv(env: Record<string, string | undefined> | undefined): NodeJS
 	return merged;
 }
 
+interface FileCaptureResult {
+	exitCode: number | null;
+	/** Whole-file stdout, or `""` when the file was larger than `maxOutputBytes`
+	 * (then `stdoutTruncated` is true): the file size is checked before it is read,
+	 * so an oversized export is never partially returned as if it were a history. */
+	stdout: string;
+	stderr: string;
+	timedOut: boolean;
+	stdoutTruncated: boolean;
+	failure: string | null;
+}
+
+/**
+ * Runs one command with stdout redirected into a temporary file.
+ *
+ * A pipe is not usable for a session export: the pinned CLI writes the whole
+ * session and exits, and the tail of that write is lost when the destination is
+ * a pipe under backpressure (measured on 1.19.6: a 330 KB export arrives 190 KB
+ * short on some reads, which parses as a corrupt history). A regular file has no
+ * backpressure, so the bytes are all present once the process is gone. Output
+ * stays bounded by `maxOutputBytes`, checked against the file size before it is
+ * read, and the file is removed either way.
+ */
+async function captureToFile(
+	binary: string,
+	args: string[],
+	options: { cwd: string; env?: Record<string, string | undefined>; timeoutMs: number; maxOutputBytes: number },
+): Promise<FileCaptureResult> {
+	let directory: string;
+	try {
+		directory = await mkdtemp(join(tmpdir(), "kanban-opencode-export-"));
+	} catch (error) {
+		return {
+			exitCode: null,
+			stdout: "",
+			stderr: "",
+			timedOut: false,
+			stdoutTruncated: false,
+			failure: error instanceof Error ? error.message : String(error),
+		};
+	}
+	const outputPath = join(directory, "export.json");
+	try {
+		const handle = await open(outputPath, "w");
+		const result = await new Promise<{
+			exitCode: number | null;
+			stderr: string;
+			timedOut: boolean;
+			failure: string | null;
+		}>((resolve) => {
+			let child: ReturnType<typeof spawn>;
+			try {
+				child = spawn(binary, args, {
+					cwd: options.cwd,
+					env: toSpawnEnv(options.env),
+					stdio: ["ignore", handle.fd, "pipe"],
+				});
+			} catch (error) {
+				void handle.close();
+				resolve({
+					exitCode: null,
+					stderr: "",
+					timedOut: false,
+					failure: error instanceof Error ? error.message : String(error),
+				});
+				return;
+			}
+			let stderr = "";
+			let timedOut = false;
+			let settled = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				child.kill("SIGKILL");
+			}, options.timeoutMs);
+			const finish = (value: {
+				exitCode: number | null;
+				stderr: string;
+				timedOut: boolean;
+				failure: string | null;
+			}): void => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				clearTimeout(timer);
+				void handle.close();
+				resolve(value);
+			};
+			// Stderr stays a pipe because only a short failure line matters, and it
+			// is drained so a chatty CLI cannot block on a full buffer.
+			child.stderr?.on("data", (chunk: Buffer) => {
+				if (stderr.length < 8192) {
+					stderr += chunk.toString();
+				}
+			});
+			child.on("error", (error: Error) => {
+				finish({ exitCode: null, stderr, timedOut, failure: error.message });
+			});
+			child.on("close", (code) => {
+				finish({ exitCode: timedOut ? null : code, stderr, timedOut, failure: null });
+			});
+		});
+		if (result.failure !== null) {
+			return { ...result, stdout: "", stdoutTruncated: false };
+		}
+		const size = (await stat(outputPath)).size;
+		if (size > options.maxOutputBytes) {
+			return { ...result, stdout: "", stdoutTruncated: true };
+		}
+		return { ...result, stdout: await readFile(outputPath, "utf8"), stdoutTruncated: false };
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
 interface SpawnCaptureResult {
 	exitCode: number | null;
 	stdout: string;
 	stderr: string;
 	timedOut: boolean;
 	failure: string | null;
+	/** True when stdout hit `maxOutputBytes` and stopped growing. */
+	stdoutTruncated: boolean;
+}
+
+interface CapturedStream {
+	parts: Buffer[];
+	bytes: number;
+	truncated: boolean;
+}
+
+function appendChunk(target: CapturedStream, chunk: Buffer, maxOutputBytes: number): void {
+	if (target.truncated) {
+		return;
+	}
+	const remaining = maxOutputBytes - target.bytes;
+	if (chunk.length >= remaining) {
+		if (remaining > 0) {
+			target.parts.push(chunk.subarray(0, remaining));
+			target.bytes = maxOutputBytes;
+		}
+		target.truncated = true;
+		return;
+	}
+	target.parts.push(chunk);
+	target.bytes += chunk.length;
 }
 
 /**
  * Runs one short-lived OpenCode command and captures bounded output. Used for
- * version and session-existence probes, so a hung CLI must never pin the
- * launch path: the child is killed once `timeoutMs` elapses.
+ * version and session-existence probes, so a hung CLI must never pin the launch
+ * path: the child is killed once `timeoutMs` elapses.
+ *
+ * The answer arrives with the output *streams*, not with the exit: an agent that
+ * finished writing megabytes exits while the pipe is still draining, and Node
+ * emits `close` first. Resolving there returns a document cut off mid-string,
+ * which reads as a corrupt history, so both streams must reach end-of-file.
  */
 function spawnCapture(
 	binary: string,
 	args: string[],
-	options: { cwd: string; env?: Record<string, string | undefined>; timeoutMs: number },
+	options: { cwd: string; env?: Record<string, string | undefined>; timeoutMs: number; maxOutputBytes?: number },
 ): Promise<SpawnCaptureResult> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
@@ -131,32 +278,81 @@ function spawnCapture(
 				stdout: "",
 				stderr: "",
 				timedOut: false,
+				stdoutTruncated: false,
 				failure: error instanceof Error ? error.message : String(error),
 			});
 			return;
 		}
-		let stdout = "";
-		let stderr = "";
+		const stdout: CapturedStream = { parts: [], bytes: 0, truncated: false };
+		const stderr: CapturedStream = { parts: [], bytes: 0, truncated: false };
 		let timedOut = false;
+		let settled = false;
+		let closed = false;
+		let exitCode: number | null = null;
+		// A version probe needs kilobytes; a session export needs megabytes, and
+		// stopping one mid-JSON would read as a corrupt history, so stopping is
+		// reported instead of hidden.
+		const maxOutputBytes = options.maxOutputBytes ?? 65536;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			child.kill("SIGKILL");
 		}, options.timeoutMs);
-		const append = (current: string, chunk: Buffer | string): string =>
-			current.length >= 65536 ? current : current + chunk.toString();
-		child.stdout?.on("data", (chunk: Buffer | string) => {
-			stdout = append(stdout, chunk);
+		const decode = (stream: CapturedStream): string =>
+			stream.parts.length === 0 ? "" : Buffer.concat(stream.parts).toString("utf8");
+		const finish = (result: SpawnCaptureResult): void => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timer);
+			resolve(result);
+		};
+		// `close` only means the process is gone. A writer that outlives it - the
+		// common case for a CLI that forks a server - keeps the pipe open, so the
+		// captured text is only complete once both streams report end-of-file.
+		let stdoutEnded = child.stdout === null;
+		let stderrEnded = child.stderr === null;
+		const settleWhenDrained = (): void => {
+			if (!closed || !stdoutEnded || !stderrEnded) {
+				return;
+			}
+			finish({
+				exitCode: timedOut ? null : exitCode,
+				stdout: decode(stdout),
+				stderr: decode(stderr),
+				timedOut,
+				stdoutTruncated: stdout.truncated,
+				failure: null,
+			});
+		};
+		child.stdout?.on("data", (chunk: Buffer) => {
+			appendChunk(stdout, chunk, maxOutputBytes);
 		});
-		child.stderr?.on("data", (chunk: Buffer | string) => {
-			stderr = append(stderr, chunk);
+		child.stderr?.on("data", (chunk: Buffer) => {
+			appendChunk(stderr, chunk, maxOutputBytes);
+		});
+		child.stdout?.on("end", () => {
+			stdoutEnded = true;
+			settleWhenDrained();
+		});
+		child.stderr?.on("end", () => {
+			stderrEnded = true;
+			settleWhenDrained();
 		});
 		child.on("error", (error: Error) => {
-			clearTimeout(timer);
-			resolve({ exitCode: null, stdout, stderr, timedOut, failure: error.message });
+			finish({
+				exitCode: null,
+				stdout: decode(stdout),
+				stderr: decode(stderr),
+				timedOut,
+				stdoutTruncated: stdout.truncated,
+				failure: error.message,
+			});
 		});
 		child.on("close", (code) => {
-			clearTimeout(timer);
-			resolve({ exitCode: timedOut ? null : code, stdout, stderr, timedOut, failure: null });
+			closed = true;
+			exitCode = code;
+			settleWhenDrained();
 		});
 	});
 }
@@ -273,6 +469,152 @@ export async function verifyOpenCodeSession(
 	// The list output is human-readable columns, so the id is compared as a
 	// whole field: a prefix of one session id must not match another session.
 	return result.stdout.split(/\r?\n/).some((line) => line.split(/[\s,;|]+/).some((field) => field === trimmed));
+}
+
+// ── Persisted history export (AA-ACTIVITY) ─────────────────────────────────
+
+export interface OpenCodeSessionExport {
+	ok: boolean;
+	/** `{ info, messages }` as the CLI printed it, or null when nothing readable came back. */
+	payload: Record<string, unknown> | null;
+	/** Why the export failed, in one line the transcript fallback can show. */
+	error: string | null;
+}
+
+/**
+ * Reads one session's persisted conversation through OpenCode's own documented
+ * `export <sessionID>` command, so the transcript never parses terminal output.
+ *
+ * Verified against the pinned release (1.19.6):
+ * - `opencode export --help` publishes the positional session id and prints
+ *   `{ info, messages }` with each message carrying `info` plus its `parts`.
+ * - `--pure` runs without external plugins, which matters here: the export must
+ *   not load Kanban's own bridge and re-emit hook events for a read.
+ * - The export is read from OpenCode's own store, so the same session exports
+ *   byte-identically from two unrelated working directories (verified by
+ *   exporting one worktree-owned session from `/tmp` and from that worktree).
+ * - An unknown id exits 1 with `Session not found` rather than inventing one.
+ */
+/**
+ * Escapes raw control characters that a JSON *string* carried verbatim.
+ *
+ * Real sessions hit this: an agent's tool result can hold terminal output, and
+ * the pinned OpenCode export writes those bytes unescaped, so a strict parse
+ * stops at that line and the whole history would be thrown away. Only bytes
+ * inside a string are touched, so a pretty-printed export keeps its structure.
+ */
+export function escapeControlCharsInStrings(raw: string): string {
+	let out = "";
+	let inString = false;
+	let isEscaped = false;
+	for (const char of raw) {
+		if (!inString) {
+			if (char === '"') {
+				inString = true;
+			}
+			out += char;
+			continue;
+		}
+		if (isEscaped) {
+			isEscaped = false;
+			out += char;
+			continue;
+		}
+		if (char === "\\") {
+			isEscaped = true;
+			out += char;
+			continue;
+		}
+		if (char === '"') {
+			inString = false;
+			out += char;
+			continue;
+		}
+		const code = char.charCodeAt(0);
+		if (code < 0x20) {
+			out +=
+				code === 0x0a || code === 0x09 || code === 0x0d
+					? `\\${code === 0x0a ? "n" : code === 0x09 ? "t" : "r"}`
+					: `\\u${code.toString(16).padStart(4, "0")}`;
+			continue;
+		}
+		out += char;
+	}
+	return out;
+}
+
+/**
+ * Reads one `opencode export` document. The strict parse is tried first; a
+ * second attempt with escaped control characters keeps a session readable that
+ * would otherwise fall back to the terminal over one byte of terminal output.
+ */
+export function parseOpenCodeExportJson(raw: string): unknown {
+	try {
+		return JSON.parse(raw);
+	} catch (strictError) {
+		try {
+			return JSON.parse(escapeControlCharsInStrings(raw));
+		} catch {
+			throw strictError instanceof Error ? strictError : new Error(String(strictError));
+		}
+	}
+}
+
+export async function exportOpenCodeSession(input: {
+	sessionId: string;
+	binary: string;
+	cwd?: string | undefined;
+	timeoutMs?: number | undefined;
+	maxOutputBytes?: number | undefined;
+	env?: Record<string, string | undefined> | undefined;
+}): Promise<OpenCodeSessionExport> {
+	const sessionId = input.sessionId.trim();
+	const binary = input.binary.trim();
+	if (!isOpenCodeSessionSelector(sessionId)) {
+		return { ok: false, payload: null, error: `Not an OpenCode session id: ${sessionId}` };
+	}
+	if (!binary) {
+		return { ok: false, payload: null, error: "OpenCode binary is not configured." };
+	}
+	const result = await captureToFile(binary, ["export", sessionId, "--pure"], {
+		cwd: input.cwd ?? process.cwd(),
+		env: input.env,
+		timeoutMs: input.timeoutMs ?? TRANSCRIPT_EXPORT_TIMEOUT_MS,
+		maxOutputBytes: input.maxOutputBytes ?? TRANSCRIPT_EXPORT_BYTE_LIMIT,
+	});
+	if (result.timedOut) {
+		return { ok: false, payload: null, error: "opencode export timed out." };
+	}
+	if (result.stdoutTruncated) {
+		return { ok: false, payload: null, error: "opencode export was larger than Kanban reads for one page." };
+	}
+	if (result.failure !== null) {
+		return { ok: false, payload: null, error: result.failure };
+	}
+	if (result.exitCode !== 0) {
+		const detail = `${result.stderr} ${result.stdout}`.trim().split("\n")[0] ?? "";
+		return {
+			ok: false,
+			payload: null,
+			error: detail.length > 0 ? detail : `opencode export exited ${result.exitCode}.`,
+		};
+	}
+	try {
+		const parsed: unknown = parseOpenCodeExportJson(result.stdout);
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return { ok: false, payload: null, error: "opencode export was not a JSON object." };
+		}
+		return { ok: true, payload: parsed as Record<string, unknown>, error: null };
+	} catch (error) {
+		return {
+			ok: false,
+			payload: null,
+			error:
+				error instanceof Error
+					? `Could not read opencode export: ${error.message}`
+					: "Could not read opencode export.",
+		};
+	}
 }
 
 // ── Configuration overlay ──────────────────────────────────────────────────

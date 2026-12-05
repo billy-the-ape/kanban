@@ -4705,3 +4705,121 @@ export const runtimePrSubscriptionResponseSchema = z.object({
 	error: z.string().nullable(),
 });
 export type RuntimePrSubscriptionResponse = z.infer<typeof runtimePrSubscriptionResponseSchema>;
+// ── AA-ACTIVITY: browser-native task transcript (Pi + OpenCode) ─────────────
+//
+// A task's Activity transcript is a normalized, paginated view over the agent's
+// own persisted conversation, so the human can read a long run with ordinary
+// browser text selection instead of a terminal screen. Entry ids come from the
+// agent's own records, which is what makes paging stable across refetches and
+// keeps a reconnect from duplicating or cross-reading another task's output.
+// See `src/transcript/task-transcript.ts` for the bounds this contract promises.
+
+/** Every bound is exported so the server, the browser and tests share one number. */
+export const TRANSCRIPT_PAGE_ENTRY_LIMIT = 100;
+export const TRANSCRIPT_PAGE_DEFAULT_ENTRIES = 40;
+export const TRANSCRIPT_TEXT_ENTRY_LIMIT = 8_000;
+export const TRANSCRIPT_TOOL_INPUT_LIMIT = 800;
+export const TRANSCRIPT_TOOL_OUTPUT_LIMIT = 6_000;
+export const TRANSCRIPT_NOTICE_ENTRY_LIMIT = 600;
+/** Records read from the tail of one session history. Bounds the per-request work. */
+export const TRANSCRIPT_SCAN_RECORD_LIMIT = 4_000;
+/** Bytes read from the tail of one session history file. */
+export const TRANSCRIPT_SCAN_BYTE_LIMIT = 6 * 1024 * 1024;
+/** Upper bound on the JSON one OpenCode session export may add to memory. */
+export const TRANSCRIPT_EXPORT_BYTE_LIMIT = 32 * 1024 * 1024;
+/** One `opencode export` must not hold a transcript request open forever. */
+export const TRANSCRIPT_EXPORT_TIMEOUT_MS = 10_000;
+
+export const runtimeTranscriptEntryKindSchema = z.enum(["user", "assistant", "thinking", "tool", "notice"]);
+export type RuntimeTranscriptEntryKind = z.infer<typeof runtimeTranscriptEntryKindSchema>;
+
+/** What an agent recorded about one tool call once its result existed. */
+export const runtimeTranscriptToolStatusSchema = z.enum(["running", "completed", "failed"]);
+export type RuntimeTranscriptToolStatus = z.infer<typeof runtimeTranscriptToolStatusSchema>;
+
+export const runtimeTranscriptEntrySchema = z.object({
+	/**
+	 * Stable id derived from the agent's own record (plus the block index when one
+	 * record holds several entries). Callers page and de-duplicate on this, so it
+	 * must not change across reads of the same history.
+	 */
+	id: z.string(),
+	kind: runtimeTranscriptEntryKindSchema,
+	/** Epoch ms from the agent's own record, or null when it recorded none. */
+	ts: z.number().nullable(),
+	/** Rendered for `user`, `assistant`, `thinking` and `notice` entries. */
+	text: z.string().nullable(),
+	/** True when `text` was cut to the per-entry bound. */
+	textTruncated: z.boolean().default(false),
+	toolName: z.string().nullable().default(null),
+	toolCallId: z.string().nullable().default(null),
+	/** Bounded one-line view of the call arguments, never the whole payload. */
+	toolInput: z.string().nullable().default(null),
+	toolInputTruncated: z.boolean().default(false),
+	/** Collapsed by default in the browser; bounded and flagged when cut. */
+	toolOutput: z.string().nullable().default(null),
+	toolOutputTruncated: z.boolean().default(false),
+	toolStatus: runtimeTranscriptToolStatusSchema.nullable().default(null),
+});
+export type RuntimeTranscriptEntry = z.infer<typeof runtimeTranscriptEntrySchema>;
+
+/**
+ * Why a task has no readable history. `agent` = this agent exposes no structured
+ * history (everything but Pi and OpenCode today); `session` = Kanban cannot bind
+ * the card to one of the agent's sessions; `history` = the history exists but
+ * Kanban could not read it. Each one is an explicit fallback to the terminal.
+ */
+export const runtimeTranscriptUnsupportedReasonSchema = z.enum(["agent", "session", "history"]);
+export type RuntimeTranscriptUnsupportedReason = z.infer<typeof runtimeTranscriptUnsupportedReasonSchema>;
+
+export const runtimeTaskTranscriptRequestSchema = z.object({
+	taskId: z.string().min(1),
+	/**
+	 * Load the page ending just before this entry id ("Load older"). Unknown ids
+	 * resolve to the oldest page Kanban can still read, never to a duplicate of
+	 * what the caller already has.
+	 */
+	before: z.string().nullable().optional(),
+	/**
+	 * Load the entries after this entry id (live catch-up and "Jump to latest").
+	 * Unknown ids resolve to the newest page, which is what a stale caller needs.
+	 */
+	after: z.string().nullable().optional(),
+	limit: z.number().int().min(1).max(TRANSCRIPT_PAGE_ENTRY_LIMIT).optional(),
+});
+export type RuntimeTaskTranscriptRequest = z.infer<typeof runtimeTaskTranscriptRequestSchema>;
+
+export const runtimeTaskTranscriptResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** The agent whose history this page came from. */
+	agentId: runtimeAgentIdSchema.nullable(),
+	/** The agent session bound to this task, so the page can name what it shows. */
+	sessionId: z.string().nullable(),
+	/** Ascending (oldest first) so the browser appends in read order. */
+	entries: z.array(runtimeTranscriptEntrySchema),
+	/** Oldest id in `entries`; send as `before` to page backwards. */
+	prevCursor: z.string().nullable(),
+	/** Newest id in `entries`; send as `after` to follow live output. */
+	nextCursor: z.string().nullable(),
+	hasOlder: z.boolean(),
+	hasNewer: z.boolean(),
+	/**
+	 * True when the requested cursor was not in the readable window, so the
+	 * browser should stop stitching and show what it has.
+	 */
+	cursorUnresolved: z.boolean().default(false),
+	turn: z
+		.object({
+			/** Session state as Kanban tracks it, which is the turn status. */
+			state: runtimeTaskSessionStateSchema,
+			/** Live tool line for a running turn, from the card's own hook activity. */
+			activityText: z.string().nullable(),
+		})
+		.nullable(),
+	unsupported: runtimeTranscriptUnsupportedReasonSchema.nullable(),
+	/** Human-readable fallback line shown with the Open terminal action. */
+	message: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskTranscriptResponse = z.infer<typeof runtimeTaskTranscriptResponseSchema>;

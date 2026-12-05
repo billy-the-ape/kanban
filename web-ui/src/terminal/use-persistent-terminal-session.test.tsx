@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getTerminalThemeColors, saveThemeId } from "@/hooks/use-theme";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import { resetDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 import { usePersistentTerminalSession } from "@/terminal/use-persistent-terminal-session";
 
 const ensurePersistentTerminalMock = vi.hoisted(() => vi.fn());
@@ -84,6 +85,9 @@ describe("usePersistentTerminalSession", () => {
 		registerTerminalControllerMock.mockReset();
 		restoreTaskSessionMock.mockReset();
 		restoreTaskSessionMock.mockResolvedValue({ ok: true, summary: null });
+		// The reattach cap is deliberately module-level (two lanes must not both ask
+		// about one task), so it has to be released between tests.
+		resetDetachedPiSessionRestore();
 		registerTerminalControllerMock.mockReturnValue(() => {});
 		ensurePersistentTerminalMock.mockImplementation(() => createPersistentTerminalMock());
 		window.localStorage.clear();
@@ -111,6 +115,110 @@ describe("usePersistentTerminalSession", () => {
 			(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
 				previousActEnvironment;
 		}
+	});
+
+	function createPiSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): RuntimeTaskSessionSummary {
+		return {
+			taskId: "task-a",
+			state: "running",
+			agentId: "pi",
+			workspacePath: "/tmp/task-a",
+			pid: 1234,
+			startedAt: 100,
+			updatedAt: 100,
+			lastOutputAt: 90,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: 90,
+			latestHookActivity: null,
+			...overrides,
+		};
+	}
+
+	function renderPiCard(summary: RuntimeTaskSessionSummary, onSummary?: (summary: RuntimeTaskSessionSummary) => void) {
+		return act(async () => {
+			root.render(
+				<HookHarness
+					taskId="task-a"
+					workspaceId="project-1"
+					sessionStartedAt={summary.startedAt}
+					sessionSummary={summary}
+					baseRef="main"
+					onSummary={onSummary}
+				/>,
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+	}
+
+	it("asks again after a restore when the card goes detached a second time", async () => {
+		// First restart, in one browser tab: the request reattaches the conversation,
+		// so it answers with a live process, and the record moves on.
+		const restored = createPiSummary({ state: "running", pid: 5678 });
+		restoreTaskSessionMock.mockResolvedValue({ ok: true, summary: restored });
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		// Kanban restarts a second time and the tab reconnects. The card is `interrupted`
+		// with no pid again - the very shape the successful restore was asked about - so
+		// an attempt that kept its key on success leaves both lanes silent and the card
+		// on a dead conversation for the rest of the session.
+		await renderPiCard(restored);
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(3);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
+	});
+
+	it("asks again once the same card turns genuinely recoverable", async () => {
+		// Opened while the process was alive: the server ignores the request, but that
+		// must not be allowed to spend the one request that can recover the
+		// conversation after a later Kanban restart, in the same browser tab.
+		await renderPiCard(createPiSummary({ state: "running", pid: 1234 }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(2);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
+	});
+
+	it("lets a later attempt through after a reattach failed", async () => {
+		// A transport failure leaves the conversation exactly where it was, so the cap
+		// must not outlive the attempt: reopening the card has to be able to try again.
+		restoreTaskSessionMock.mockRejectedValueOnce(new Error("connection lost"));
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(1);
+
+		// Reopening the card is a fresh mount, and the failed attempt must not have
+		// spent the card's key for the rest of the page session.
+		act(() => {
+			root.unmount();
+		});
+		root = createRoot(container);
+		await renderPiCard(createPiSummary({ state: "interrupted", pid: null }));
+
+		expect(restoreTaskSessionMock).toHaveBeenCalledTimes(2);
+		expect(restoreTaskSessionMock).toHaveBeenLastCalledWith({
+			taskId: "task-a",
+			agentId: "pi",
+			prompt: "",
+			baseRef: "main",
+			restoreDetachedSession: true,
+		});
 	});
 
 	it("reattaches a persisted Pi review session exactly once without a prompt", async () => {
