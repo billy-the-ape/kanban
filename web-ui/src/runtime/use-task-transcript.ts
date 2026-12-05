@@ -316,7 +316,7 @@ export function useTaskTranscript(input: UseTaskTranscriptInput): UseTaskTranscr
 			// and a repeated id may carry the tool result the reader is waiting on.
 			// Dropping the result here would show a page that never arrived while
 			// returning true, so the panel would hold a scroll stake for nothing.
-			setEntries(merge.entries);
+			applyEntries(merge.entries);
 			if (merge.blocked) {
 				// The rest of this page, and everything older than it, cannot be shown.
 				// `added > 0` still means rows landed, which is exactly what the panel

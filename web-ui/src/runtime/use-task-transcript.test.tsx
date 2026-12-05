@@ -472,6 +472,52 @@ describe("useTaskTranscript", () => {
 		expect(read().ids).toContain("e7");
 	});
 
+	it("keeps walking back after an older page has landed", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1"), entry("e2")], hasOlder: true }))
+			.mockResolvedValueOnce(page({ entries: [entry("o1"), entry("o2")], hasOlder: true }))
+			.mockResolvedValue(page({ entries: [entry("o0")], hasOlder: false }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1", "e2"]));
+
+		await act(async () => {
+			await controls.current?.loadOlder();
+		});
+		expect(read().ids).toEqual(["o1", "o2", "e1", "e2"]);
+
+		await act(async () => {
+			await controls.current?.loadOlder();
+		});
+
+		// The second page has to be asked for from the edge the reader is looking at
+		// now. A cursor left behind by the first page refetches that page forever.
+		expect(transcriptQueryMock).toHaveBeenLastCalledWith({ taskId: "task-a", before: "o1" });
+		expect(read().ids).toEqual(["o0", "o1", "o2", "e1", "e2"]);
+	});
+
+	it("keeps an older page when a live poll lands after it", async () => {
+		transcriptQueryMock
+			.mockResolvedValueOnce(page({ entries: [entry("e1")], hasOlder: true }))
+			.mockResolvedValueOnce(page({ entries: [entry("o1")], hasOlder: false }))
+			.mockResolvedValue(page({ entries: [entry("e2", "live")] }));
+
+		const read = await mount({ taskId: "task-a" });
+		await vi.waitFor(() => expect(read().ids).toEqual(["e1"]));
+
+		await act(async () => {
+			await controls.current?.loadOlder();
+		});
+		expect(read().ids).toEqual(["o1", "e1"]);
+
+		// A live round merges into what is on screen, and an idle card has no further
+		// request coming to put a discarded page back.
+		await act(async () => {
+			await controls.current?.refresh();
+		});
+		expect(read().ids).toEqual(["o1", "e1", "e2"]);
+	});
+
 	it("keeps the live-edge flag when older history is loaded", async () => {
 		transcriptQueryMock
 			.mockResolvedValueOnce(page({ entries: [entry("e5"), entry("e6")], hasOlder: true, hasNewer: false }))

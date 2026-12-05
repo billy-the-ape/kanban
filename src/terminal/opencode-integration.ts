@@ -226,11 +226,6 @@ interface SpawnCaptureResult {
 	stdoutTruncated: boolean;
 }
 
-/**
- * Runs one short-lived OpenCode command and captures bounded output. Used for
- * version and session-existence probes, so a hung CLI must never pin the
- * launch path: the child is killed once `timeoutMs` elapses.
- */
 interface CapturedStream {
 	parts: Buffer[];
 	bytes: number;
