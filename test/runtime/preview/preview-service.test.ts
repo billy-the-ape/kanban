@@ -9,7 +9,11 @@ import type {
 	RuntimePreviewTaskOverride,
 } from "../../../src/core/api-contract";
 import { PREVIEW_MIN_READINESS_TIMEOUT_MS } from "../../../src/core/api-contract";
-import { listPreviewOwnershipRecords, readPreviewOwnershipState } from "../../../src/preview/preview-ownership";
+import {
+	listPreviewOwnershipRecords,
+	readPreviewOwnershipState,
+	writePreviewOwnership,
+} from "../../../src/preview/preview-ownership";
 import { getDefaultPreviewProfile } from "../../../src/preview/preview-profile";
 import type { PreviewSecretResolver, PreviewWorktreeContext } from "../../../src/preview/preview-service";
 import {
@@ -495,9 +499,30 @@ describe("TaskPreviewService lifecycle", () => {
 		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).not.toBeNull();
 	});
 
+	it("a cleanup after a failed launch is not blocked by that launch\u0027s failure", async () => {
+		// The launch timed out and its own cleanup released the generation. A failure left
+		// on the runtime afterwards used to be read as "resources may still exist", so the
+		// task worktree could never be deleted, trashed, or shut down, and Stop kept
+		// answering ok: false for a preview that had nothing left to release.
+		harness.runner.options.neverReady = true;
+		harness.setProfile({ ...harness.profile, readinessTimeoutMs: PREVIEW_MIN_READINESS_TIMEOUT_MS });
+		const failed = await harness.service.start("t1");
+		expect(failed.failure?.kind).toBe("readiness");
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+		harness.runner.options.neverReady = false;
+
+		const cleanup = await harness.service.stopForTaskCleanup("t1");
+		expect(cleanup.released).toBe(true);
+		expect(cleanup.reason).toBeNull();
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.state).toBe("stopped");
+		expect(stopped.failure ?? null).toBeNull();
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.failure).toBeNull();
+	});
+
 	it("releases an orphan from a previous process at cleanup and never relaunches it", async () => {
 		const ownershipId = `${WORKSPACE_ID}:t1`;
-		const { writePreviewOwnership } = await import("../../../src/preview/preview-ownership");
 		await writePreviewOwnership({
 			ownershipId,
 			workspaceId: WORKSPACE_ID,

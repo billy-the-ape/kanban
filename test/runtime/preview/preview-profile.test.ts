@@ -191,6 +191,20 @@ describe("project profile and task override merge", () => {
 		expect(merged?.schemaVersion).toBe(PREVIEW_PROFILE_SCHEMA_VERSION);
 	});
 
+	it("a writable path cannot contain a comma, which the engine reads as a new mount field", () => {
+		// `--mount=type=bind,src=…,dst=…` is parsed by the engine as a comma-separated
+		// `key=value` list. A checked-in directory named `a,src=` plus a writable path of
+		// `a,src=/home/victim` would otherwise grant a host directory read-write.
+		for (const path of ["a,src=/home/victim", 'a,"dst=/etc"', "a\nb", "a'b"]) {
+			const inspection = inspectPreviewProfile(profileWith({ writablePaths: [path] }), VALID_OPTIONS);
+			expect(issueFields(inspection.issues).join(","), path).toContain("writablePaths");
+		}
+		for (const path of ["node_modules", "src/.cache", "dist"]) {
+			const inspection = inspectPreviewProfile(profileWith({ writablePaths: [path] }), VALID_OPTIONS);
+			expect(issueFields(inspection.issues).join(","), path).not.toContain("writablePaths");
+		}
+	});
+
 	it("an image reference cannot start with a dash, which the engine would read as a flag", () => {
 		// The image lands in argv before the dev-server command, and the project
 		// profile is read from a `.cline/kanban/config.json` inside the cloned

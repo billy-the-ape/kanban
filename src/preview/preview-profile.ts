@@ -216,6 +216,12 @@ export function isSafePreviewRelativePath(value: string): boolean {
 	if (value.includes("\0")) {
 		return false;
 	}
+	// A declared writable path becomes a `--mount=type=bind,src=…,dst=…` field, which the
+	// engine splits on commas, so a comma (or a quote or newline) in a directory name is
+	// option injection into the mount, not an unusual-but-legal path.
+	if (/[,"'\n\r]/.test(value)) {
+		return false;
+	}
 	// `.` is allowed (the worktree root is the default directory); `..` is not.
 	const segments = value.split(/[\\/]+/);
 	for (const segment of segments) {

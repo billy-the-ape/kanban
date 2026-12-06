@@ -75,8 +75,8 @@ const PARSE_FAILURES = [
 function expectParseAccepted(label: string, stderr: string, stdout = ""): void {
 	const text = `${stderr}\n${stdout}`.toLowerCase();
 	const matched = PARSE_FAILURES.find((failure) => text.includes(failure.toLowerCase()));
-	// A single readable failure line rather than a 200-line stderr dump.
-	// biome-ignore lint/suspicious/noAssertEqualsLiteral: only the message is computed
+	// `matched` is the offending signature and the message carries the engine's first
+	// stderr line, so a failure names the command instead of dumping 200 lines.
 	expect(matched, `${label} => ${stderr.trim().split("\n")[0] ?? ""}`).toBeUndefined();
 }
 

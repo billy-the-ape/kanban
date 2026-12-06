@@ -286,6 +286,12 @@ function commandFailure(result: PreviewCommandResult, action: string): string {
 	return `${action} failed: ${detail}`;
 }
 
+/**
+ * Whether the engine said *this named object* is absent. Only for commands that name a
+ * specific object (`stop`, `rm`, `network remove`): a listing scoped by label reports
+ * absence as an empty result on exit 0, and a failed listing tells us nothing, so
+ * applying this there could report a release that never happened.
+ */
 function isNotFoundFailure(result: PreviewCommandResult): boolean {
 	// Message text only. Podman and docker both exit 125 for *any* failure of the
 	// command itself — `network remove` on a network that still has a container, a
@@ -461,9 +467,9 @@ export class PreviewContainerRunner implements PreviewRunner {
 			await envFile.dispose().catch(() => undefined);
 		}
 
-		// Attached before `start` so the first lines of output are never missed.
+		// Attached before `start` so the first lines of output are never missed. The log
+		// stream tolerates a container that has not run yet; the exit waiter must not.
 		this.attachLogs(engine, containerId, events);
-		this.attachExitWaiter(engine, containerId, request, events);
 
 		const started = await this.runCommand({
 			...buildContainerStartCommand(engine, containerId),
@@ -484,6 +490,14 @@ export class PreviewContainerRunner implements PreviewRunner {
 			await this.release(handle);
 			throw new Error(commandFailure(started, "starting the preview container"));
 		}
+		// Only now: docker's `wait` is satisfied by any container that is *not running*,
+		// which a freshly created one already is, so a waiter attached before `start`
+		// returned exit 0 at once and the generation died as "exited with code 0" before
+		// readiness ever began (podman blocks, which is why the podman path hid it). An
+		// exit between `start` and this attach is still caught: `wait` on a container that
+		// has already stopped returns its exit code immediately. `--condition` is not the
+		// fix — its accepted values differ between the engines.
+		this.attachExitWaiter(engine, containerId, request, events);
 		return handle;
 	}
 
@@ -595,10 +609,11 @@ export class PreviewContainerRunner implements PreviewRunner {
 			env: this.env,
 			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
 		});
+		// A listing is scoped by label, so absence is an *empty* result on exit 0. Any
+		// non-zero exit means we could not look: `no such file or directory` is what a
+		// missing engine socket says, and reading that as "nothing to release" would
+		// delete the ownership record over a live container and network.
 		if (containers.error !== null || containers.exitCode !== 0) {
-			if (isNotFoundFailure(containers)) {
-				return await this.releaseNetworks(engine, handle);
-			}
 			return { released: false, reason: commandFailure(containers, "listing preview containers") };
 		}
 		for (const entry of this.filterOwnedContainers(parseIdNameStateLines(containers.stdout))) {
@@ -649,10 +664,9 @@ export class PreviewContainerRunner implements PreviewRunner {
 			env: this.env,
 			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
 		});
+		// Same rule as the container listing: an engine that could not answer is not
+		// evidence that no network carries this generation's label.
 		if (listed.error !== null || listed.exitCode !== 0) {
-			if (isNotFoundFailure(listed)) {
-				return { released: true, reason: null };
-			}
 			return { released: false, reason: commandFailure(listed, "listing preview networks") };
 		}
 		for (const name of parseNetworkNames(listed.stdout)) {
@@ -723,7 +737,8 @@ export class PreviewContainerRunner implements PreviewRunner {
 				env: this.env,
 				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
 			});
-			if (networks.error !== null || (networks.exitCode !== 0 && !isNotFoundFailure(networks))) {
+			// A listing is only conclusive on exit 0; see `releaseNetworks`.
+			if (networks.error !== null || networks.exitCode !== 0) {
 				// A listing that failed is not a listing that came back empty: reporting
 				// "released"/"absent" here would drop the ownership record over a private
 				// network that is still attached.

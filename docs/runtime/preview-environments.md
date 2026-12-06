@@ -60,7 +60,9 @@ Every generation is created with the same posture, asserted directly from the ar
   cleanup and startup reconciliation filter on it and refuse any object this feature
   did not name, without needing a PID or a port.
 - a `--` before the image, so the image and the dev-server command stay positional and
-  can never be read by the engine as flags.
+  can never be read by the engine as flags;
+- mount sources and targets that contain no `,`, quote, or newline (and a worktree path
+  that does not): a path the engine cannot express as one field is refused, not quoted.
 
 ### Engine argv is a contract with a program Kanban does not own
 
@@ -75,6 +77,23 @@ distinguish "the object is gone" from "you used a flag I do not have":
 | `logs --follow --tail all` — docker-only spelling, podman parses `--tail` as an int | no preview log lines at all on podman |
 | `info` rootless field: podman `.Host.Security.Rootless`, docker lists `rootless` under `.SecurityOptions` | a rootless docker host reported "could not confirm a rootless engine" |
 | `--mount` fields are `key=value` plus `ro`; there is no bare `rw` | every launch with a declared writable path failed create on docker |
+| `--mount` values are split on commas, so a path may not contain one | a checked-in directory named `a,src=` made a writable path bind-mount an arbitrary host directory read-write |
+
+Two more engine behaviours are contracts of the same kind but cannot be checked from a
+flag parser, because they are about *what a command means*:
+
+- **`wait` is attached only to a started container.** docker's `wait` is satisfied by any
+  container that is not running, which a freshly created one already is, so attaching the
+  exit waiter before `start` made every docker launch fail as "exited with code 0" before
+  readiness; podman blocks, so the podman path never showed it. `--condition` is not the fix
+  — the accepted values differ between engines. A container that exits between `start` and
+  the attach is still caught, since `wait` returns the exit code of an already-stopped
+  container immediately.
+- **A listing is only conclusive on exit 0.** Absence of a labelled object is an *empty
+  result*, never an error string: `no such file or directory` is what an unreachable engine
+  socket says, and reading that as "nothing to release" deletes the ownership record over a
+  live container and network. Not-found wording is trusted only for `stop`, `rm` and
+  `network remove` of a named object.
 
 Three layers keep this honest. The unit suite asserts the argv itself.
 `test/integration/preview-engine-argv.integration.test.ts` **executes** the generated
@@ -182,6 +201,11 @@ which the engine then refuses to remove, and still shows in `podman ps`), and on
 the network removed. An engine error is never read as "already gone" — podman exits 125
 for any failure of the command itself, so only the engine's own not-found wording counts
 as proof, and everything else is `released: false`.
+
+A Stop that proves its release clears the failure the launch left behind: the failure
+describes an attempt that is over, and a finished preview must not keep blocking a worktree
+delete, a project removal, or a shutdown. Cleanup decides from the ownership record — still
+present means blocked, gone and released means released.
 
 If a lane cannot prove the release, it reports `released: false` and the caller keeps
 the worktree instead of deleting it — the same "preserve, don't guess" rule as the

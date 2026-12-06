@@ -52,6 +52,34 @@ describe("planPreviewMounts", () => {
 		await rm(outside, { recursive: true, force: true });
 	});
 
+	it("refuses a mount path the engine cannot parse as one field", async () => {
+		// `--mount` is a comma-separated `key=value` list, so a comma in a path is option
+		// injection into the mount rather than an unusual directory name: the engine lets a
+		// later `src=` win, which would bind-mount an arbitrary host directory read-write.
+		const commaRoot = await mkdtemp(join(tmpdir(), "kanban-preview-comma-"));
+		const worktree = join(commaRoot, "my,proj");
+		await mkdir(join(worktree, "src"), { recursive: true });
+		const plan = await planPreviewMounts({ worktreePath: worktree, profile: profileWith({}) });
+		expect(plan.mounts).toEqual([]);
+		expect(await issueText(plan.issues)).toContain("cannot be passed to the container engine unambiguously");
+
+		// In a safely named worktree, a writable path aimed at a directory literally named
+		// `a,src=` is refused instead of becoming a second `src=` field.
+		const nested = await mkdtemp(join(tmpdir(), "kanban-preview-nested-"));
+		// The directory really exists inside the worktree, so the ordinary containment and
+		// symlink checks pass and only the mount-field rule can stop this.
+		await mkdir(join(nested, "a,src=/home/victim"), { recursive: true });
+		const nestedPlan = await planPreviewMounts({
+			worktreePath: nested,
+			profile: profileWith({ writablePaths: ["a,src=/home/victim"] }),
+		});
+		expect(nestedPlan.mounts).toHaveLength(1);
+		expect(nestedPlan.mounts[0]?.access).toBe("read");
+		expect(await issueText(nestedPlan.issues)).toContain("cannot parse as a mount");
+		await rm(commaRoot, { recursive: true, force: true });
+		await rm(nested, { recursive: true, force: true });
+	});
+
 	it("mounts the worktree read-only at a fixed container path", async () => {
 		const plan = await planPreviewMounts({ worktreePath: root, profile: profileWith({}) });
 		expect(plan.containerRoot).toBe(PREVIEW_CONTAINER_WORKTREE_ROOT);

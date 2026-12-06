@@ -208,6 +208,30 @@ describe("preview container argv", () => {
 		expect(writable[0]).toContain(`dst=${CONTAINER_ROOT}/tmp`);
 	});
 
+	it("refuses a mount path that would be read as more than one engine field", () => {
+		// `--mount` is parsed by the engine as a comma-separated `key=value` list, so a
+		// comma in a path is option injection with the same power as a leading `-` in the
+		// image: a writable path `a,src=/home/victim` produced
+		// `--mount=type=bind,src=<wt>/a,src=/home/victim,dst=…`, where the later `src=`
+		// wins. Quoting cannot fix it, because the engine (not a shell) splits the value.
+		const escapeAttempt = {
+			source: `${WORKTREE_PATH}/a,src=/home/victim`,
+			target: `${CONTAINER_ROOT}/a`,
+			access: "write" as const,
+		};
+		expect(() => buildContainerCreateCommand("podman", { ...createInput, mounts: [escapeAttempt] })).toThrow(
+			/cannot be passed to the engine unambiguously/,
+		);
+		expect(() =>
+			buildContainerCreateCommand("podman", {
+				...createInput,
+				mounts: [{ source: WORKTREE_PATH, target: `${CONTAINER_ROOT}/a\nb`, access: "read" }],
+			}),
+		).toThrow(/cannot be passed to the engine unambiguously/);
+		// Ordinary paths are unaffected.
+		expect(() => buildContainerCreateCommand("podman", createInput)).not.toThrow();
+	});
+
 	it("labels every object with the ownership proof and the task identity", () => {
 		const labels = buildPreviewLabels(createInput.labels);
 		expect(labels).toEqual([
@@ -441,6 +465,71 @@ describe("preview container runner process handling", () => {
 		expect(attached.map((input) => input.args[0])).toEqual(["logs", "wait"]);
 		// The attached streams are the runner's, not extra `run` calls.
 		expect(order.some((entry) => entry.includes("logs"))).toBe(false);
+	});
+
+	it("waits for the exit only after the container has started", async () => {
+		// docker's `wait` is satisfied by any container that is *not running*, which a
+		// freshly created one already is, so a waiter attached before `start` returned
+		// immediately with exit 0 and every docker launch died as "The preview process
+		// exited with code 0" before readiness. Podman blocks on a created container, which
+		// is why this only shows up on docker. `--condition` is not the portable fix (the
+		// engines accept different values), so the ordering is the contract.
+		const sequence: string[] = [];
+		const attached: PreviewAttachedInput[] = [];
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: (async (input: { command: string; args: string[] }) => {
+				sequence.push(input.args[0] ?? "");
+				return input.args[0] === "create" ? ok("containerid123") : ok("");
+			}) as unknown as EngineStub["runCommand"],
+			openAttached: (input: PreviewAttachedInput) => {
+				sequence.push(`attach:${input.args[0]}`);
+				attached.push(input);
+			},
+		});
+		await runner.launch(launchRequest(), NO_EVENTS);
+
+		const startStep = sequence.indexOf("start");
+		expect(startStep).toBeGreaterThanOrEqual(0);
+		expect(sequence.indexOf("attach:logs")).toBeGreaterThanOrEqual(0);
+		expect(sequence.indexOf("attach:logs")).toBeLessThan(startStep);
+		expect(sequence.indexOf("attach:wait")).toBeGreaterThan(startStep);
+		const waiter = attached.find((input) => input.args[0] === "wait");
+		expect(waiter?.args).toEqual(["wait", "containerid123"]);
+		expect(waiter?.args ?? []).not.toContain("--condition");
+	});
+
+	it("does not read an unreachable engine as proof that nothing is owned", async () => {
+		// A missing engine socket answers `... connect: no such file or directory`, which
+		// matches the same not-found wording used for a named object that is gone. On a
+		// listing that reading reported `released: true`, and the service then deleted the
+		// ownership record over a live container and network.
+		const socketError =
+			"Cannot connect to the Podman socket: connect /run/user/1000/podman/podman.sock: connect: no such file or directory";
+		for (const stage of ["containers", "networks"] as const) {
+			const stub = createEngineStub({
+				responses: (args) =>
+					stage === "containers"
+						? args[0] === "ps"
+							? fail(socketError, 255)
+							: null
+						: args[0] === "ps"
+							? ok("")
+							: args[0] === "network" && args[1] === "ls"
+								? fail(socketError, 255)
+								: null,
+			});
+			const runner = createPreviewContainerRunner({
+				engine: "podman",
+				runCommand: stub.runCommand,
+				openAttached: () => undefined,
+			});
+			const result = await runner.release(releaseHandle());
+			expect(result.released, stage).toBe(false);
+			expect(result.reason ?? "", stage).toContain(
+				stage === "containers" ? "listing preview containers" : "listing preview networks",
+			);
+		}
 	});
 
 	it("releases the container it started when the engine refuses to start it", async () => {

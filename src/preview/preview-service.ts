@@ -413,10 +413,22 @@ export class TaskPreviewService {
 				reason: `The preview environment is still owned by generation ${stored.record.generationId}.`,
 			};
 		}
-		if (response.failure) {
-			return { taskId, stopped: false, released: false, reason: response.failure.message };
+		// The record is gone and readable, which is the only proof that matters here: the
+		// engine objects this build could name are no longer owned. A failure carried over
+		// from the launch that preceded the Stop says nothing about what still exists, so
+		// it must not turn a completed cleanup into a blocked one.
+		const runtime = this.runtimes.get(taskId) ?? null;
+		if (runtime && !runtime.released) {
+			return {
+				taskId,
+				stopped: false,
+				released: false,
+				reason:
+					response.failure?.message ??
+					"The preview generation has not been proven released, so its resources may still exist.",
+			};
 		}
-		return { taskId, stopped: response.state === "stopped", released: true, reason: null };
+		return { taskId, stopped: response.state !== "failed", released: true, reason: null };
 	}
 
 	/** Normal shutdown / project removal: end every live preview, report blockers. */
@@ -575,6 +587,13 @@ export class TaskPreviewService {
 				"Preview cleanup could not prove ownership of its resources, so they were left in place.",
 				this.now(),
 			);
+		} else {
+			// The failure that led here described an attempt that is now over. Leaving it
+			// on a released runtime turned a finished preview into a permanent-looking
+			// error: cleanup lanes read `response.failure` as "still not released", so a
+			// task whose launch once timed out could never have its worktree deleted.
+			runtime.failure = null;
+			runtime.exitReason = null;
 		}
 		this.snapshots.delete(taskId);
 		return await this.actionResponse(taskId, wasLive, runtime.failure ?? null);

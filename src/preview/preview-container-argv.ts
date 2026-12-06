@@ -161,7 +161,33 @@ export interface PreviewContainerCreateInput {
 	args: string[];
 }
 
+/**
+ * `--mount` is parsed by the engine as a comma-separated `key=value` list, so a comma in
+ * a path is option injection: a worktree containing a directory named `a,src=` and a
+ * writable path `a,src=/home/victim` produced
+ * `--mount=type=bind,src=<wt>/a,src=/home/victim,dst=…`, where the later `src=` wins and
+ * an arbitrary host directory is bind-mounted read-write. Quoting cannot help (the value
+ * is not shell-interpolated; the engine splits it), so a path that cannot be expressed
+ * unambiguously is refused. Same for the target and for a worktree path that itself
+ * contains a comma, which would silently alter the read-only worktree mount.
+ */
+const UNSAFE_MOUNT_PATH_CHARACTERS = /[,"'\\\n\r\0]/;
+
+/** Whether a path can appear in an engine `--mount` field without changing its meaning. */
+export function isMountPathUnambiguous(value: string): boolean {
+	return value.trim().length > 0 && !UNSAFE_MOUNT_PATH_CHARACTERS.test(value);
+}
+
+function assertMountPath(value: string, what: "source" | "target"): string {
+	if (!isMountPathUnambiguous(value)) {
+		throw new Error(`Preview mount ${what} ${JSON.stringify(value)} cannot be passed to the engine unambiguously.`);
+	}
+	return value;
+}
+
 function mountFlag(mount: PreviewContainerMountArg): string {
+	const source = assertMountPath(mount.source, "source");
+	const target = assertMountPath(mount.target, "target");
 	// `--mount` fields are `key=value` pairs plus the `ro` shorthand, so a writable
 	// bind emits no access token at all: docker rejects a bare `rw`
 	// (`invalid field 'rw' must be a key=value pair`), which failed every launch that
@@ -169,7 +195,7 @@ function mountFlag(mount: PreviewContainerMountArg): string {
 	// made inside the preview from propagating back out — no shared propagation option
 	// is ever emitted.
 	const access = mount.access === "write" ? "" : ",ro";
-	return `--mount=type=bind,src=${mount.source},dst=${mount.target}${access},bind-propagation=rprivate`;
+	return `--mount=type=bind,src=${source},dst=${target}${access},bind-propagation=rprivate`;
 }
 
 /**

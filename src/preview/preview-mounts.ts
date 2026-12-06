@@ -18,6 +18,7 @@ import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/prom
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import type { RuntimePreviewEffectiveProfile, RuntimePreviewIssue } from "../core/api-contract";
+import { isMountPathUnambiguous } from "./preview-container-argv";
 
 /** Where the task worktree appears inside the runner. */
 export const PREVIEW_CONTAINER_WORKTREE_ROOT = "/srv/preview";
@@ -237,6 +238,27 @@ export async function planPreviewMounts(input: PlanPreviewMountsInput): Promise<
 		};
 	}
 	const worktreePath = await realpath(declaredWorktree);
+	// The worktree root is the source of the read-only bind, and the engine parses a
+	// `--mount` value as a comma-separated `key=value` list. A project directory named
+	// `my,proj` therefore cannot be mounted without the engine reading part of the path as
+	// another field, so the plan is refused with a reason instead of mounting something
+	// the operator did not approve.
+	if (!isMountPathUnambiguous(worktreePath) || !isMountPathUnambiguous(PREVIEW_CONTAINER_WORKTREE_ROOT)) {
+		return {
+			worktreePath,
+			containerRoot: PREVIEW_CONTAINER_WORKTREE_ROOT,
+			mounts: [],
+			externalSymlinks: [],
+			gitMetadata: { kind: "absent", hostGitDir: null, mounted: false },
+			issues: [
+				{
+					field: "worktree",
+					message:
+						"its path cannot be passed to the container engine unambiguously (commas and quotes in the path would be read as mount options), so no mount was planned.",
+				},
+			],
+		};
+	}
 	const mounts: PreviewMount[] = [
 		{
 			source: worktreePath,
@@ -280,7 +302,15 @@ export async function planPreviewMounts(input: PlanPreviewMountsInput): Promise<
 			});
 			continue;
 		}
-		mounts.push({ source: resolved.source, target: toContainerPath(worktreePath, resolved.source), access: "write" });
+		const target = toContainerPath(worktreePath, resolved.source);
+		if (!isMountPathUnambiguous(resolved.source) || !isMountPathUnambiguous(target)) {
+			issues.push({
+				field: "writablePaths",
+				message: `"${relativePath}" resolves to a path the container engine cannot parse as a mount (commas or quotes), so the path was not granted.`,
+			});
+			continue;
+		}
+		mounts.push({ source: resolved.source, target, access: "write" });
 	}
 
 	if (gitMetadata.kind === "linked") {
