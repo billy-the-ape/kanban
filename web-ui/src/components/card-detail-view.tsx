@@ -6,7 +6,10 @@ import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { notifyError } from "@/components/app-toaster";
-import { ActivityTranscriptPanel } from "@/components/detail-panels/activity-transcript-panel";
+import {
+	ActivityTranscriptPanel,
+	type TranscriptPromptResult,
+} from "@/components/detail-panels/activity-transcript-panel";
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { ClineAgentChatPanel, type ClineAgentChatPanelHandle } from "@/components/detail-panels/cline-agent-chat-panel";
 import { ColumnContextPanel } from "@/components/detail-panels/column-context-panel";
@@ -480,6 +483,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded,
 	onBottomTerminalToggleExpand,
 	onStopTaskSession,
+	onSendPrompt,
 	isDocumentVisible = true,
 	onClineSettingsSaved,
 	onTaskClineSettingsChanged,
@@ -554,6 +558,12 @@ export function CardDetailView({
 	onBottomTerminalToggleExpand?: () => void;
 	/** Stops the card's agent session through the same path the terminal lane uses. */
 	onStopTaskSession?: (taskId: string) => Promise<void> | void;
+	/**
+	 * AA-ACTIVITY: delivers a prompt typed under the Activity transcript to this
+	 * card's live session. The panel only offers the box while the session can
+	 * still read input, so this is the one write path a reader needs.
+	 */
+	onSendPrompt?: (taskId: string, text: string) => Promise<TranscriptPromptResult>;
 	isDocumentVisible?: boolean;
 	onClineSettingsSaved?: () => void;
 	onTaskClineSettingsChanged?: (settings: {
@@ -865,6 +875,16 @@ export function CardDetailView({
 		[onSendReviewComments, selection.card.id, showClineAgentChatPanel],
 	);
 
+	const handleSendTranscriptPrompt = useCallback(
+		async (text: string): Promise<TranscriptPromptResult> => {
+			if (!onSendPrompt) {
+				return { ok: false, message: "This card cannot take a prompt." };
+			}
+			return await onSendPrompt(selection.card.id, text);
+		},
+		[onSendPrompt, selection.card.id],
+	);
+
 	const showBottomTerminal = bottomTerminalOpen && !!bottomTerminalTaskId;
 
 	const agentChatPanel = showClineAgentChatPanel ? (
@@ -915,6 +935,7 @@ export function CardDetailView({
 			taskColumnId={selection.column.id}
 			isVisible={isDocumentVisible}
 			onOpenTerminal={() => setAgentPanelView("terminal")}
+			onSendPrompt={onSendPrompt && isTaskTerminalEnabled ? handleSendTranscriptPrompt : undefined}
 			onStopSession={onStopTaskSession ? () => onStopTaskSession(selection.card.id) : undefined}
 			onCommit={onAgentCommitTask ? () => onAgentCommitTask(selection.card.id) : undefined}
 			onOpenPr={onAgentOpenPrTask ? () => onAgentOpenPrTask(selection.card.id) : undefined}

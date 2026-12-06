@@ -48,6 +48,9 @@ interface StartTaskSessionResult {
 	initialStart?: RuntimeTaskInitialStartOutcome | null;
 }
 
+/** How long the submit keystroke waits for a pasted prompt to reach the CLI. */
+const TERMINAL_SUBMIT_GAP_MS = 200;
+
 interface StartTaskSessionOptions {
 	resumeFromTrash?: boolean;
 }
@@ -76,6 +79,11 @@ export interface UseTaskSessionsResult {
 		text: string,
 		options?: SendTerminalInputOptions,
 	) => Promise<SendTaskSessionInputResult>;
+	/**
+	 * Delivers a composed prompt to a live session as one paste plus its own
+	 * submit keystroke, so a multi-line instruction arrives as a single turn.
+	 */
+	sendTaskSessionPrompt: (taskId: string, text: string) => Promise<SendTaskSessionInputResult>;
 	sendTaskChatMessage: (
 		taskId: string,
 		text: string,
@@ -338,6 +346,37 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 		[currentProjectId, upsertSession],
 	);
 
+	/**
+	 * Sends a composed prompt to a live session the way a terminal typist would:
+	 * the text as one paste, then Enter as its own keystroke behind it.
+	 *
+	 * Both halves matter, and neither is a stylistic choice. Pasting keeps a
+	 * multi-line instruction from submitting itself on its first line - every Enter
+	 * a TUI receives between turns is a submit, so `text + "\n"` would run the first
+	 * line as a whole turn and type the rest into the next one. And Enter has to
+	 * arrive after the paste has landed, or the CLI submits whatever was already on
+	 * its input line and leaves the real prompt sitting there unsubmitted.
+	 */
+	const sendTaskSessionPrompt = useCallback(
+		async (taskId: string, text: string): Promise<SendTaskSessionInputResult> => {
+			const trimmed = text.trim();
+			if (trimmed.length === 0) {
+				// A bare Enter is a keystroke with meaning: it submits whatever the CLI
+				// already has on its input line. Never send one on an empty draft.
+				return { ok: false, message: "There is nothing to send." };
+			}
+			const typed = await sendTaskSessionInput(taskId, trimmed, { appendNewline: false, mode: "paste" });
+			if (!typed.ok) {
+				return typed;
+			}
+			await new Promise((resolve) => {
+				setTimeout(resolve, TERMINAL_SUBMIT_GAP_MS);
+			});
+			return await sendTaskSessionInput(taskId, "\r", { appendNewline: false });
+		},
+		[sendTaskSessionInput],
+	);
+
 	const cleanupTaskWorkspace = useCallback(
 		async (taskId: string): Promise<RuntimeWorktreeDeleteResponse | null> => {
 			if (!currentProjectId) {
@@ -389,6 +428,7 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 		recoverUnstartedTask,
 		stopTaskSession,
 		sendTaskSessionInput,
+		sendTaskSessionPrompt,
 		sendTaskChatMessage,
 		abortTaskChatTurn,
 		cancelTaskChatTurn,

@@ -211,3 +211,53 @@ export function compareProjectTaskListItems(a: RuntimeProjectTaskListItem, b: Ru
 	}
 	return 0;
 }
+
+/**
+ * The session states whose process can still read what the human types.
+ *
+ * A terminal agent keeps its CLI alive between turns, so a card parked on
+ * "Ready for review" is still a conversation the human can continue. Every
+ * other state describes a run that has ended (or never began): `idle` is a
+ * queued start with no process behind it yet, `interrupted` and `failed` are
+ * ended runs, and a CLI that exited cleanly records `awaiting_review`.
+ */
+const PROMPT_ACCEPTING_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set<RuntimeTaskSessionState>([
+	"running",
+	"awaiting_review",
+]);
+
+/**
+ * Whether a prompt typed for this session can actually reach it.
+ *
+ * Kanban delivers a follow-up prompt by writing into the CLI's own terminal,
+ * so both halves have to hold: the summary must describe a run that is live or
+ * merely parked between turns, and it must carry a pid. The pid is what tells a
+ * finished run apart from an identical-looking card whose process Kanban has
+ * already reaped — an exited CLI still reads as "Ready for review", and a
+ * composer that ignored the pid would quietly drop the prompt on the floor.
+ */
+export function sessionCanAcceptPrompt(summary: RuntimeTaskSessionSummary | null | undefined): boolean {
+	if (!summary || isPlaceholderSessionSummary(summary) || summary.pid === null) {
+		return false;
+	}
+	return PROMPT_ACCEPTING_SESSION_STATES.has(summary.state);
+}
+
+/**
+ * Why the composer cannot deliver a prompt, or null when it can.
+ *
+ * Said as a state of affairs rather than an error: a card whose run has ended
+ * is an ordinary place for a transcript to stop, not something that failed.
+ */
+export function describePromptBlockedSession(
+	summary: RuntimeTaskSessionSummary | null | undefined,
+	agentLabel: string,
+): string | null {
+	if (sessionCanAcceptPrompt(summary)) {
+		return null;
+	}
+	if (!summary || isPlaceholderSessionSummary(summary)) {
+		return `${agentLabel} has not started for this card, so there is nothing here to send a prompt to.`;
+	}
+	return `${agentLabel} is not running, so there is nothing to send a prompt to. Start the run again to keep steering it.`;
+}

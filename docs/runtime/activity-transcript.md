@@ -2,9 +2,12 @@
 
 A Pi or OpenCode card opens on its **Activity** transcript: the agent's own
 persisted conversation, read as data, rendered as selectable browser text. The
-embedded terminal is one click away and is still the only place an approval can
-be answered, so prompt, approval, resume, stop, and Auto-PR flows keep the paths
-they already had. Native Cline chat and the standalone worktree terminal are
+embedded terminal is one click away and is where an approval dialog is
+comfortably answered (arrow keys, menus, a wall of text). Everything else a
+reader would do while reading — including **typing the next prompt** — happens
+in the transcript itself: a prompt box under the log writes to the same CLI the
+history came from. Resume, stop, and Auto-PR flows keep the paths they
+already had; native Cline chat and the standalone worktree terminal are
 untouched — this lane exists only for the two agents whose session Kanban can
 read structurally, and it never parses a terminal screen.
 
@@ -17,7 +20,9 @@ browser state in
 rendering in
 [`activity-transcript-panel.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.tsx)
 and
-[`activity-entry-row.tsx`](../../web-ui/src/components/detail-panels/activity-entry-row.tsx).
+[`activity-entry-row.tsx`](../../web-ui/src/components/detail-panels/activity-entry-row.tsx),
+and the prompt box in
+[`transcript-prompt-composer.tsx`](../../web-ui/src/components/detail-panels/transcript-prompt-composer.tsx).
 
 ## What each agent exposes
 
@@ -123,6 +128,46 @@ spends the `interrupted`/no-pid key that the *next* Kanban restart returns to. N
 that set bounds how often a card asks — the effect's own dependencies (scope, base ref,
 agent, state, pid) do, and that is what keeps a crash loop bounded.
 
+## Typing back from the transcript
+
+The box under the log is not a second input channel: it performs exactly the two
+writes a typist would make, through `sendTaskSessionPrompt` in
+[`use-task-sessions.ts`](../../web-ui/src/hooks/use-task-sessions.ts). If the
+card's terminal is open (the bottom pane), the prompt goes to that controller;
+otherwise it goes to `runtime.sendTaskSessionInput`, which is also where a Pi
+follow-up joins the **model-capacity queue** rather than running a third agent at
+once.
+
+The two writes matter. The text travels as **one paste**, then `"\r"` follows on
+its own: a TUI submits on every Enter it receives between turns, so
+`text + "\n"` would run the first line of a multi-line instruction as a whole
+turn and type the rest into the next one — and Enter has to arrive after the
+paste has landed, or the CLI submits whatever was already sitting on its input
+line. An empty draft is refused outright, because a bare Enter is not a no-op.
+
+The box appears **only while the session can still read input**, which is one
+rule shared with the server-side view of the same summary:
+`sessionCanAcceptPrompt` in
+[`task-display-state.ts`](../../src/core/task-display-state.ts) — `running` or
+`awaiting_review`, **and** a pid. The pid is load-bearing: a CLI that exited
+cleanly still records `awaiting_review`, and a box that looked only at the state
+would accept a prompt into nothing. When the rule says no, the panel states what
+is missing (`describePromptBlockedSession`) instead of rendering a disabled input
+that reads as a broken one, and a host with no input lane for the card (Done,
+Trash) passes no handler and gets neither box nor sentence.
+
+What the box deliberately does **not** have: no plan/Act switch and no
+attachments. A follow-up prompt is bytes into a running CLI; neither agent can be
+handed an image mid-run, and a mode change would be a *launch* decision that
+`checkTaskLaunchRequirements` refuses elsewhere rather than silently downgrades.
+
+After a send, the box empties only once the text is in the session, the panel
+re-arms live following (a reader who had scrolled up a page still gets the
+reply), and a refusal is shown inline with **Open terminal** next to it. Nothing
+here polls harder: the transcript catches up the way it always did, and the
+reason it works is the agent's own `agent_start` hook, which flips the card back
+to In Progress and resumes the 2.5-second poll with it.
+
 ## Fallbacks are explicit
 
 `unsupported` is one of three reasons, each with a sentence and an **Open
@@ -165,7 +210,11 @@ and confirm the note about older history appears and no entry repeats; open an
 OpenCode card and confirm its tool rows show output, then compare the session id
 in the panel header with `opencode session list` for that project; on either card
 confirm **Open terminal** still reaches the live terminal and **Stop session**
-still stops the run. Two things only show up in the browser: start a long run,
+still stops the run. Then type a two-line prompt into the box on a live card and
+confirm it arrives as **one** turn (the agent answers both lines), the card moves
+back to In Progress, and the box empties and follows the reply; press Stop and
+confirm the box is replaced by the sentence that the agent is not running. Two
+things only show up in the browser: start a long run,
 switch to another tab until the card reports the turn finished, come back, and
 confirm the tail of that turn appears without a click; then scroll back a page of
 history and let it keep running, and confirm the rows on screen do not move when
@@ -189,10 +238,16 @@ new entries arrive.
   row losing its anchor, an older page that landed nothing.
 - [`web-ui/src/components/detail-panels/transcript-anchor.test.ts`](../../web-ui/src/components/detail-panels/transcript-anchor.ts)
   — holding the reader's row across a page added above it and a live page added
-  below it.
-- [`web-ui/src/components/card-detail-view.test.tsx`](../../web-ui/src/components/card-detail-view.test.tsx)
+  below it.- [`web-ui/src/components/card-detail-view.test.tsx`](../../web-ui/src/components/card-detail-view.test.tsx)
   — an `interrupted` Pi card opening on the transcript still reattaches its
   conversation.
 - [`web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx)
   — collapsed tool output, truncation labels, fallback with terminal, card
-  switching, Stop.
+  switching, Stop, and the prompt box: Enter sends, Shift+Enter composes, an empty
+  draft is refused, a refusal keeps the draft and names the reason, and an
+  exited session is explained instead of offered.
+- [`web-ui/src/hooks/use-task-sessions.test.tsx`](../../web-ui/src/hooks/use-task-sessions.test.tsx)
+  — the prompt as one paste plus its own Enter, no Enter for an empty draft, no
+  Enter for text that never landed, and the open terminal used when one exists.
+- [`test/runtime/core/task-display-state.test.ts`](../../test/runtime/core/task-display-state.test.ts)
+  — which session summaries can take a typed prompt, and which read as finished.

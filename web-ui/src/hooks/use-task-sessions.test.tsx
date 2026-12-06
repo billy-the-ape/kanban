@@ -4,10 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTaskSessions } from "@/hooks/use-task-sessions";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import { registerTerminalController } from "@/terminal/terminal-controller-registry";
 import type { BoardCard } from "@/types";
 
 const startTaskSessionMutateMock = vi.hoisted(() => vi.fn());
 const ensureWorktreeMutateMock = vi.hoisted(() => vi.fn());
+const sendTaskSessionInputMutateMock = vi.hoisted(() => vi.fn());
 const trackTaskResumedFromTrashMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/runtime/trpc-client", () => ({
@@ -20,6 +22,9 @@ vi.mock("@/runtime/trpc-client", () => ({
 		runtime: {
 			startTaskSession: {
 				mutate: startTaskSessionMutateMock,
+			},
+			sendTaskSessionInput: {
+				mutate: sendTaskSessionInputMutateMock,
 			},
 		},
 	}),
@@ -36,6 +41,7 @@ vi.mock("@/telemetry/events", () => ({
 interface HookSnapshot {
 	startTaskSession: ReturnType<typeof useTaskSessions>["startTaskSession"];
 	ensureTaskWorkspace: ReturnType<typeof useTaskSessions>["ensureTaskWorkspace"];
+	sendTaskSessionPrompt: ReturnType<typeof useTaskSessions>["sendTaskSessionPrompt"];
 }
 
 function createTask(): BoardCard {
@@ -62,8 +68,9 @@ function HookHarness({ onSnapshot }: { onSnapshot: (snapshot: HookSnapshot) => v
 		onSnapshot({
 			startTaskSession: sessions.startTaskSession,
 			ensureTaskWorkspace: sessions.ensureTaskWorkspace,
+			sendTaskSessionPrompt: sessions.sendTaskSessionPrompt,
 		});
-	}, [onSnapshot, sessions.startTaskSession, sessions.ensureTaskWorkspace]);
+	}, [onSnapshot, sessions.startTaskSession, sessions.ensureTaskWorkspace, sessions.sendTaskSessionPrompt]);
 
 	return null;
 }
@@ -133,6 +140,8 @@ describe("useTaskSessions", () => {
 	beforeEach(() => {
 		startTaskSessionMutateMock.mockReset();
 		ensureWorktreeMutateMock.mockReset();
+		sendTaskSessionInputMutateMock.mockReset();
+		sendTaskSessionInputMutateMock.mockResolvedValue({ ok: true, summary: null });
 		trackTaskResumedFromTrashMock.mockReset();
 		startTaskSessionMutateMock.mockResolvedValue({
 			ok: true,
@@ -555,5 +564,94 @@ describe("useTaskSessions", () => {
 		});
 
 		expect(latestSessions["task-1"]).toBe(real);
+	});
+
+	/**
+	 * AA-ACTIVITY: the prompt a reader types under the Activity transcript arrives as
+	 * one paste plus its own Enter, because a TUI submits on every Enter it receives
+	 * between turns - so a multi-line instruction written with a trailing newline
+	 * would run its first line alone and type the rest into the next turn.
+	 */
+	describe("sendTaskSessionPrompt", () => {
+		type PromptSendResult = Awaited<ReturnType<HookSnapshot["sendTaskSessionPrompt"]>>;
+
+		async function sendPrompt(text: string): Promise<PromptSendResult | null> {
+			let revealSnapshot: (snapshot: HookSnapshot) => void = () => {};
+			const snapshotArrived = new Promise<HookSnapshot>((resolve) => {
+				revealSnapshot = resolve;
+			});
+			await act(async () => {
+				root.render(
+					<HookHarness
+						onSnapshot={(snapshot) => {
+							revealSnapshot(snapshot);
+						}}
+					/>,
+				);
+			});
+			const hook = await snapshotArrived;
+			let result: PromptSendResult | null = null;
+			await act(async () => {
+				result = await hook.sendTaskSessionPrompt("task-1", text);
+			});
+			return result;
+		}
+
+		it("pastes the whole instruction and submits it as its own keystroke", async () => {
+			const result = await sendPrompt("Add a test\nfor the retry path");
+
+			expect(result?.ok).toBe(true);
+			expect(sendTaskSessionInputMutateMock).toHaveBeenCalledTimes(2);
+			expect(sendTaskSessionInputMutateMock).toHaveBeenNthCalledWith(1, {
+				taskId: "task-1",
+				text: "Add a test\nfor the retry path",
+				appendNewline: false,
+			});
+			expect(sendTaskSessionInputMutateMock).toHaveBeenNthCalledWith(2, {
+				taskId: "task-1",
+				text: "\r",
+				appendNewline: false,
+			});
+		});
+
+		it("refuses an empty draft instead of pressing Enter at the CLI", async () => {
+			const result = await sendPrompt("   ");
+
+			expect(result?.ok).toBe(false);
+			expect(sendTaskSessionInputMutateMock).not.toHaveBeenCalled();
+		});
+
+		it("never submits text that never arrived", async () => {
+			sendTaskSessionInputMutateMock.mockResolvedValueOnce({ ok: false, error: "Task session is not running." });
+
+			const result = await sendPrompt("Still there?");
+
+			expect(result).toEqual({ ok: false, message: "Task session is not running." });
+			expect(sendTaskSessionInputMutateMock).toHaveBeenCalledTimes(1);
+		});
+
+		it("writes through an open terminal for the same card instead of the server", async () => {
+			const pasted: string[] = [];
+			const typed: string[] = [];
+			const unregister = registerTerminalController("task-1", {
+				paste: (text) => {
+					pasted.push(text);
+					return true;
+				},
+				input: (text) => {
+					typed.push(text);
+					return true;
+				},
+			});
+			try {
+				const result = await sendPrompt("Rename that helper");
+				expect(result?.ok).toBe(true);
+				expect(pasted).toEqual(["Rename that helper"]);
+				expect(typed).toEqual(["\r"]);
+				expect(sendTaskSessionInputMutateMock).not.toHaveBeenCalled();
+			} finally {
+				unregister();
+			}
+		});
 	});
 });
