@@ -1,10 +1,11 @@
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import { Check, MessageSquare, Play } from "lucide-react";
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { showAppToast } from "@/components/app-toaster";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -31,6 +32,9 @@ interface TaskPrCommentHandlingPanelProps {
  */
 export function TaskPrCommentHandlingPanel({ workspaceId, taskId, pullRequests }: TaskPrCommentHandlingPanelProps) {
 	const { state, refresh } = useTaskPrTrackingState(workspaceId, taskId, true);
+	// The panel is mounted in both the PRs popover and the PR tracking settings,
+	// so the label/checkbox association needs a per-instance id.
+	const toggleId = useId();
 	const [toggling, setToggling] = useState(false);
 	// Holds the requested value until the post-mutation refresh lands, so the
 	// checkbox does not snap back while the server state catches up.
@@ -46,6 +50,9 @@ export function TaskPrCommentHandlingPanel({ workspaceId, taskId, pullRequests }
 	const pendingCount = state?.pendingCount ?? 0;
 	const pendingDeadline = state?.pendingDeadline ?? null;
 	const blocker = state?.blocker ?? null;
+	// Only enabling is gated: an enabled task can always be turned off, even
+	// after its PR set stops being eligible.
+	const toggleDisabled = (!enabled && (!hasEligiblePr || !supported)) || toggling;
 
 	const handleToggle = async (checked: boolean): Promise<void> => {
 		if (toggling) {
@@ -188,29 +195,34 @@ export function TaskPrCommentHandlingPanel({ workspaceId, taskId, pullRequests }
 
 	return (
 		<div className="flex flex-col gap-1" data-testid="task-pr-comment-handling">
-			<div className="flex items-center justify-between gap-2">
-				<span className="flex min-w-0 items-center gap-1.5">
-					<MessageSquare size={12} className="shrink-0 text-text-tertiary" />
-					<span className="truncate text-xs text-text-secondary">Handle PR comments</span>
-				</span>
+			<div className="flex items-start gap-2">
 				<RadixCheckbox.Root
+					id={toggleId}
 					checked={enabled}
 					onCheckedChange={(checked) => {
 						if (typeof checked === "boolean") {
 							void handleToggle(checked);
 						}
 					}}
-					// Only enabling is gated: an enabled task can always be
-					// turned off, even after its PR set stops being eligible.
-					disabled={(!enabled && (!hasEligiblePr || !supported)) || toggling}
+					disabled={toggleDisabled}
 					aria-label="Handle pull request comments"
 					data-testid="task-pr-comment-toggle"
-					className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded-sm border border-border bg-surface-0 data-[state=checked]:border-accent data-[state=checked]:bg-accent focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-default disabled:opacity-50"
+					className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded-sm border border-border bg-surface-0 data-[state=checked]:border-accent data-[state=checked]:bg-accent focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-default disabled:opacity-50"
 				>
 					<RadixCheckbox.Indicator>
 						<Check size={10} className="text-surface-0" />
 					</RadixCheckbox.Indicator>
 				</RadixCheckbox.Root>
+				<label
+					htmlFor={toggleId}
+					className={cn(
+						"flex min-w-0 items-center gap-1.5 text-xs text-text-secondary",
+						!toggleDisabled && "cursor-pointer hover:text-text-primary",
+					)}
+				>
+					<MessageSquare size={12} className="shrink-0 text-text-tertiary" />
+					<span className="min-w-0 truncate">Handle PR comments</span>
+				</label>
 			</div>
 			{statusLine ?? null}
 			{!enabled && hasEligiblePr && !supported ? (
