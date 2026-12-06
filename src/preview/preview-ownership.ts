@@ -136,9 +136,14 @@ export async function removePreviewOwnership(ownershipId: string): Promise<void>
  * later lane would read as "nothing owned". Compare-and-delete closes that window: the
  * caller proves the record is still the one it released, and reports otherwise.
  *
- * Returns true when the record is gone or was removed. In-process lanes do not need this:
- * every mutation of a task is serialized by `TaskPreviewService.runExclusive`, so only a
- * cross-process (startup) lane can interleave.
+ * Returns true when the record is gone or was removed.
+ *
+ * Only the startup lane needs it today: every mutation of a task inside one runtime is
+ * serialized by `TaskPreviewService.runExclusive`, so the service lanes cannot interleave
+ * with themselves. That guarantee is per-process, though - the ownership state lives under
+ * the user's home, so if Kanban ever runs more than one runtime against the same home, the
+ * stop and cleanup lanes must become conditional too. Cheaper to record the boundary here
+ * than to rediscover it as a leak.
  */
 export async function removePreviewOwnershipIfUnchanged(
 	record: Pick<PreviewOwnershipRecord, "ownershipId" | "generationId" | "ownershipToken">,
