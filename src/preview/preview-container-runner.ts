@@ -69,6 +69,14 @@ import {
 
 const ENGINE_COMMAND_TIMEOUT_MS = 15_000;
 const ENGINE_PROBE_TIMEOUT_MS = 10_000;
+/**
+ * `create` is not a cheap call on either engine: when the image is not cached locally
+ * both docker and podman pull it as part of `create`, and a typical Node or Python dev
+ * image takes well over the 15 s budget every other engine command gets. A cold first
+ * launch would then always die as "creating the preview container failed: exit code
+ * null" with the CLI SIGKILLed mid-pull, so `create` gets a pull-sized budget.
+ */
+const ENGINE_CREATE_TIMEOUT_MS = 10 * 60_000;
 /** Dev servers get a real shutdown window before the engine escalates to SIGKILL. */
 const DEFAULT_STOP_GRACE_SECONDS = 10;
 const MAX_COMMAND_OUTPUT_BYTES = 512_000;
@@ -282,6 +290,11 @@ function singleLine(stdout: string): string {
 }
 
 function commandFailure(result: PreviewCommandResult, action: string): string {
+	// A timed-out command has neither stderr nor an exit code, and "exit code null" told
+	// an operator nothing about a pull that was killed mid-flight.
+	if (result.timedOut) {
+		return `${action} failed: the engine command timed out before it finished`;
+	}
 	const detail = result.stderr.trim() || result.stdout.trim() || result.error || `exit code ${result.exitCode}`;
 	return `${action} failed: ${detail}`;
 }
@@ -454,7 +467,7 @@ export class PreviewContainerRunner implements PreviewRunner {
 					args: request.profile.args,
 				}),
 				env: this.env,
-				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+				timeoutMs: ENGINE_CREATE_TIMEOUT_MS,
 			});
 			if (created.error !== null || created.exitCode !== 0) {
 				throw new Error(commandFailure(created, "creating the preview container"));
@@ -592,7 +605,17 @@ export class PreviewContainerRunner implements PreviewRunner {
 		if (result.error !== null) {
 			return { lines: [`kanban preview runner: ${result.error}`], truncated: false };
 		}
-		const all = result.stdout.split("\n").filter((line) => line.trim().length > 0);
+		// The container has no TTY, so `docker logs`/`podman logs` write whatever the
+		// process sent to its own stderr into the CLI's stderr. That is where build errors,
+		// stack traces and the read-only-filesystem failures this PR's docs tell operators
+		// to look for actually land, so dropping stderr meant the single class of failure a
+		// preview exists to surface never reached `getTaskLogs`. Without a TTY the engines
+		// give the two streams no shared clock, so stdout is emitted first and stderr
+		// after: recent stderr dominates the tail, which is the half an operator reads.
+		// (`--timestamps` could restore the interleaving, but podman's support for that
+		// spelling is not verifiable from this host, and a log read that fails because of a
+		// flag is worse than one whose order is approximate.)
+		const all = [...result.stdout.split("\n"), ...result.stderr.split("\n")].filter((line) => line.trim().length > 0);
 		const truncated = all.length > limitLines;
 		return { lines: truncated ? all.slice(all.length - limitLines) : all, truncated };
 	}

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -101,6 +101,42 @@ describe("project preview profile configuration", () => {
 		expect((stored.preview as RuntimePreviewProfile).directory).toBe("web-ui");
 		expect(stored.shortcuts).toHaveLength(1);
 		expect((await readProjectRuntimePreviewProfile(cwd))?.directory).toBe("web-ui");
+	});
+
+	it("carries an out-of-range profile through an unrelated save so it can be refused", async () => {
+		// `previewProfile: null` means "no profile", and the writer encodes that by omitting
+		// the key. So a stored value that merely fails normalization must not collapse into
+		// it: saving shortcuts, agents or anything else that rewrites the project config file
+		// would silently delete a preview profile the operator stored by hand or on an older
+		// build, and the launch would refuse with "no profile" instead of naming the value.
+		const outOfRange = profile({ applicationPort: 80, readinessTimeoutMs: 500, limits: { cpus: 0.05 } });
+		await updateRuntimeConfig(cwd, { shortcuts: [], previewProfile: outOfRange });
+		expect((await readProjectFile(cwd)).preview).toBeDefined();
+		await updateRuntimeConfig(cwd, { shortcuts: [{ label: "Web", command: "npm run web:dev" }] });
+		const after = await readProjectFile(cwd);
+		expect(Object.keys(after)).toContain("preview");
+		const stored = after.preview as RuntimePreviewProfile;
+		expect(stored.applicationPort).toBe(80);
+		expect(stored.readinessTimeoutMs).toBe(500);
+		expect((await readProjectRuntimePreviewProfile(cwd))?.applicationPort).toBe(80);
+		// Refusing it is the profile module's job, and it does name the value.
+		expect(stored.limits.cpus).toBe(0.05);
+	});
+
+	it("keeps a profile this build cannot interpret byte-for-byte rather than erasing it", async () => {
+		// A hand-edited or newer-schema profile can be structurally unreadable here. Reading
+		// it as absent is survivable; *writing* that absence back is not, because the file is
+		// rewritten from the value the reader produced.
+		const configPath = getRuntimeProjectConfigPath(cwd);
+		await mkdir(dirname(configPath), { recursive: true });
+		const unreadable = { schemaVersion: 1, enabled: "yes", command: 7 };
+		await writeFile(configPath, JSON.stringify({ shortcuts: [], preview: unreadable }), "utf8");
+		await updateRuntimeConfig(cwd, { shortcuts: [{ label: "Web", command: "npm run web:dev" }] });
+		const after = await readProjectFile(cwd);
+		expect(after.preview).toEqual(unreadable);
+		expect(after.shortcuts).toHaveLength(1);
+		// Read paths still report nothing usable, so no launch can be assembled from it.
+		expect(await readProjectRuntimePreviewProfile(cwd)).toBeNull();
 	});
 
 	it("removes only the preview profile, and the whole file once nothing is left", async () => {

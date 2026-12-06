@@ -27,6 +27,7 @@ import {
 } from "../../../src/preview/preview-container-runner";
 import {
 	PREVIEW_LABEL_TOKEN,
+	type PreviewCommandInput,
 	type PreviewCommandResult,
 	type PreviewStartedHandle,
 } from "../../../src/preview/preview-runner";
@@ -317,6 +318,8 @@ describe("preview launch environment", () => {
 interface EngineStub {
 	runCommand: NonNullable<PreviewContainerRunnerOptions["runCommand"]>;
 	commands: string[];
+	/** The full invocation of every call, so per-command budgets are assertable. */
+	inputs: PreviewCommandInput[];
 	attached: PreviewAttachedInput[];
 	failFor?: (args: readonly string[]) => boolean;
 }
@@ -336,16 +339,18 @@ function createEngineStub(
 	} = {},
 ): EngineStub {
 	const commands: string[] = [];
+	const inputs: PreviewCommandInput[] = [];
 	const attached: PreviewAttachedInput[] = [];
-	const runCommand = vi.fn(async (input: { command: string; args: string[] }) => {
+	const runCommand = vi.fn(async (input: PreviewCommandInput) => {
 		const key = [input.command, ...input.args].join(" ");
 		commands.push(key);
+		inputs.push(input);
 		if (options.failFor?.(input.args)) {
 			return fail(`engine refused: ${input.args.slice(0, 2).join(" ")}`);
 		}
 		return options.responses?.(input.args) ?? ok();
 	});
-	return { runCommand: runCommand as unknown as EngineStub["runCommand"], commands, attached };
+	return { runCommand: runCommand as unknown as EngineStub["runCommand"], commands, inputs, attached };
 }
 
 function releaseHandle(): PreviewStartedHandle {
@@ -866,5 +871,61 @@ describe("preview container runner process handling", () => {
 		expect(outcome?.action).toBe("blocked");
 		expect(outcome?.detail).toContain("token");
 		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
+	});
+});
+
+describe("engine command budgets and log streams", () => {
+	it("gives the image pull inside `create` a pull-sized budget, not the 15 s default", async () => {
+		// Both engines pull the image during `create` when it is not cached, and a SIGKILL
+		// mid-pull made the first launch of any uncached image - a typical Node or Python
+		// dev image, well over 15 s - fail every time.
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "create" ? ok("containerid123") : null),
+		});
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		await runner.launch(launchRequest(), NO_EVENTS);
+		const budgetOf = (subcommand: string) =>
+			stub.inputs.find((input) => input.args[0] === subcommand)?.timeoutMs ?? null;
+		const createBudget = budgetOf("create");
+		expect(createBudget).not.toBeNull();
+		expect((createBudget ?? 0) / 1_000).toBeGreaterThanOrEqual(60);
+		// Everything else stays on the short budget: a hung start or readiness probe must
+		// not hold a launch open for ten minutes.
+		expect(budgetOf("start")).toBe(15_000);
+		// Exactly one command may hold the long budget: a hung start, probe or removal must
+		// still fail on the short one, or a wedged engine would hold a launch for minutes.
+		const longBudgets = stub.inputs.filter((input) => (input.timeoutMs ?? 0) > 60_000);
+		expect(longBudgets).toHaveLength(1);
+		expect(longBudgets[0]?.args[0]).toBe("create");
+		expect(budgetOf("network")).not.toBe(budgetOf("create"));
+	});
+
+	it("says the create timed out instead of reporting an empty exit code", async () => {
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "create" ? { exitCode: null, stdout: "", stderr: "", error: null, timedOut: true } : null,
+		});
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		await expect(runner.launch(launchRequest(), NO_EVENTS)).rejects.toThrow(
+			/creating the preview container failed: .*timed out/s,
+		);
+	});
+
+	it("reads the container's stderr, where dev-server failures actually land", async () => {
+		const buildFailure = "EACCES: read-only file system, open '/srv/preview/node_modules/.vite/deps/_metadata.json'";
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "logs"
+					? { exitCode: 0, stdout: "ready in 512 ms\n", stderr: `${buildFailure}\n`, error: null, timedOut: false }
+					: null,
+		});
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		const logs = await runner.readLogs(releaseHandle(), 50);
+		expect(logs.lines).toContain("ready in 512 ms");
+		// Without a TTY the engine forwards the container's stderr on its own stderr, and
+		// the read-only-filesystem error is the one signal the docs tell operators to look
+		// for when a writable path is missing.
+		expect(logs.lines.some((line) => line.includes("read-only file system"))).toBe(true);
+		expect(logs.truncated).toBe(false);
 	});
 });

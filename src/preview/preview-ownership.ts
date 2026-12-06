@@ -73,11 +73,11 @@ export function getPreviewOwnershipLock(ownershipId: string): LockRequest {
 
 export async function readPreviewOwnership(ownershipId: string): Promise<PreviewOwnershipRecord | null> {
 	const raw = await readOwnershipText(ownershipId);
-	if (raw === null) {
+	if (raw.state !== "present") {
 		return null;
 	}
 	try {
-		return previewOwnershipRecordSchema.parse(JSON.parse(raw));
+		return previewOwnershipRecordSchema.parse(JSON.parse(raw.text));
 	} catch {
 		// A record this build cannot read is not proof of nothing. Callers must treat
 		// it as "unknown ownership", never as "no resources owned".
@@ -85,26 +85,36 @@ export async function readPreviewOwnership(ownershipId: string): Promise<Preview
 	}
 }
 
-/** True when an ownership file exists but this build cannot interpret it. */
-async function readOwnershipText(ownershipId: string): Promise<string | null> {
+/**
+ * The file's contents, or why there are none.
+ *
+ * Only a missing file may be read as "nothing owned". A permission or I/O error on a
+ * record that exists is *unknown* ownership, and a caller that treats unknown as absent
+ * reports a release it never proved and deletes the task worktree under a live preview.
+ */
+type OwnershipText = { state: "absent" } | { state: "unreadable"; reason: string } | { state: "present"; text: string };
+
+async function readOwnershipText(ownershipId: string): Promise<OwnershipText> {
 	try {
-		return await readFile(getPreviewOwnershipPath(ownershipId), "utf8");
-	} catch {
-		return null;
+		return { state: "present", text: await readFile(getPreviewOwnershipPath(ownershipId), "utf8") };
+	} catch (error) {
+		if (isMissingFileError(error)) {
+			return { state: "absent" };
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		return { state: "unreadable", reason: message };
 	}
 }
 
+/** ENOENT (or a missing path component above the record) is the only "definitely not there". */
+function isMissingFileError(error: unknown): boolean {
+	const code = (error as { code?: string } | null)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
 export async function hasUnreadablePreviewOwnership(ownershipId: string): Promise<boolean> {
-	const raw = await readOwnershipText(ownershipId);
-	if (raw === null) {
-		return false;
-	}
-	try {
-		previewOwnershipRecordSchema.parse(JSON.parse(raw));
-		return false;
-	} catch {
-		return true;
-	}
+	const state = await readPreviewOwnershipState(ownershipId);
+	return state.unreadable;
 }
 
 export async function writePreviewOwnership(record: PreviewOwnershipRecord): Promise<void> {
@@ -123,10 +133,20 @@ export interface PreviewOwnershipReadResult {
 }
 
 export async function readPreviewOwnershipState(ownershipId: string): Promise<PreviewOwnershipReadResult> {
-	return {
-		record: await readPreviewOwnership(ownershipId),
-		unreadable: await hasUnreadablePreviewOwnership(ownershipId),
-	};
+	// One read, not two: reading twice would let an EACCES on the first attempt look
+	// like an absent record and an EACCES on the second look like an unreadable one.
+	const raw = await readOwnershipText(ownershipId);
+	if (raw.state === "absent") {
+		return { record: null, unreadable: false };
+	}
+	if (raw.state === "unreadable") {
+		return { record: null, unreadable: true };
+	}
+	try {
+		return { record: previewOwnershipRecordSchema.parse(JSON.parse(raw.text)), unreadable: false };
+	} catch {
+		return { record: null, unreadable: true };
+	}
 }
 
 /** Every recorded preview this runtime owns, oldest first; corrupt files are reported. */
@@ -135,9 +155,21 @@ export async function listPreviewOwnershipRecords(): Promise<{
 	unreadableFiles: string[];
 }> {
 	const dir = getPreviewOwnershipDir();
-	const names = await readdir(dir, { withFileTypes: true })
-		.then((entries) => entries.filter((entry) => entry.isFile()).map((entry) => entry.name))
-		.catch(() => [] as string[]);
+	// A missing directory means no records. Any other readdir error means the opposite
+	// of that, so it is reported through `unreadableFiles` (which blocks reconciliation
+	// and cleanup) instead of being swallowed into "nothing was ever owned".
+	const entries = await readdir(dir, { withFileTypes: true }).then(
+		(value) => ({ ok: true as const, value }),
+		(cause: unknown) => ({ ok: false as const, cause }),
+	);
+	if (!entries.ok) {
+		if (isMissingFileError(entries.cause)) {
+			return { records: [], unreadableFiles: [] };
+		}
+		const message = entries.cause instanceof Error ? entries.cause.message : String(entries.cause);
+		return { records: [], unreadableFiles: [`${dir}: ${message}`] };
+	}
+	const names = entries.value.filter((entry) => entry.isFile()).map((entry) => entry.name);
 	const records: PreviewOwnershipRecord[] = [];
 	const unreadableFiles: string[] = [];
 	for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {

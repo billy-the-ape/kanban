@@ -79,7 +79,7 @@ distinguish "the object is gone" from "you used a flag I do not have":
 | `--mount` fields are `key=value` plus `ro`; there is no bare `rw` | every launch with a declared writable path failed create on docker |
 | `--mount` values are split on commas, so a path may not contain one | a checked-in directory named `a,src=` made a writable path bind-mount an arbitrary host directory read-write |
 
-Two more engine behaviours are contracts of the same kind but cannot be checked from a
+Four more engine behaviours are contracts of the same kind but cannot be checked from a
 flag parser, because they are about *what a command means*:
 
 - **`wait` is attached only to a started container.** docker's `wait` is satisfied by any
@@ -94,12 +94,27 @@ flag parser, because they are about *what a command means*:
   socket says, and reading that as "nothing to release" deletes the ownership record over a
   live container and network. Not-found wording is trusted only for `stop`, `rm` and
   `network remove` of a named object.
+- **`create` runs the image pull.** When the image is not cached, both engines pull it
+  inside `create`, so that one command needs a pull-sized budget (10 minutes here) while
+  every other command keeps the short one — a SIGKILLed pull looks exactly like a broken
+  profile, and reports as `timed out` rather than `exit code null`. Asserted as a per-call
+  budget, with exactly one command holding the long budget.
+- **Logs arrive on two streams.** The container has no TTY, so `docker logs` and
+  `podman logs` put the process's own stderr on the *CLI's* stderr. Build errors, stack
+  traces, and the read-only-filesystem failures this document tells operators to look for
+  are all stderr, so a log read that returns `stdout` shows a healthy-looking dev server
+  failing. Kanban merges both streams; stdout comes first, because without a TTY the
+  engines give the two no shared clock (`--timestamps` could restore the interleaving, but
+  its podman support is not verifiable from a host without podman).
 
 Three layers keep this honest. The unit suite asserts the argv itself.
 `test/integration/preview-engine-argv.integration.test.ts` **executes** the generated
 docker argv against the installed CLI and asserts the absence of a parse failure
 (`unknown flag`, `invalid argument "…"`, `can't evaluate field`): flag and template
-parsing happen client-side, so this needs no daemon, creates nothing, and is safe in CI;
+parsing happen client-side, so it needs no daemon, creates nothing, and is safe in CI.
+It points `DOCKER_HOST` at a socket that does not exist on purpose — with a reachable
+daemon every call costs about a second and the suite blows the 15 s per-test timeout, and
+a daemon adds nothing a parse check needs;
 it carries a control test (`docker network ls --all` must be rejected) so a green row
 means the probe works, not that it is blind. It skips visibly when the docker CLI is
 missing, and podman-only regressions stay asserted from argv. Full behavioural isolation
@@ -133,6 +148,15 @@ refuses it again, behind a `--` that keeps the image positional either way.
 Limits are **operator-only**: the project profile sets them and a per-task override
 cannot carry them (nor the image) — the override shape has no such fields, so a
 smuggled request is dropped rather than clamped-and-honoured.
+
+The ranges above are enforced in **one** place: `inspectPreviewProfile`, which the settings
+save and a launch share. The contract schemas are deliberately *structural* — shape and
+types, no bounds — because a stored value that fails their parse reads as **absent**, and
+that is destructive: a profile containing `applicationPort: 80` would be reported as "the
+submitted profile is not readable" instead of naming the port, and the next unrelated
+project-config save rewrote the file without `preview`, deleting what the operator stored.
+A profile that this build cannot normalize at all is now carried through such a save
+byte-for-byte rather than omitted, and refusing to *launch* with it stays validation's job.
 
 ## Mount policy, and projects that need in-worktree writes
 
@@ -210,7 +234,11 @@ present means blocked, gone and released means released.
 If a lane cannot prove the release, it reports `released: false` and the caller keeps
 the worktree instead of deleting it — the same "preserve, don't guess" rule as the
 existing worktree preservation. An ownership record this build cannot read is a
-blocker, not an absence of work.
+blocker, not an absence of work, and *only a missing file* counts as absence: an EACCES
+or EIO on a record that exists reads as unknown ownership and blocks, and the same rule
+covers listing the ownership directory, so a listing that cannot be trusted blocks startup
+reconciliation instead of reporting a clean slate. Treating any read error as "nothing
+owned" is how a worktree gets deleted under a live preview.
 
 ## Verification
 

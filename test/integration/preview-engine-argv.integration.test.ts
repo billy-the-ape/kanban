@@ -10,6 +10,8 @@
 // Flag and template parsing, however, happens client-side: `docker` reports
 // `unknown flag`/`invalid argument`/`can't evaluate field` before it ever reaches a
 // daemon. So this suite executes the generated argv against the installed docker CLI
+// with `DOCKER_HOST` pointed at a socket that does not exist — reachable-daemon calls
+// would otherwise make this suite as slow as it is shallow (see `probeEnv`).
 // and asserts the *absence of a parse failure*. A permission-denied or no-such-container
 // answer is a pass; a flag or template complaint is the bug.
 //
@@ -80,8 +82,21 @@ function expectParseAccepted(label: string, stderr: string, stdout = ""): void {
 	expect(matched, `${label} => ${stderr.trim().split("\n")[0] ?? ""}`).toBeUndefined();
 }
 
+/**
+ * A deliberately dead socket, so every call fails *after* flag parsing instead of
+ * round-tripping a real daemon. On a runner with a reachable daemon each of the ~14
+ * calls below costs about a second and the suite blew the repo's 15 s per-test timeout;
+ * the parse assertions are client-side, so they are unaffected. `docker version` still
+ * prints the client version against a dead socket, which the first test relies on.
+ */
+const DEAD_DOCKER_HOST = "unix:///nonexistent/kanban-preview-argv-probe.sock";
+
+function probeEnv(): NodeJS.ProcessEnv {
+	return { ...process.env, DOCKER_HOST: DEAD_DOCKER_HOST, DOCKER_CONTEXT: "" };
+}
+
 function runDocker(args: readonly string[]): { status: number | null; stdout: string; stderr: string } {
-	const probed = spawnSync("docker", [...args], { encoding: "utf8", timeout: 20_000 });
+	const probed = spawnSync("docker", [...args], { encoding: "utf8", timeout: 20_000, env: probeEnv() });
 	if (probed.error) {
 		throw new Error(`running docker ${args.slice(0, 2).join(" ")} failed: ${probed.error.message}`);
 	}
@@ -201,7 +216,7 @@ describe("preview engine argv against the installed docker CLI", () => {
 				}
 			}
 		}
-	});
+	}, 60_000);
 
 	it("detects a rejected flag rather than passing on any engine error", (context) => {
 		// The control for the suite above: `network ls --all` is the exact bug that
@@ -216,5 +231,5 @@ describe("preview engine argv against the installed docker CLI", () => {
 		expect(probed.stderr.toLowerCase()).toContain("unknown flag");
 		const text = `${probed.stderr}\n${probed.stdout}`.toLowerCase();
 		expect(PARSE_FAILURES.some((failure) => text.includes(failure.toLowerCase()))).toBe(true);
-	});
+	}, 60_000);
 });

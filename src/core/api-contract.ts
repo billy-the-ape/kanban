@@ -4875,10 +4875,19 @@ export const runtimePreviewEnvEntrySchema = z.discriminatedUnion("kind", [
 ]);
 export type RuntimePreviewEnvEntry = z.infer<typeof runtimePreviewEnvEntrySchema>;
 
+/**
+ * Structural only on purpose: the *ranges* live in `inspectPreviewProfile`
+ * (`src/preview/preview-profile.ts`), which is the single validation owner shared by
+ * the settings save and a launch. Encoding the bounds here too made a profile with one
+ * out-of-range number fail the parse, so it read as *absent*: the range messages could
+ * never surface, and the next unrelated project-config save wrote `preview: null` and
+ * erased what the operator had stored. A stored value must stay readable to be refused
+ * with a reason.
+ */
 export const runtimePreviewResourceLimitsSchema = z.object({
-	cpus: z.number().min(PREVIEW_MIN_LIMIT_CPUS).max(PREVIEW_MAX_LIMIT_CPUS).optional(),
-	memoryMb: z.number().int().min(PREVIEW_MIN_LIMIT_MEMORY_MB).max(PREVIEW_MAX_LIMIT_MEMORY_MB).optional(),
-	pids: z.number().int().min(PREVIEW_MIN_LIMIT_PIDS).max(PREVIEW_MAX_LIMIT_PIDS).optional(),
+	cpus: z.number().optional(),
+	memoryMb: z.number().int().optional(),
+	pids: z.number().int().optional(),
 });
 export type RuntimePreviewResourceLimits = z.infer<typeof runtimePreviewResourceLimitsSchema>;
 
@@ -4894,10 +4903,11 @@ export const runtimePreviewProfileSchema = z.object({
 	/** Image-resolved executable name, or a worktree-relative path. */
 	command: z.string(),
 	args: z.array(z.string()),
-	applicationPort: z.number().int().min(PREVIEW_MIN_APPLICATION_PORT).max(PREVIEW_MAX_APPLICATION_PORT).nullable(),
+	/** Range-checked by `inspectPreviewProfile`, not here (see the note above). */
+	applicationPort: z.number().int().nullable(),
 	entryPath: z.string(),
 	readinessPath: z.string(),
-	readinessTimeoutMs: z.number().int().min(PREVIEW_MIN_READINESS_TIMEOUT_MS).max(PREVIEW_MAX_READINESS_TIMEOUT_MS),
+	readinessTimeoutMs: z.number().int(),
 	/** Explicit runner image/toolchain. Runner-side: never a task override. */
 	image: z.string(),
 	writablePaths: z.array(z.string()),

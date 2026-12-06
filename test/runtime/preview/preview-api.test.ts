@@ -152,6 +152,22 @@ describe("preview runtime api", () => {
 		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
 	});
 
+	it("names an out-of-range value on a save instead of calling the profile unreadable", async () => {
+		// The contract schema used to encode the same bounds as the validation module, so a
+		// profile with one out-of-range number failed the parse before validation ran and the
+		// save answered only that the submitted profile was not readable - which is also how
+		// a stored profile with such a value read back as absent.
+		const rejected = await api.saveProjectProfile(scope(), {
+			profile: { ...storedProfile, applicationPort: 80, readinessTimeoutMs: 500 },
+		});
+		expect(rejected.ok).toBe(false);
+		const fields = rejected.issues.map((issue) => issue.field);
+		expect(fields).toContain("applicationPort");
+		expect(fields).toContain("readinessTimeoutMs");
+		// Refused with a reason, and nothing stored.
+		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
+	});
+
 	it("stores a valid profile once and returns it on the next read", async () => {
 		const saved = await api.saveProjectProfile(scope(), { profile: storedProfile });
 		expect(saved.ok).toBe(true);

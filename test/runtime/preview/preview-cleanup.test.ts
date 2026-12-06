@@ -19,6 +19,7 @@ import {
 } from "../../../src/preview/preview-override-store";
 import {
 	buildPreviewOwnershipId,
+	getPreviewOwnershipPath,
 	listPreviewOwnershipRecords,
 	type PreviewOwnershipRecord,
 	readPreviewOwnershipState,
@@ -376,5 +377,57 @@ describe("preview cleanup lanes", () => {
 		const again = await service.getStatus("tstale");
 		expect(again.applicationPort).toBe(4173);
 		expect(runner.launchCount).toBe(1);
+	});
+
+	it("treats a record it cannot read as unknown ownership, not as nothing owned", async () => {
+		const record = await ownershipRecord("tinacc");
+		// A record that exists but cannot be read must never mean "nothing owned": the
+		// cleanup lane would report a release it never proved and let the caller delete the
+		// worktree under a live preview. Only ENOENT is absence. EISDIR reproduces a
+		// non-ENOENT read failure (the same branch an EACCES or EIO takes) without the test
+		// depending on whether it runs as root, which a `chmod 000` fixture would.
+		const recordPath = getPreviewOwnershipPath(record.ownershipId);
+		await rm(recordPath);
+		await mkdir(recordPath, { recursive: true });
+		try {
+			expect(await readPreviewOwnershipState(record.ownershipId)).toEqual({ record: null, unreadable: true });
+			expect(await hasUnreadablePreviewOwnership(WORKSPACE_ID, "tinacc")).toBe(true);
+			installService(["tinacc"]);
+			const outcome = await stopPreviewsForTask(scope, "tinacc");
+			expect(outcome.released).toBe(false);
+			expect(outcome.reason ?? "").toContain("could not be read");
+			// Blocking is not silently destructive: nothing was asked of the engine, and the
+			// record survives for the operator to reconcile.
+			expect(runner.releaseCount).toBe(0);
+		} finally {
+			await rm(recordPath, { recursive: true, force: true });
+		}
+	});
+
+	it("reports an unreadable ownership directory instead of an empty one", async () => {
+		// A missing directory genuinely means nothing was owned, and that must stay a
+		// non-event; any other readdir error means the opposite, and swallowing it into an
+		// empty list is the same harm as the per-record case above. An over-long path
+		// component yields ENAMETOOLONG deterministically for root and non-root alike.
+		expect(await listPreviewOwnershipRecords()).toEqual({ records: [], unreadableFiles: [] });
+		const previous = process.env.KANBAN_PREVIEW_STATE_DIR;
+		process.env.KANBAN_PREVIEW_STATE_DIR = join(stateDir, "n".repeat(300));
+		try {
+			const blocked = await listPreviewOwnershipRecords();
+			expect(blocked.records).toEqual([]);
+			expect(blocked.unreadableFiles).toHaveLength(1);
+			expect(blocked.unreadableFiles[0] ?? "").toContain("name too long");
+			// Startup reconciliation reads through the same call, so a listing it cannot
+			// trust blocks instead of reporting a clean slate.
+			const report = await recoverPreviewOrphans(() => undefined);
+			expect(report.released).toEqual([]);
+			expect(report.blocked).toHaveLength(1);
+		} finally {
+			if (previous === undefined) {
+				delete process.env.KANBAN_PREVIEW_STATE_DIR;
+			} else {
+				process.env.KANBAN_PREVIEW_STATE_DIR = previous;
+			}
+		}
 	});
 });

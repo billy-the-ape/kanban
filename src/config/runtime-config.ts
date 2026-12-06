@@ -1375,6 +1375,36 @@ async function writeRuntimeProjectConfigFile(
 	});
 }
 
+/**
+ * The project preview profile to carry through a save that did not mention it.
+ *
+ * `null` means "no profile", which the writer encodes by omitting the key - so a value
+ * that merely fails normalization must not collapse into it, or an unrelated save
+ * (shortcuts, agents, anything else that rewrites the project config file) silently
+ * deletes a profile the operator stored. When this build cannot normalize the stored
+ * value it is carried byte-for-byte instead: refusing to *launch* with it stays correct
+ * because `inspectPreviewProfile` reports it, and preserving beats erasing.
+ */
+async function readStoredPreviewProfileForPreservation(
+	projectConfigPath: string | null,
+): Promise<RuntimePreviewProfile | null | undefined> {
+	if (projectConfigPath === null) {
+		return null;
+	}
+	const stored = (await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath))?.preview;
+	if (stored === undefined || stored === null) {
+		return null;
+	}
+	const normalized = normalizePreviewProfile(stored);
+	if (normalized !== null) {
+		return normalized;
+	}
+	if (typeof stored === "object" && !Array.isArray(stored)) {
+		return stored as unknown as RuntimePreviewProfile;
+	}
+	return null;
+}
+
 interface RuntimeConfigFiles {
 	globalConfigPath: string;
 	projectConfigPath: string | null;
@@ -1620,12 +1650,7 @@ export async function saveRuntimeConfig(
 		});
 		const preservedPreviewProfile =
 			config.previewProfile === undefined
-				? normalizePreviewProfile(
-						projectConfigPath
-							? ((await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath))?.preview ??
-									undefined)
-							: undefined,
-					)
+				? await readStoredPreviewProfileForPreservation(projectConfigPath)
 				: config.previewProfile;
 		await writeRuntimeProjectConfigFile(projectConfigPath, {
 			shortcuts: config.shortcuts,
@@ -1676,7 +1701,16 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			current.taskDispatchPolicy,
 			updates.taskDispatchPolicy,
 		);
-		const mergedPreviewProfile = mergePreviewProfileUpdates(current.previewProfile, updates.previewProfile);
+		// An update that does not mention the preview profile must carry the *stored* value
+		// through, including one this build cannot normalize. `current.previewProfile` is
+		// null for such a value, and null tells the writer to omit the key - so saving
+		// shortcuts, or any unrelated field, silently deleted a preview profile the operator
+		// stored by hand or on an older build.
+		const preservedPreviewProfile =
+			updates.previewProfile === undefined
+				? await readStoredPreviewProfileForPreservation(projectConfigPath)
+				: current.previewProfile;
+		const mergedPreviewProfile = mergePreviewProfileUpdates(preservedPreviewProfile, updates.previewProfile);
 		if (projectConfigPath === null && updates.previewProfile !== undefined && updates.previewProfile !== null) {
 			throw new Error("Cannot save a project preview profile without a selected project.");
 		}

@@ -147,6 +147,33 @@ describe("inspectPreviewProfile", () => {
 		expect(inspectPreviewProfile(profileWith({ applicationPort: null }), VALID_OPTIONS).valid).toBe(true);
 	});
 
+	it("keeps an out-of-range profile readable so the range can be reported by name", () => {
+		// The contract schema used to encode the same ranges as `inspectPreviewProfile`, so
+		// a stored profile with one out-of-range number failed the parse and read as
+		// *absent*. The consequence was not a nicer error: the save path reported only that
+		// the profile was unreadable, and the next unrelated project-config save wrote
+		// `preview: null`, deleting what the operator had stored. The schema is structural
+		// now, so the value survives to be refused with a reason.
+		const stored = normalizePreviewProfile(
+			profileWith({
+				applicationPort: 80,
+				readinessTimeoutMs: 500,
+				limits: { cpus: 0.05, memoryMb: 999_999_999, pids: 0 },
+			}),
+		);
+		expect(stored).not.toBeNull();
+		expect(stored?.applicationPort).toBe(80);
+		expect(stored?.readinessTimeoutMs).toBe(500);
+		const inspection = inspectPreviewProfile(stored ?? profileWith({}), VALID_OPTIONS);
+		expect(inspection.valid).toBe(false);
+		const fields = issueFields(inspection.issues);
+		expect(fields).toContain("applicationPort");
+		expect(fields).toContain("readinessTimeoutMs");
+		expect(fields).toContain("limits.cpus");
+		expect(fields).toContain("limits.memoryMb");
+		expect(fields).toContain("limits.pids");
+	});
+
 	it("reports an unrecognized stored schema version instead of guessing", () => {
 		const stored = { schemaVersion: 99, enabled: true } as unknown as RuntimePreviewProfile;
 		const normalized = normalizePreviewProfile(stored);
