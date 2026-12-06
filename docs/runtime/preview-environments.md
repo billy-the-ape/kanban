@@ -59,6 +59,32 @@ Every generation is created with the same posture, asserted directly from the ar
   the container and the network. The per-generation `token` is the ownership proof:
   cleanup and startup reconciliation filter on it and refuse any object this feature
   did not name, without needing a PID or a port.
+- a `--` before the image, so the image and the dev-server command stay positional and
+  can never be read by the engine as flags.
+
+### Engine argv is a contract with a program Kanban does not own
+
+Every flag in `preview-container-argv.ts` is a claim about podman *and* docker, and they
+disagree in ways that fail quietly — the engine answers an error and Kanban has to
+distinguish "the object is gone" from "you used a flag I do not have":
+
+| Divergence | Consequence when wrong |
+| --- | --- |
+| `network ls` has no `--all` on either engine | every release returned `released: false`, so the ownership record, the private network, and the worktree outlived the preview |
+| version template: podman `.Version`, docker `{{.Client.Version}}` | docker hosts were reported as having no usable engine |
+| `logs --follow --tail all` — docker-only spelling, podman parses `--tail` as an int | no preview log lines at all on podman |
+| `info` rootless field: podman `.Host.Security.Rootless`, docker lists `rootless` under `.SecurityOptions` | a rootless docker host reported "could not confirm a rootless engine" |
+| `--mount` fields are `key=value` plus `ro`; there is no bare `rw` | every launch with a declared writable path failed create on docker |
+
+Three layers keep this honest. The unit suite asserts the argv itself.
+`test/integration/preview-engine-argv.integration.test.ts` **executes** the generated
+docker argv against the installed CLI and asserts the absence of a parse failure
+(`unknown flag`, `invalid argument "…"`, `can't evaluate field`): flag and template
+parsing happen client-side, so this needs no daemon, creates nothing, and is safe in CI;
+it carries a control test (`docker network ls --all` must be rejected) so a green row
+means the probe works, not that it is blind. It skips visibly when the docker CLI is
+missing, and podman-only regressions stay asserted from argv. Full behavioural isolation
+remains the opt-in `KANBAN_PREVIEW_ITEST=1` suite.
 
 ## Image source
 
@@ -67,6 +93,12 @@ Kanban never builds an image. The project profile names one (`image`, or
 provide the dev-server toolchain plus a POSIX shell and either `curl` or `wget`, which
 is what the in-container readiness probe uses. Pulls happen on the operator's normal
 engine policy; pinning a digest is the operator's choice and belongs in the profile.
+
+An image reference must start alphanumeric. The image sits in argv before the dev-server
+command, so a leading `-` (`--privileged`, or `--network` paired with a `command` of
+`host`) would be read by the engine as a flag and would override the isolation flags from
+a file inside the cloned repository. The profile validator refuses it and the argv builder
+refuses it again, behind a `--` that keeps the image positional either way.
 
 ## Resource limits
 
@@ -167,6 +199,7 @@ blocker, not an absence of work.
 | `test/runtime/preview/preview-cleanup.test.ts` | disabled-by-default, startup reconciliation, blocked cleanup, workspace drain, shutdown |
 | `test/runtime/preview/preview-api.test.ts` | reads never mutate lifecycle; explicit mutations only; shared save/launch validation; override cannot raise limits or change image |
 | `test/runtime/config/runtime-config-preview.test.ts` | project config storage, preservation, absent profiles, per-project separation of the same task id |
+| `test/integration/preview-engine-argv.integration.test.ts` | the generated docker argv actually parses (client-side flag/template validation, no daemon), with a control that a rejected flag is detected |
 | `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
 
 The last suite skips unless the host has a usable engine **and** the operator opted in

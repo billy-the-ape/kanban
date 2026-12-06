@@ -55,9 +55,21 @@ function labelFlags(input: PreviewLabelInput): string[] {
 	return buildPreviewLabels(input).flatMap((label) => ["--label", label]);
 }
 
-/** Engine probe. Answers for a reachable daemon; fails fast when it is not. */
+/**
+ * Engine probe. Answers for a reachable daemon; fails fast when it is not.
+ *
+ * The version template is engine-specific and cannot be shared: podman answers
+ * `.Version`, while docker's `system.versionInfo` has no such field and answers
+ * `can't evaluate field Version` (or an empty line, which is just as fatal because
+ * the probe reads the first line as the version). `{{.Client.Version}}` is docker's
+ * own field. Each engine is probed with the template that engine documents rather
+ * than with one that happens to work on the developer's machine.
+ */
 export function buildEngineVersionCommand(engine: PreviewContainerEngine): PreviewEngineCommand {
-	return { command: engine, args: ["version", "--format", "{{.Version}}"] };
+	return {
+		command: engine,
+		args: ["version", "--format", engine === "docker" ? "{{.Client.Version}}" : "{{.Version}}"],
+	};
 }
 
 /**
@@ -66,7 +78,21 @@ export function buildEngineVersionCommand(engine: PreviewContainerEngine): Previ
  * documented pilot runs rootless and the operator should know which they have.
  */
 export function buildEngineRootlessProbeCommand(engine: PreviewContainerEngine): PreviewEngineCommand {
-	return { command: engine, args: ["info", "--format", "{{.Host.Security.Rootless}}"] };
+	// podman reports a boolean field; docker's `info` template has no such field
+	// (`can't evaluate field Host in type system.dockerInfo`) and lists rootless among
+	// its security options instead, so each engine is asked in the form it answers.
+	return engine === "docker"
+		? { command: engine, args: ["info", "--format", "{{.SecurityOptions}}"] }
+		: { command: engine, args: ["info", "--format", "{{.Host.Security.Rootless}}"] };
+}
+
+/** Whether an engine's rootless-probe output says the daemon runs rootless. */
+export function isRootlessEngineAnswer(engine: PreviewContainerEngine, stdout: string): boolean {
+	return engine === "docker" ? /\brootless\b/i.test(stdout) : singleLine(stdout).toLowerCase() === "true";
+}
+
+function singleLine(stdout: string): string {
+	return stdout.split("\n")[0]?.trim() ?? "";
 }
 
 export function buildNetworkCreateCommand(
@@ -99,7 +125,9 @@ export function buildNetworkListCommand(engine: PreviewContainerEngine, ownershi
 		args: [
 			"network",
 			"ls",
-			"--all",
+			// No `--all`: neither engine has it (`unknown flag: --all`, exit 125), and
+			// reading that failure as "no networks" would leak the private network and
+			// delete the ownership record over it. `network ls` lists every network.
 			"--no-trunc",
 			"--filter",
 			`label=${PREVIEW_LABEL_TOKEN}=${ownershipToken}`,
@@ -134,10 +162,14 @@ export interface PreviewContainerCreateInput {
 }
 
 function mountFlag(mount: PreviewContainerMountArg): string {
-	const mode = mount.access === "write" ? "rw" : "ro";
-	// `rprivate` keeps a mount inside the preview from propagating back out, and
-	// no `bind-propagation=shared` option is ever emitted.
-	return `--mount=type=bind,src=${mount.source},dst=${mount.target},${mode},bind-propagation=rprivate`;
+	// `--mount` fields are `key=value` pairs plus the `ro` shorthand, so a writable
+	// bind emits no access token at all: docker rejects a bare `rw`
+	// (`invalid field 'rw' must be a key=value pair`), which failed every launch that
+	// declared a writable path. Read-write is the default, and `rprivate` keeps a mount
+	// made inside the preview from propagating back out — no shared propagation option
+	// is ever emitted.
+	const access = mount.access === "write" ? "" : ",ro";
+	return `--mount=type=bind,src=${mount.source},dst=${mount.target}${access},bind-propagation=rprivate`;
 }
 
 /**
@@ -155,6 +187,20 @@ function buildHomeTmpfsOption(containerHome: string, user: string): string {
 	const [uid, gid] = user.trim().split(":");
 	const owner = /^\d+$/.test(uid ?? "") && /^\d+$/.test(gid ?? "") ? `,uid=${uid},gid=${gid}` : "";
 	return `${containerHome}:rw,size=64m${owner},mode=700`;
+}
+
+/**
+ * Refuse anything the engine could read as a flag instead of a positional. This is
+ * defense in depth behind `validatePreviewProfile`: the image and command come from
+ * a file inside the cloned repository, so a value such as `--privileged` would
+ * otherwise reach argv carrying the project's intent, not the operator's.
+ */
+function enginePositional(value: string, what: "image" | "command"): string {
+	const trimmed = value.trim();
+	if (trimmed.length === 0 || trimmed.startsWith("-")) {
+		throw new Error(`Preview ${what} ${JSON.stringify(value)} cannot be passed to the engine as an argument.`);
+	}
+	return trimmed;
 }
 
 export function buildContainerCreateCommand(
@@ -218,7 +264,12 @@ export function buildContainerCreateCommand(
 	for (const mount of input.mounts) {
 		args.push(mountFlag(mount));
 	}
-	args.push(input.image, input.command, ...input.args);
+	// The image, command and arguments are positional, and `--` keeps them that way.
+	// Without it an image read from a project's own config file (`--network`,
+	// `--privileged`, …) is parsed by the engine as a flag, which silently replaces
+	// the isolation this module exists to build — the profile validator's job is to
+	// say why, this guard is the last gate before argv.
+	args.push("--", enginePositional(input.image, "image"), enginePositional(input.command, "command"), ...input.args);
 	return { command: engine, args };
 }
 
@@ -256,12 +307,19 @@ export function buildContainerLogsCommand(
 	return { command: engine, args: ["logs", "--tail", String(Math.max(1, tailLines)), containerId] };
 }
 
-/** `logs -f` for the lifetime of the generation (the caller aborts it on stop). */
+/**
+ * `logs -f` for the lifetime of the generation (the caller aborts it on stop).
+ *
+ * `--tail` is omitted deliberately: docker spells "everything" `all` and podman
+ * rejects it (`invalid argument "all" for "--tail" flag: strconv.ParseInt`), while
+ * both engines default to everything when the flag is absent — which is what a
+ * following log stream means anyway.
+ */
 export function buildContainerFollowLogsCommand(
 	engine: PreviewContainerEngine,
 	containerId: string,
 ): PreviewEngineCommand {
-	return { command: engine, args: ["logs", "--follow", "--tail", "all", containerId] };
+	return { command: engine, args: ["logs", "--follow", containerId] };
 }
 
 export function buildContainerStopCommand(

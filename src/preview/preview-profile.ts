@@ -124,7 +124,14 @@ const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Conservative shell-metacharacter ban: the command is exec'd, never interpolated. */
 const UNSAFE_EXECUTABLE_CHARACTERS = /[;&|<>`$*?(){}[\]!#"\\]/;
 const WINDOWS_DRIVE_PATTERN = /^[a-zA-Z]:[\\/]/;
-const IMAGE_NAME_PATTERN = /^[A-Za-z0-9._\-/:@+]+$/;
+/**
+ * An image reference must start alphanumeric. A leading `-` would be read by the
+ * engine as a flag: the image is positioned in argv before the dev-server command,
+ * so `--privileged` (or `--network` plus a `command` of `host`) would override the
+ * isolation flags this feature is built around, and the profile comes from a
+ * `.cline/kanban/config.json` inside the cloned repository.
+ */
+const IMAGE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/:@+]*$/;
 
 /** Everything the stored profile shape owns; anything else means "not a profile". */
 const KNOWN_PREVIEW_PROFILE_KEYS = new Set<string>([
@@ -251,6 +258,11 @@ export function isSafePreviewExecutable(value: string): boolean {
 	}
 	const trimmed = value.trim();
 	if (trimmed.length === 0 || trimmed !== value) {
+		return false;
+	}
+	// A leading `-` is an option, not an executable resolved from PATH. Kept even
+	// though argv is now `--`-separated, so the reason surfaces as a profile issue.
+	if (value.startsWith("-")) {
 		return false;
 	}
 	if (

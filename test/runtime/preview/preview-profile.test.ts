@@ -72,6 +72,10 @@ describe("preview profile path and command rules", () => {
 		expect(isSafePreviewExecutable('bash -c "rm -rf /"')).toBe(false);
 		expect(isSafePreviewExecutable("$(whoami)")).toBe(false);
 		expect(isSafePreviewExecutable("node`id`")).toBe(false);
+		// A leading `-` is an option, not an executable. The engine argv is now
+		// `--`-separated, but the profile is where this should be refused with a reason.
+		expect(isSafePreviewExecutable("--privileged")).toBe(false);
+		expect(isSafePreviewExecutable("-c")).toBe(false);
 	});
 });
 
@@ -185,6 +189,22 @@ describe("project profile and task override merge", () => {
 		expect(merged?.args).toEqual(["run", "dev"]);
 		expect(merged?.readinessTimeoutMs).toBe(45_000);
 		expect(merged?.schemaVersion).toBe(PREVIEW_PROFILE_SCHEMA_VERSION);
+	});
+
+	it("an image reference cannot start with a dash, which the engine would read as a flag", () => {
+		// The image lands in argv before the dev-server command, and the project
+		// profile is read from a `.cline/kanban/config.json` inside the cloned
+		// repository. `--privileged`, or `--network` paired with a `command` of
+		// `host`, overrode the private network and the capability drops.
+		for (const image of ["--privileged", "--network", "-p", "--rm"]) {
+			const inspection = inspectPreviewProfile(profileWith({ image }), VALID_OPTIONS);
+			expect(issueFields(inspection.issues)).toContain("image");
+		}
+		// Real references still validate, including a registry with a port and a digest.
+		for (const image of ["node:22-slim", "registry.example.com:5000/kanban/preview:1", "alpine@sha256:abcd"]) {
+			const inspection = inspectPreviewProfile(profileWith({ image }), VALID_OPTIONS);
+			expect(issueFields(inspection.issues)).not.toContain("image");
+		}
 	});
 
 	it("an override field wins over the project profile and cannot replace the image", () => {

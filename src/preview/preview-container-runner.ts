@@ -44,6 +44,7 @@ import {
 	buildNetworkListCommand,
 	buildNetworkRemoveCommand,
 	buildPreviewProbeUrl,
+	isRootlessEngineAnswer,
 	type PreviewContainerEngine,
 	type PreviewEngineCommand,
 	parseContainerStateLine,
@@ -357,8 +358,7 @@ export class PreviewContainerRunner implements PreviewRunner {
 			env: this.env,
 			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
 		});
-		const rootlessValue = singleLine(rootless.stdout).toLowerCase();
-		if (rootlessValue === "true") {
+		if (isRootlessEngineAnswer(engine, rootless.stdout)) {
 			return { ok: true, reason: null, engineVersion };
 		}
 		return {
@@ -723,7 +723,12 @@ export class PreviewContainerRunner implements PreviewRunner {
 				env: this.env,
 				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
 			});
-			if (networks.error === null && networks.exitCode === 0) {
+			if (networks.error !== null || (networks.exitCode !== 0 && !isNotFoundFailure(networks))) {
+				// A listing that failed is not a listing that came back empty: reporting
+				// "released"/"absent" here would drop the ownership record over a private
+				// network that is still attached.
+				blocked = blocked ?? commandFailure(networks, "listing orphan preview networks");
+			} else if (networks.error === null && networks.exitCode === 0) {
 				for (const name of parseNetworkNames(networks.stdout)) {
 					if (!name.startsWith(PREVIEW_NETWORK_PREFIX)) {
 						continue;

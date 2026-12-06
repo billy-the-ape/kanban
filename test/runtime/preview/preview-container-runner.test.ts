@@ -8,9 +8,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { RuntimePreviewEffectiveProfile } from "../../../src/core/api-contract";
 import {
 	buildContainerCreateCommand,
+	buildContainerFollowLogsCommand,
 	buildContainerListByTokenCommand,
 	buildContainerProbeCommand,
+	buildEngineVersionCommand,
 	buildNetworkCreateCommand,
+	buildNetworkListCommand,
 	buildPreviewLabels,
 	buildPreviewProbeUrl,
 	PREVIEW_PROBE_SCRIPT,
@@ -123,13 +126,72 @@ describe("preview container argv", () => {
 		expect(flags(named.args)).toContain("--tmpfs /home/preview:rw,size=64m,mode=700");
 	});
 
+	it("probes each engine with the version template that engine actually answers", () => {
+		// `{{.Version}}` is podman's field. docker's `system.versionInfo` has no such
+		// field, so the same template yields an empty line (or
+		// `can't evaluate field Version`), and the probe would report every docker host
+		// as having no usable engine.
+		expect(buildEngineVersionCommand("podman").args).toEqual(["version", "--format", "{{.Version}}"]);
+		expect(buildEngineVersionCommand("docker").args).toEqual(["version", "--format", "{{.Client.Version}}"]);
+	});
+
+	it("lists networks with flags both engines accept", () => {
+		// `network ls --all` is not a flag either engine has (`unknown flag: --all`,
+		// exit 125). It used to make every release return `released: false`, which
+		// kept the ownership record and the private network forever and stopped the
+		// worktree from ever being freed.
+		for (const engine of ["podman", "docker"] as const) {
+			const { args } = buildNetworkListCommand(engine, OWNERSHIP_TOKEN);
+			expect(args.slice(0, 2)).toEqual(["network", "ls"]);
+			expect(args).not.toContain("--all");
+			expect(args).toContain("--no-trunc");
+			expect(flags(args)).toContain(`--filter label=${PREVIEW_LABEL_TOKEN}=${OWNERSHIP_TOKEN}`);
+			expect(args.at(-1)).toBe("{{.Name}}");
+		}
+	});
+
+	it("follows logs without a tail count, which podman rejects", () => {
+		// docker spells "everything" as `all`; podman parses --tail as an integer and
+		// rejects it, so following produced no log lines at all (and the engine's own
+		// error text could arrive as log content). Both engines default to everything.
+		const { args } = buildContainerFollowLogsCommand("podman", "containerid123");
+		expect(args).toEqual(["logs", "--follow", "containerid123"]);
+		expect(args).not.toContain("--tail");
+	});
+
+	it("keeps the image and command positional so a config file cannot inject engine flags", () => {
+		// The image is read from `<repo>/.cline/kanban/config.json`. Before `--`, an
+		// image of `--network` (with a command of `host`) overrode the private network
+		// set earlier in the same argv, defeating `--internal`, `--cap-drop ALL` and
+		// `no-new-privileges` in one field.
+		const { args } = buildContainerCreateCommand("podman", createInput);
+		const separator = args.indexOf("--");
+		expect(separator).toBeGreaterThan(-1);
+		expect(args[separator + 1]).toBe(createInput.image);
+		expect(args[separator + 2]).toBe(createInput.command);
+		expect(args.slice(separator + 3)).toEqual(createInput.args);
+		// Everything the isolation depends on is still a flag *before* the separator.
+		expect(args.slice(0, separator)).toContain("--read-only");
+		expect(args.slice(0, separator)).toContain("--cap-drop");
+		// The last gate before argv refuses anything the engine would read as a flag.
+		expect(() => buildContainerCreateCommand("podman", { ...createInput, image: "--privileged" })).toThrow(
+			/cannot be passed to the engine/,
+		);
+		expect(() => buildContainerCreateCommand("podman", { ...createInput, image: "--network" })).toThrow(
+			/cannot be passed to the engine/,
+		);
+	});
+
 	it("mounts only the planned paths, with the worktree itself read-only", () => {
 		const { args } = buildContainerCreateCommand("podman", createInput);
 		const mounts = args.filter((arg) => arg.startsWith("--mount=type=bind"));
 		expect(mounts).toEqual([
 			`--mount=type=bind,src=${WORKTREE_PATH},dst=${CONTAINER_ROOT},ro,bind-propagation=rprivate`,
-			`--mount=type=bind,src=${WORKTREE_PATH}/tmp,dst=${CONTAINER_ROOT}/tmp,rw,bind-propagation=rprivate`,
+			// A writable bind emits no access token: `--mount` has no bare `rw`, and docker
+			// rejected the whole create because of it.
+			`--mount=type=bind,src=${WORKTREE_PATH}/tmp,dst=${CONTAINER_ROOT}/tmp,bind-propagation=rprivate`,
 		]);
+		expect(flags(args)).not.toContain(",rw,");
 		const joined = flags(args);
 		// The host home, the engine socket, ambient credentials, and any sibling
 		// checkout are never reachable from inside the preview.
@@ -139,11 +201,11 @@ describe("preview container argv", () => {
 		expect(joined).not.toContain(".ssh");
 		expect(joined).not.toContain(".docker");
 		expect(joined).not.toContain(".cline/worktrees/other");
-		// Declared writable paths are the only writes, and only inside the mount.
-		expect(mounts.filter((mount) => mount.includes(",rw,"))).toHaveLength(1);
-		expect(
-			mounts.filter((mount) => mount.includes(",rw,")).some((mount) => mount.includes(`dst=${CONTAINER_ROOT}`)),
-		).toBe(true);
+		// Declared writable paths are the only writes, and only inside the mount: exactly
+		// one mount has no `ro`, the worktree and every other bind stays read-only.
+		const writable = mounts.filter((mount) => !mount.includes(",ro,"));
+		expect(writable).toHaveLength(1);
+		expect(writable[0]).toContain(`dst=${CONTAINER_ROOT}/tmp`);
 	});
 
 	it("labels every object with the ownership proof and the task identity", () => {
@@ -640,6 +702,49 @@ describe("preview container runner process handling", () => {
 		expect(stub.commands.some((entry) => entry.includes(" rm --force c1"))).toBe(true);
 		expect(stub.commands.some((entry) => entry.includes(" start "))).toBe(false);
 		expect(stub.commands.some((entry) => entry.includes(" run "))).toBe(false);
+	});
+
+	it("blocks reconciliation when the engine will not list the networks", async () => {
+		// A failed listing is not an empty one. Reaching "released"/"absent" here would
+		// delete the ownership record while the labelled private network is still there,
+		// and startup would then never look for it again.
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "version"
+					? ok("1.19.6")
+					: args[0] === "ps"
+						? ok("")
+						: args[0] === "network" && args[1] === "ls"
+							? fail("cannot list networks: storage backend is damaged", 125)
+							: null,
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const [outcome] = await runner.reconcileOrphans([
+			{
+				ownershipId: `${WORKSPACE_ID}:${TASK_ID}`,
+				workspaceId: WORKSPACE_ID,
+				workspacePath: "/repo/alpha",
+				taskId: TASK_ID,
+				generationId: GENERATION_ID,
+				ownershipToken: OWNERSHIP_TOKEN,
+				runnerId: "container",
+				backendId: "c1",
+				containerName: "kanban-preview-a1b2c3d4e5f6-aaaaa11111-deadbeefdead",
+				networkName: createInput.networkName,
+				image: "node:22-slim",
+				internalPort: 5174,
+				worktreePath: WORKTREE_PATH,
+				phase: "live",
+				startedAt: 1,
+				updatedAt: 1,
+			},
+		]);
+		expect(outcome?.action).toBe("blocked");
+		expect(outcome?.detail).toContain("listing orphan preview networks");
 	});
 
 	it("blocks reconciliation when the record cannot prove ownership", async () => {
