@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { constants, existsSync } from "node:fs";
-import { mkdtemp, open, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -271,6 +272,12 @@ describe("preview container argv", () => {
 		expect(PREVIEW_PROBE_SCRIPT).toContain('"$1"');
 		expect(PREVIEW_PROBE_SCRIPT).toContain("curl");
 		expect(PREVIEW_PROBE_SCRIPT).toContain("wget");
+		// The wget branch may not treat a non-zero exit as "not listening" - busybox wget exits
+		// non-zero for any HTTP error status - so it must parse a status, and only with flags
+		// busybox wget also accepts. See the executable test at the bottom of this file.
+		expect(PREVIEW_PROBE_SCRIPT).toContain("command -v wget");
+		expect(PREVIEW_PROBE_SCRIPT).toContain("-S -q -t 1 -T");
+		expect(PREVIEW_PROBE_SCRIPT).not.toMatch(/if wget [^\n]*then echo/);
 		expect(PREVIEW_PROBE_SCRIPT).not.toContain("health/live");
 	});
 
@@ -927,5 +934,80 @@ describe("engine command budgets and log streams", () => {
 		// for when a writable path is missing.
 		expect(logs.lines.some((line) => line.includes("read-only file system"))).toBe(true);
 		expect(logs.truncated).toBe(false);
+	});
+});
+
+describe("readiness probe script", () => {
+	function toolPath(name: string): string | null {
+		const located = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" });
+		return located.status === 0 && located.stdout.trim().length > 0 ? located.stdout.trim() : null;
+	}
+
+	/**
+	 * Run the emitted probe with a fake `wget` and no `curl` on PATH, so the wget branch is
+	 * exercised exactly as it would be on an image that ships only busybox wget. Returns null
+	 * when this host has no POSIX shell tooling to run it with.
+	 */
+	async function probeWithWget(response: string, exitCode: number): Promise<{ status: string; code: number } | null> {
+		const sh = toolPath("sh");
+		const sed = toolPath("sed");
+		const tail = toolPath("tail");
+		if (sh === null || sed === null || tail === null) {
+			return null;
+		}
+		const bin = await mkdtemp(join(tmpdir(), "kanban-preview-probe-bin-"));
+		try {
+			const script = join(bin, "probe.sh");
+			await writeFile(script, PREVIEW_PROBE_SCRIPT, "utf8");
+			await writeFile(
+				join(bin, "wget"),
+				`#!/bin/sh\nprintf '%s' ${JSON.stringify(response)} >&2\nexit ${exitCode}\n`,
+				"utf8",
+			);
+			await chmod(join(bin, "wget"), 0o755);
+			await symlink(sed, join(bin, "sed"));
+			await symlink(tail, join(bin, "tail"));
+			// `sh` by absolute path: the probe PATH deliberately contains no shell, and no
+			// `curl`, so only the wget branch can answer.
+			const probed = spawnSync(sh, [script, "kanban-preview-probe", "http://127.0.0.1:5173/ready"], {
+				encoding: "utf8",
+				env: { PATH: bin },
+				timeout: 20_000,
+			});
+			if (probed.error) {
+				throw probed.error;
+			}
+			return { status: probed.stdout.trim(), code: probed.status ?? -1 };
+		} finally {
+			await rm(bin, { recursive: true, force: true });
+		}
+	}
+
+	it("treats an HTTP error status as listening, like the curl branch", async (context) => {
+		// The probe means "something answers HTTP on the internal port", so a 404 or a 503 is
+		// ready. busybox wget reports an HTTP error through its exit code, so a wget-only image
+		// (node:alpine and friends) would otherwise sit out the whole readiness timeout and fail
+		// a dev server that is up.
+		const busybox404 = await probeWithWget("wget: server returned error: HTTP/1.1 404 Not Found\n", 1);
+		if (busybox404 === null) {
+			context.skip();
+			return;
+		}
+		expect(busybox404.status).toBe("404");
+		expect(busybox404.code).toBe(0);
+
+		// GNU wget spells the same response with a comma and exits 8 on a 5xx.
+		const gnu503 = await probeWithWget("  HTTP/1.1, 503 Service Unavailable\r\n  Content-Length: 0\r\n", 8);
+		expect(gnu503?.status).toBe("503");
+		expect(gnu503?.code).toBe(0);
+
+		const gnu200 = await probeWithWget("  HTTP/1.1, 200 OK\r\n", 0);
+		expect(gnu200?.status).toBe("200");
+		expect(gnu200?.code).toBe(0);
+
+		// And it still refuses to call a closed port ready: no status line at all.
+		const refused = await probeWithWget("wget: can't connect to remote host: Connection refused\n", 1);
+		expect(refused?.status).toBe("");
+		expect(refused?.code).not.toBe(0);
 	});
 });

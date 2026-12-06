@@ -108,6 +108,34 @@ describe("planPreviewMounts", () => {
 		expect(plan.issues).toEqual([]);
 	});
 
+	it("refuses a writable path that names the worktree root or git metadata", async () => {
+		// The linked-worktree shape: `.git` is a gitfile pointing at the main checkout. Mounted
+		// read-write, a dev server can repoint `gitdir:` at a directory it also declared
+		// writable - one carrying `core.fsmonitor` - so the next host-side git command in that
+		// worktree executes the container's code. `.` is separately refused: it would plan a
+		// second bind on the container's worktree root next to the read-only mount.
+		await writeFile(join(root, ".git"), "gitdir: /main/.git/worktrees/t1\n", "utf8");
+		await symlink(join(root, ".git"), join(root, "git"));
+		await mkdir(join(root, "evil"), { recursive: true });
+		await writeFile(join(root, "evil", "config"), "[core]\n\tfsmonitor = ./hook.sh\n", "utf8");
+		const plan = await planPreviewMounts({
+			worktreePath: root,
+			profile: profileWith({ writablePaths: [".git", ".", "evil/.git", "git", "tmp"] }),
+		});
+		// Only the legitimate subtree survives; nothing git-owned and no duplicate root mount.
+		expect(
+			plan.mounts
+				.filter((mount) => mount.access === "write")
+				.map((mount) => mount.target)
+				.sort(),
+		).toEqual([`${PREVIEW_CONTAINER_WORKTREE_ROOT}/tmp`]);
+		expect(
+			plan.mounts.filter((mount) => mount.access === "write" && mount.target === PREVIEW_CONTAINER_WORKTREE_ROOT),
+		).toEqual([]);
+		expect(plan.issues.filter((issue) => issue.field === "writablePaths")).toHaveLength(4);
+		expect(await issueText(plan.issues)).toContain(".git");
+	});
+
 	it("refuses a declared writable path that does not exist in the worktree", async () => {
 		const plan = await planPreviewMounts({
 			worktreePath: root,

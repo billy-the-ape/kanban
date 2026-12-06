@@ -232,6 +232,41 @@ export function isSafePreviewRelativePath(value: string): boolean {
 	return true;
 }
 
+/**
+ * The path's meaningful segments: `./a//b` becomes `["a","b"]`, and the worktree root becomes
+ * an empty list. `..` is never expected here because callers reject it first.
+ */
+export function previewPathSegments(value: string): string[] {
+	return value
+		.split(/[\\/]+/)
+		.map((segment) => segment.trim())
+		.filter((segment) => segment.length > 0 && segment !== ".");
+}
+
+/**
+ * A declared writable path must be a real subtree of the task worktree - never the worktree
+ * itself, and never anything Git owns.
+ *
+ * `writablePaths` comes from the cloned repository's own config, so it is untrusted input even
+ * though it is validated twice. `.` would plan a second bind on `/srv/preview` next to the
+ * read-only worktree mount and fail in the engine instead of at validation. `.git` is worse: in
+ * a linked worktree it is the `gitdir:` gitfile, and mounted read-write a dev server can repoint
+ * it at a directory it also declared writable - one that carries `core.fsmonitor` - so the next
+ * host-side git command in that worktree executes the container's code. In a plain worktree the
+ * same grant exposes refs, config and hooks. The rule that Git metadata is never mounted
+ * writable therefore belongs to validation, not to whatever the directory happens to contain.
+ */
+export function isSafePreviewWritablePath(value: string): boolean {
+	if (!isSafePreviewRelativePath(value)) {
+		return false;
+	}
+	const segments = previewPathSegments(value);
+	if (segments.length === 0) {
+		return false;
+	}
+	return !segments.some((segment) => segment === ".git");
+}
+
 /** A relative URL path: starts with `/`, never a scheme, host, or `//`. */
 export function isSafePreviewUrlPath(value: string): boolean {
 	if (typeof value !== "string" || value.length === 0 || value !== value.trim()) {
@@ -458,6 +493,18 @@ export function inspectPreviewProfile(
 				issues,
 				`writablePaths[${index}]`,
 				"must be a path inside the task worktree (no `..`, no absolute path).",
+			);
+		} else if (previewPathSegments(path).length === 0) {
+			issue(
+				issues,
+				`writablePaths[${index}]`,
+				"must name a subtree of the task worktree: `.` is the worktree itself, which is already mounted read-only.",
+			);
+		} else if (previewPathSegments(path).some((segment) => segment === ".git")) {
+			issue(
+				issues,
+				`writablePaths[${index}]`,
+				"may not be inside `.git`: git metadata is never writable inside a preview, because a dev server could repoint a linked worktree's gitdir at code it controls.",
 			);
 		}
 	});

@@ -62,7 +62,18 @@ Every generation is created with the same posture, asserted directly from the ar
 - a `--` before the image, so the image and the dev-server command stay positional and
   can never be read by the engine as flags;
 - mount sources and targets that contain no `,`, quote, or newline (and a worktree path
-  that does not): a path the engine cannot express as one field is refused, not quoted.
+  that does not): a path the engine cannot express as one field is refused, not quoted;
+- writable paths that name the **worktree root or anything under `.git`**. `writablePaths` is
+  profile content, i.e. it comes from the cloned repository, and a granted path is bind-mounted
+  read-write. `.` would plan a second bind on the container's worktree root beside the read-only
+  mount (an engine `create` failure rather than a validation issue). `.git` is the escalation the
+  mount policy exists to prevent: in a linked worktree it is the `gitdir:` gitfile, so a dev server
+  could repoint it at a directory the profile also declared writable, carrying `core.fsmonitor` or
+  `core.hooksPath`, and the next **host-side** git command in that worktree would run the
+  container's code. Refused by the profile validator and again by the mount planner, which
+  additionally refuses a granted subtree that resolves *into* `.git` through a link that stays
+  inside the worktree — a declared `git -> .git` would otherwise be delivered as
+  `<worktree>/git/.git` and satisfy the literal path rules.
 
 ### Engine argv is a contract with a program Kanban does not own
 
@@ -79,7 +90,7 @@ distinguish "the object is gone" from "you used a flag I do not have":
 | `--mount` fields are `key=value` plus `ro`; there is no bare `rw` | every launch with a declared writable path failed create on docker |
 | `--mount` values are split on commas, so a path may not contain one | a checked-in directory named `a,src=` made a writable path bind-mount an arbitrary host directory read-write |
 
-Four more engine behaviours are contracts of the same kind but cannot be checked from a
+Five more engine behaviours are contracts of the same kind but cannot be checked from a
 flag parser, because they are about *what a command means*:
 
 - **`wait` is attached only to a started container.** docker's `wait` is satisfied by any
@@ -89,6 +100,13 @@ flag parser, because they are about *what a command means*:
   — the accepted values differ between engines. A container that exits between `start` and
   the attach is still caught, since `wait` returns the exit code of an already-stopped
   container immediately.
+- **Both probe branches mean the same thing.** Readiness is "something answers HTTP on the
+  internal port", so *any* status counts — a dev server answering 404 is up. `curl` can print the
+  status; `wget` signals an HTTP error with its **exit code**, so `wget -q -O /dev/null` reads a
+  live 404 as "not listening" and an image shipping only busybox wget (`node:alpine` and friends)
+  would sit out the whole readiness timeout. The wget branch asks for the response headers (`-S`),
+  parses the status out of them and ignores the exit code, with only the flags busybox and GNU
+  `wget` share (`-S -q -t 1 -T -O`; `-t 1` keeps a 503 from becoming twenty retries).
 - **A listing is only conclusive on exit 0.** Absence of a labelled object is an *empty
   result*, never an error string: `no such file or directory` is what an unreachable engine
   socket says, and reading that as "nothing to release" deletes the ownership record over a

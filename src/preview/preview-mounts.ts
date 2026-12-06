@@ -19,6 +19,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 import type { RuntimePreviewEffectiveProfile, RuntimePreviewIssue } from "../core/api-contract";
 import { isMountPathUnambiguous } from "./preview-container-argv";
+import { isSafePreviewWritablePath, previewPathSegments } from "./preview-profile";
 
 /** Where the task worktree appears inside the runner. */
 export const PREVIEW_CONTAINER_WORKTREE_ROOT = "/srv/preview";
@@ -278,6 +279,25 @@ export async function planPreviewMounts(input: PlanPreviewMountsInput): Promise<
 	const escapingByRelative = new Map(externalSymlinks.map((entry) => [entry.relativePath, entry]));
 
 	for (const relativePath of input.profile.writablePaths) {
+		// Second gate, independent of the profile validator, and ordered so the more specific
+		// reason wins: this module owns what may be mounted. A path the engine cannot parse as
+		// one mount field first, then the containment rules - neither the worktree root (a
+		// second bind on `/srv/preview`) nor anything under `.git` (a linked worktree's
+		// `gitdir:` file, or refs/config/hooks) may be writable inside the container.
+		if (!isMountPathUnambiguous(relativePath)) {
+			issues.push({
+				field: "writablePaths",
+				message: `"${relativePath}" is a path the container engine cannot parse as a mount field, so the path was not granted.`,
+			});
+			continue;
+		}
+		if (!isSafePreviewWritablePath(relativePath)) {
+			issues.push({
+				field: "writablePaths",
+				message: `"${relativePath}" may not be granted writable: it must be a path inside the task worktree that names a subtree (not \`.\`) and is never inside \`.git\`; the path was not granted.`,
+			});
+			continue;
+		}
 		const resolved = await resolveMountSource(worktreePath, relativePath);
 		if (!resolved.ok) {
 			issues.push({
@@ -289,6 +309,15 @@ export async function planPreviewMounts(input: PlanPreviewMountsInput): Promise<
 		// A writable tree must not contain a link out of it: a dev server writing
 		// through such a link would modify files the operator never granted.
 		const relativeKey = relative(worktreePath, resolved.source).split(sep).join("/");
+		if (relativeKey.length > 0 && previewPathSegments(relativeKey).some((segment) => segment === ".git")) {
+			// A granted subtree can reach `.git` through a link that stays inside the worktree
+			// (for example `git` -> `.git`), which the containment check alone would allow.
+			issues.push({
+				field: "writablePaths",
+				message: `"${relativePath}" resolves into \`.git\`, which is never writable inside a preview; the path was not granted.`,
+			});
+			continue;
+		}
 		const escaping = Array.from(escapingByRelative.values()).filter(
 			(entry) => entry.relativePath === relativeKey || entry.relativePath.startsWith(`${relativeKey}/`),
 		);

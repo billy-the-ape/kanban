@@ -393,7 +393,14 @@ export class TaskPreviewService {
 		// a preview, and finding that out must not cost a board read, a profile read, or
 		// an override read. One ownership-record read answers it. A record this build
 		// cannot read, or a generation held in memory, still takes the full path below.
-		if (!this.runtimes.has(taskId)) {
+		//
+		// A queued operation counts as a generation in progress even though it has neither
+		// runtime nor record yet: `startInner` sits behind `getRunner`, the stored-generation
+		// drain and the profile read before it registers anything, so a Start in that window
+		// would otherwise be answered with "released" here, the caller would delete the
+		// worktree, and the Start would go on to create a network and a container inside a
+		// directory that no longer exists.
+		if (!this.runtimes.has(taskId) && !this.chains.has(taskId)) {
 			const candidate = await readPreviewOwnershipState(buildPreviewOwnershipId(this.deps.workspaceId, taskId));
 			if (!candidate.unreadable && candidate.record === null) {
 				return { taskId, stopped: true, released: true, reason: null };

@@ -17,6 +17,7 @@ import {
 	isSafePreviewExecutable,
 	isSafePreviewRelativePath,
 	isSafePreviewUrlPath,
+	isSafePreviewWritablePath,
 	mergePreviewProfileSave,
 	mergePreviewTaskOverride,
 	normalizePreviewProfile,
@@ -230,6 +231,32 @@ describe("project profile and task override merge", () => {
 			const inspection = inspectPreviewProfile(profileWith({ writablePaths: [path] }), VALID_OPTIONS);
 			expect(issueFields(inspection.issues).join(","), path).not.toContain("writablePaths");
 		}
+	});
+
+	it("a writable path cannot name the worktree root or anything under .git", () => {
+		// `writablePaths` is profile content, i.e. it comes from the cloned repository, and a
+		// granted path is bind-mounted read-write. `.` would plan a second bind on the
+		// container's worktree root; `.git` would let a dev server rewrite a linked worktree's
+		// gitdir (or a plain worktree's refs, config and hooks) so the host's next git command
+		// runs the container's code.
+		const inspection = inspectPreviewProfile(
+			profileWith({ writablePaths: [".git", ".", "evil/.git", "node_modules/.cache"] }),
+			VALID_OPTIONS,
+		);
+		const fields = issueFields(inspection.issues);
+		expect(fields).toContain("writablePaths[0]");
+		expect(fields).toContain("writablePaths[1]");
+		expect(fields).toContain("writablePaths[2]");
+		expect(fields).not.toContain("writablePaths[3]");
+		expect(issueText(inspection.issues)).toContain("gitdir");
+		expect(isSafePreviewWritablePath(".git")).toBe(false);
+		expect(isSafePreviewWritablePath(".")).toBe(false);
+		expect(isSafePreviewWritablePath("./")).toBe(false);
+		expect(isSafePreviewWritablePath("evil/.git/config")).toBe(false);
+		// Ordinary subtrees, including dot-directories and redundant separators, stay valid.
+		expect(isSafePreviewWritablePath("node_modules/.vite")).toBe(true);
+		expect(isSafePreviewWritablePath("./packages/web")).toBe(true);
+		expect(isSafePreviewWritablePath("packages//web")).toBe(true);
 	});
 
 	it("an image reference cannot start with a dash, which the engine would read as a flag", () => {

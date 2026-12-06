@@ -695,6 +695,53 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(harness.runner.launchCount).toBe(0);
 	});
 
+	it("does not report a cleanup as released while a Start is still queued", async () => {
+		// The cleanup shortcut looks at in-memory runtimes and stored records, and a Start
+		// registers neither until it is past `getRunner`, the stored-generation drain and the
+		// profile read. Treat a queued operation as a generation in progress, or the worktree
+		// delete is answered with "released", the caller removes the directory, and the Start
+		// goes on to create a network and a container inside it.
+		let openGate: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			openGate = resolve;
+		});
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => {
+				await gate;
+				return harness.runner;
+			},
+			getProjectProfile: async () => harness.profile,
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: await harness.ensureWorktree("t1"), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+			warn: () => undefined,
+		});
+		const started = service.start("t1");
+		let cleanupSettled = false;
+		const cleanup = service.stopForTaskCleanup("t1").then((outcome) => {
+			cleanupSettled = true;
+			return outcome;
+		});
+		// Let the cleanup's ownership read finish. With the shortcut it would already have
+		// answered while the Start sits parked at `getRunner`.
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(cleanupSettled).toBe(false);
+		expect(harness.runner.launchCount).toBe(0);
+
+		openGate();
+		const outcome = await cleanup;
+		await started;
+		expect(cleanupSettled).toBe(true);
+		expect(outcome.released).toBe(true);
+		// Anything the Start managed to create was released before cleanup claimed success.
+		expect(harness.runner.releasedHandles).toHaveLength(harness.runner.launchCount);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
 	it("releases a previous process's generation before writing the new ownership record", async () => {
 		const ownershipId = await writeOrphanOwnership("t1");
 		const started = await harness.service.start("t1");

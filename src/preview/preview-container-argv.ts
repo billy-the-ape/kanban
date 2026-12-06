@@ -397,13 +397,31 @@ export function buildContainerInspectLabelCommand(
  * The image must provide a POSIX shell and either `curl` or `wget` — the two
  * clients available in the base images this feature is documented against.
  */
+/**
+ * The in-container readiness probe.
+ *
+ * Readiness means "something answers HTTP on the internal port", so *any* HTTP status counts -
+ * a dev server that answers 404 or 500 is up, and Kanban deliberately does not judge the
+ * application (see `probe` in the container runner). The two branches must agree on that, and
+ * they cannot share an implementation: `curl` can print the status, while `wget` signals an
+ * HTTP error with its exit code, so `wget -q -O /dev/null` reports a live 404 as "not listening"
+ * and an image that ships only busybox wget (node:alpine and friends) would never become ready.
+ * So the wget branch asks for the response headers (`-S`) and reads the status out of them,
+ * ignoring the exit code. Flags are limited to ones both busybox wget and GNU wget accept
+ * (`-S -q -t -T -O`), and `-t 1` keeps a 503 from turning one probe into twenty retries.
+ */
 export const PREVIEW_PROBE_SCRIPT = `probe_url="$1"
 if command -v curl >/dev/null 2>&1; then
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$probe_url" 2>/dev/null)
   if [ -n "$code" ] && [ "$code" != "000" ]; then echo "$code"; exit 0; fi
   exit 1
 fi
-if wget -q -O /dev/null -T 5 "$probe_url" 2>/dev/null; then echo "200"; exit 0; fi
+if command -v wget >/dev/null 2>&1; then
+  response=$(wget -S -q -t 1 -T 5 -O /dev/null "$probe_url" 2>&1)
+  status=$(printf '%s' "$response" | sed -n 's#.*HTTP/[0-9][0-9.]*[,: ]*\\([0-9][0-9][0-9]\\).*#\\1#p' | tail -n 1)
+  if [ -n "$status" ] && [ "$status" != "000" ]; then echo "$status"; exit 0; fi
+  exit 1
+fi
 exit 1
 `;
 

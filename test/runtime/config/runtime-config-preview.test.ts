@@ -44,9 +44,19 @@ async function readProjectFile(cwd: string): Promise<Record<string, unknown>> {
 describe("project preview profile configuration", () => {
 	let cwd: string;
 	let otherCwd: string;
+	let home: string;
+	const previousHome = process.env.HOME;
+	const previousUserProfile = process.env.USERPROFILE;
 
 	beforeEach(async () => {
 		clearProjectPreviewProfileCache();
+		// A "global" save in this config layer is `homedir()`, and saving rewrites the file:
+		// without redirecting HOME this suite reads and overwrites the developer's real
+		// ~/.cline/kanban/config.json. Repository rule: workspace/runtime state gets a temp
+		// HOME (and USERPROFILE on Windows), restored afterwards.
+		home = await makeProject("kanban-preview-config-home-");
+		process.env.HOME = home;
+		process.env.USERPROFILE = home;
 		process.env.KANBAN_PREVIEW_STATE_DIR = await makeProject("kanban-preview-config-state-");
 		cwd = await makeProject("kanban-preview-config-a-");
 		otherCwd = await makeProject("kanban-preview-config-b-");
@@ -54,9 +64,20 @@ describe("project preview profile configuration", () => {
 
 	afterEach(async () => {
 		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		if (previousHome === undefined) {
+			delete process.env.HOME;
+		} else {
+			process.env.HOME = previousHome;
+		}
+		if (previousUserProfile === undefined) {
+			delete process.env.USERPROFILE;
+		} else {
+			process.env.USERPROFILE = previousUserProfile;
+		}
 		clearProjectPreviewProfileCache();
 		await rm(cwd, { recursive: true, force: true });
 		await rm(otherCwd, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
 	});
 
 	it("loads a project config with no preview section unchanged and reports it as absent", async () => {
@@ -203,13 +224,19 @@ describe("project preview profile configuration", () => {
 	it("a global save refuses a preview profile instead of storing it somewhere unexpected", async () => {
 		// A "global" save is the home directory in this config layer. An empty string
 		// is *not* global: it resolves a project config relative to the process cwd
-		// and would overwrite a real checkout.
+		// and would overwrite a real checkout. `homedir()` here is the temp HOME this
+		// suite installs, so the save stays inside it.
 		const globalCwd = homedir();
+		expect(globalCwd).toBe(process.env.HOME);
 		await expect(updateRuntimeConfig(globalCwd, { previewProfile: profile() })).rejects.toThrow(
 			"without a selected project",
 		);
 		const config = await updateRuntimeConfig(globalCwd, { previewProfile: null });
 		expect(config.previewProfile ?? null).toBeNull();
+		// The global file this save writes lives under the redirected HOME - the point of the
+		// redirection, and the reason this suite cannot silently rewrite the developer's own
+		// ~/.cline/kanban/config.json.
+		expect(await stat(join(home, ".cline", "kanban", "config.json"))).toBeTruthy();
 	});
 
 	it("keeps the same task id separate across two projects", async () => {
