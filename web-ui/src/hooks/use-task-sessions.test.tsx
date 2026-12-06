@@ -602,15 +602,20 @@ describe("useTaskSessions", () => {
 
 			expect(result?.ok).toBe(true);
 			expect(sendTaskSessionInputMutateMock).toHaveBeenCalledTimes(2);
+			// No terminal is mounted on the Activity lane, so this is the server path:
+			// the draft has to be told it is a paste, or its own newlines submit it
+			// line by line as keystrokes.
 			expect(sendTaskSessionInputMutateMock).toHaveBeenNthCalledWith(1, {
 				taskId: "task-1",
 				text: "Add a test\nfor the retry path",
 				appendNewline: false,
+				paste: true,
 			});
 			expect(sendTaskSessionInputMutateMock).toHaveBeenNthCalledWith(2, {
 				taskId: "task-1",
 				text: "\r",
 				appendNewline: false,
+				paste: false,
 			});
 		});
 

@@ -329,6 +329,11 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					taskId,
 					text,
 					appendNewline,
+					// Reaching this line means no mounted terminal took the paste, and the
+					// server write is otherwise verbatim keystrokes: a multi-line prompt told
+					// as a paste has to be framed as one there or its own newlines submit it
+					// line by line.
+					paste: options?.mode === "paste",
 				});
 				if (!payload.ok) {
 					const errorMessage = payload.error || "Task session input failed.";
@@ -353,9 +358,12 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 	 * Both halves matter, and neither is a stylistic choice. Pasting keeps a
 	 * multi-line instruction from submitting itself on its first line - every Enter
 	 * a TUI receives between turns is a submit, so `text + "\n"` would run the first
-	 * line as a whole turn and type the rest into the next one. And Enter has to
-	 * arrive after the paste has landed, or the CLI submits whatever was already on
-	 * its input line and leaves the real prompt sitting there unsubmitted.
+	 * line as a whole turn and type the rest into the next one - and that has to hold
+	 * on both delivery paths: a mounted terminal frames the paste itself, and the
+	 * server path is told it is a paste (see `sendTaskSessionInput`) so it frames it
+	 * too, which is the usual case on the Activity lane. Enter has to arrive after
+	 * the paste has landed, or the CLI submits whatever was already on its input line
+	 * and leaves the real prompt sitting there unsubmitted.
 	 */
 	const sendTaskSessionPrompt = useCallback(
 		async (taskId: string, text: string): Promise<SendTaskSessionInputResult> => {

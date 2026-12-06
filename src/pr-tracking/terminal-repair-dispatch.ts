@@ -2,26 +2,13 @@
 // task's idle terminal, then settle the dispatch using the agent's turn hooks.
 import type { ClineTurnOutcome, ClineTurnPreparation } from "../cline-sdk/cline-turn-preparation";
 import type { RuntimeTaskChatSendResponse, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { buildBracketedPasteFrame } from "../terminal/bracketed-paste";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 
 const PI_READY_TIMEOUT_MS = 15_000;
 const REPAIR_TURN_START_TIMEOUT_MS = 60_000;
 const REPAIR_TURN_TIMEOUT_MS = 60 * 60_000;
 const REPAIR_PASTE_SETTLE_MS = 200;
-
-/**
- * Keep printable Unicode, tabs, and line breaks. Exclude terminal control
- * characters from untrusted GitHub feedback so they cannot break the
- * bracketed-paste frame or inject terminal shortcuts.
- */
-function stripTerminalControls(prompt: string): string {
-	return Array.from(prompt)
-		.filter((character) => {
-			const code = character.charCodeAt(0);
-			return code === 9 || code === 10 || (code >= 32 && code !== 127 && (code < 128 || code > 159));
-		})
-		.join("");
-}
 
 export interface PiPreparedRepairInput {
 	manager: TerminalSessionManager;
@@ -341,9 +328,10 @@ async function sendPreparedTerminalRepair(
 				accepted = true;
 			}
 			// Paste as a single multiline prompt (not individual terminal commands).
-			// Strip control characters that could terminate the bracketed-paste frame.
-			const safePrompt = stripTerminalControls(prompt);
-			if (!manager.writeInput(taskId, Buffer.from(`\x1b[200~${safePrompt}\x1b[201~`, "utf8"))) {
+			// The frame builder strips control characters that could terminate the
+			// frame, which matters because this text is GitHub feedback.
+			const safePrompt = buildBracketedPasteFrame(prompt);
+			if (!manager.writeInput(taskId, Buffer.from(safePrompt, "utf8"))) {
 				throw new Error(`${agentName} terminal process disappeared before the repair was submitted.`);
 			}
 			await new Promise<void>((resolve) => setTimeout(resolve, REPAIR_PASTE_SETTLE_MS));

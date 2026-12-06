@@ -143,7 +143,16 @@ its own: a TUI submits on every Enter it receives between turns, so
 `text + "\n"` would run the first line of a multi-line instruction as a whole
 turn and type the rest into the next one — and Enter has to arrive after the
 paste has landed, or the CLI submits whatever was already sitting on its input
-line. An empty draft is refused outright, because a bare Enter is not a no-op.
+line. **Both delivery paths frame the paste.** With the card's terminal mounted,
+xterm.js does it (it wraps a paste only when the app asked for DECSET 2004); with
+none mounted — the usual case on this lane — the request carries `paste: true`
+and the runtime wraps the write in the bracketed-paste frame, stripping terminal
+control characters first (`buildBracketedPasteFrame` in
+[`src/terminal/bracketed-paste.ts`](../../src/terminal/bracketed-paste.ts)) so
+text that could close its own frame cannot deliver the rest of itself as
+keystrokes. That framing belongs to the terminal only: a native Cline chat
+session that owns the task receives the text itself. An empty draft is refused
+outright, because a bare Enter is not a no-op.
 
 The box appears **only while the session can still read input**, which is one
 rule shared with the server-side view of the same summary:
@@ -167,6 +176,10 @@ reply), and a refusal is shown inline with **Open terminal** next to it. Nothing
 here polls harder: the transcript catches up the way it always did, and the
 reason it works is the agent's own `agent_start` hook, which flips the card back
 to In Progress and resumes the 2.5-second poll with it.
+
+Enter is the only send key that is *not* unconditional: while an input method is
+composing, the same Enter is the keystroke that commits the composition, and the
+draft is half a word, so the composition flag is checked before the send.
 
 ## Fallbacks are explicit
 
@@ -243,11 +256,17 @@ new entries arrive.
   conversation.
 - [`web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx`](../../web-ui/src/components/detail-panels/activity-transcript-panel.test.tsx)
   — collapsed tool output, truncation labels, fallback with terminal, card
-  switching, Stop, and the prompt box: Enter sends, Shift+Enter composes, an empty
-  draft is refused, a refusal keeps the draft and names the reason, and an
-  exited session is explained instead of offered.
+  switching, Stop, and the prompt box: Enter sends, Shift+Enter composes, an input
+  method's Enter keeps composing, an empty draft is refused, a refusal keeps the
+  draft and names the reason, and an exited session is explained instead of
+  offered.
 - [`web-ui/src/hooks/use-task-sessions.test.tsx`](../../web-ui/src/hooks/use-task-sessions.test.tsx)
-  — the prompt as one paste plus its own Enter, no Enter for an empty draft, no
-  Enter for text that never landed, and the open terminal used when one exists.
+  — the prompt as one paste plus its own Enter (with `paste` on the request when no
+  terminal took it), no Enter for an empty draft, no Enter for text that never
+  landed, and the open terminal used when one exists.
+- [`test/runtime/trpc/runtime-api.test.ts`](../../test/runtime/trpc/runtime-api.test.ts)
+  — a paste written as one bracketed-paste frame, a draft that cannot escape its
+  own frame, a paste still reserving no model slot, and a chat session receiving
+  the text rather than the frame.
 - [`test/runtime/core/task-display-state.test.ts`](../../test/runtime/core/task-display-state.test.ts)
   — which session summaries can take a typed prompt, and which read as finished.

@@ -42,8 +42,9 @@ export interface TranscriptPromptComposerProps {
 
 /**
  * Whether this key press is the reader submitting rather than a newline in
- * progress. Only an unmodified Enter submits: Shift (composing), Option/Ctrl/Cmd
- * (terminal habits for inserting a newline) and IME composition all keep typing.
+ * progress. Only an unmodified Enter submits: Shift (composing), and Option/Ctrl/Cmd
+ * (terminal habits for inserting a newline) all keep typing. IME composition is
+ * checked by the caller, because that flag lives on the native event.
  */
 export function isTranscriptPromptSubmitKey(event: {
 	key: string;
@@ -79,6 +80,13 @@ export function TranscriptPromptComposer({
 
 	const handleKeyDown = useCallback(
 		(event: KeyboardEvent<HTMLTextAreaElement>) => {
+			// An input method confirms a composition with the same Enter that would
+			// otherwise send, and the draft at that moment is half a word: while
+			// composing, the key belongs to the editor. `cline-chat-composer.tsx` makes
+			// the same distinction for the same reason.
+			if (event.nativeEvent.isComposing) {
+				return;
+			}
 			if (!isTranscriptPromptSubmitKey(event)) {
 				return;
 			}

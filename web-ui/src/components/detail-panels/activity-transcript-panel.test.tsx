@@ -332,7 +332,7 @@ describe("ActivityTranscriptPanel", () => {
 		}
 
 		/** Returns whether the browser was told to keep the newline. */
-		async function pressEnter(options: { shift?: boolean } = {}): Promise<boolean> {
+		async function pressEnter(options: { shift?: boolean; composing?: boolean } = {}): Promise<boolean> {
 			let defaultPrevented = false;
 			await act(async () => {
 				const event = new KeyboardEvent("keydown", {
@@ -341,6 +341,7 @@ describe("ActivityTranscriptPanel", () => {
 					bubbles: true,
 					cancelable: true,
 					shiftKey: options.shift === true,
+					isComposing: options.composing === true,
 				});
 				requireComposerBox().dispatchEvent(event);
 				defaultPrevented = event.defaultPrevented;
@@ -396,6 +397,21 @@ describe("ActivityTranscriptPanel", () => {
 			expect(sendPromptMock).not.toHaveBeenCalled();
 			expect(prevented).toBe(false);
 			expect(requireComposerBox().value).toBe("First line");
+		});
+
+		it("leaves an input method's confirming Enter to the editor", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+
+			await render({ onSendPrompt: sendPromptMock });
+			// Half a composed word: in Chrome the keystroke that commits the composition
+			// arrives as Enter with the composition flag still set, and sending here
+			// would put a fragment of a word in front of the agent.
+			await typePrompt("renam");
+			const prevented = await pressEnter({ composing: true });
+
+			expect(sendPromptMock).not.toHaveBeenCalled();
+			expect(prevented).toBe(false);
+			expect(requireComposerBox().value).toBe("renam");
 		});
 
 		it("refuses an empty draft rather than firing a bare Enter at the CLI", async () => {
