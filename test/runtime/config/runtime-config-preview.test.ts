@@ -143,6 +143,11 @@ describe("project preview profile configuration", () => {
 		await updateRuntimeConfig(cwd, { shortcuts: [{ label: "Web", command: "npm run web:dev" }] });
 		const after = await readProjectFile(cwd);
 		expect(after.preview).toEqual(futureProfile);
+		// The same save with no shortcuts left must keep the file rather than delete it: the
+		// writer's "nothing to store" branch is keyed on the stored value being genuinely
+		// absent, not on this build being unable to interpret it.
+		await updateRuntimeConfig(cwd, { shortcuts: [] });
+		expect(await readProjectFile(cwd).then((file) => file.preview)).toEqual(futureProfile);
 		// The mismatch is still reported rather than launched with: the read path yields the
 		// disabled stub for the unknown version, and never this build's defaults as if they
 		// had been chosen.
