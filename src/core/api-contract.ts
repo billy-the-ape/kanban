@@ -2657,6 +2657,15 @@ export const runtimeTaskSessionInputRequestSchema = z.object({
 	taskId: z.string(),
 	text: z.string(),
 	appendNewline: z.boolean().optional(),
+	/**
+	 * Deliver `text` to the task's terminal as one paste rather than as typed
+	 * keystrokes: framed for bracketed paste, with control characters removed so
+	 * the text cannot close its own frame. Without the frame a multi-line prompt
+	 * submits on its first line, because a CLI sitting on its prompt treats every
+	 * Enter as a submit. Ignored by a native Cline chat session, which receives the
+	 * text itself.
+	 */
+	paste: z.boolean().optional(),
 });
 export type RuntimeTaskSessionInputRequest = z.infer<typeof runtimeTaskSessionInputRequestSchema>;
 

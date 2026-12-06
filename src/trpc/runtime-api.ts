@@ -123,6 +123,7 @@ import {
 	type TaskDispatchDeps,
 } from "../task-dispatch/task-dispatch-service";
 import { buildRuntimeConfigResponse, describeUnrunnableAgent, resolveAgentCommand } from "../terminal/agent-registry";
+import { buildBracketedPasteFrame } from "../terminal/bracketed-paste";
 import { type PiModelCapacityGate, sharedPiModelCapacityGate } from "../terminal/pi-model-capacity";
 import { derivePiSessionId, getPiTaskSessionDir, readPiSessionRecord } from "../terminal/pi-session-options";
 import { collectRestorablePiCardIds, isDetachedPiRestoreCandidate } from "../terminal/pi-session-restore";
@@ -2418,6 +2419,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		sendTaskSessionInput: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskSessionInputRequest(input);
+				// A native Cline chat session receives the text itself, so the paste frame
+				// built below belongs to the terminal path only.
 				const payloadText = body.appendNewline ? `${body.text}\n` : body.text;
 				const clineTaskSessionService = await deps.getScopedClineTaskSessionService(workspaceScope);
 				const clineSummary = await clineTaskSessionService.sendTaskSessionInput(body.taskId, payloadText);
@@ -2429,6 +2432,19 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const liveSummary = terminalManager.getSummary(body.taskId);
+				// A paste has to reach the CLI as one bracketed-paste frame: a terminal app
+				// on its prompt submits on every Enter, so the newlines inside a multi-line
+				// instruction would run its first line as a whole turn and type the rest
+				// into the next one. The browser asks for this explicitly because its own
+				// paste belongs to a mounted terminal, and the Activity transcript lane
+				// usually has none; without the flag here, a paste request silently
+				// degrades to typing on exactly the path the transcript takes. The frame is
+				// built with its control characters removed, so text that could close its own
+				// frame cannot deliver the rest of itself as keystrokes.
+				const terminalPayloadText =
+					body.paste === true
+						? `${buildBracketedPasteFrame(body.text)}${body.appendNewline ? "\n" : ""}`
+						: payloadText;
 				// A Pi turn Kanban is asked to submit goes through the same model
 				// capacity queue as the initial prompt and as every Cline turn. Capping
 				// only the first turn let a card that had already settled keep working
@@ -2445,7 +2461,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// (`handleAddReviewComments` never sends an Enter at all); leaving the lone
 				// Enter ungated would let the submission that follows it run a third
 				// concurrent turn with no reservation.
-				const submitsTurn = /[\r\n]$/.test(payloadText);
+				const submitsTurn = /[\r\n]$/.test(terminalPayloadText);
 				if (liveSummary?.agentId === "pi" && submitsTurn && terminalManager.hasActiveProcess(body.taskId)) {
 					const admission = await piCapacityGate.request({
 						kind: "turn",
@@ -2457,7 +2473,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						// read now — decides which per-model budget applies.
 						target: await resolvePiTurnTarget(terminalManager.getLaunchArgs(body.taskId) ?? []),
 						run: async () => {
-							const written = terminalManager.writeInput(body.taskId, Buffer.from(payloadText, "utf8"));
+							const written = terminalManager.writeInput(body.taskId, Buffer.from(terminalPayloadText, "utf8"));
 							if (!written) {
 								throw new Error("Task session is not running.");
 							}
@@ -2469,7 +2485,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						summary: admission.summary,
 					};
 				}
-				const summary = terminalManager.writeInput(body.taskId, Buffer.from(payloadText, "utf8"));
+				const summary = terminalManager.writeInput(body.taskId, Buffer.from(terminalPayloadText, "utf8"));
 				if (!summary) {
 					return {
 						ok: false,

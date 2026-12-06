@@ -12,11 +12,13 @@ import {
 	compareProjectTaskListItems,
 	countTasksByDisplayState,
 	createEmptyTaskCounts,
+	describePromptBlockedSession,
 	isPlaceholderSessionSummary,
 	mergeSessionSummaries,
 	pickNewerSessionSummary,
 	resolveTaskDisplayState,
 	resolveTaskLastActivityAt,
+	sessionCanAcceptPrompt,
 } from "../../../src/core/task-display-state";
 
 function createSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): RuntimeTaskSessionSummary {
@@ -368,5 +370,63 @@ describe("compareProjectTaskListItems", () => {
 		expect(compareProjectTaskListItems(fromB, fromA)).toBeGreaterThan(0);
 		expect(compareProjectTaskListItems(fromA, fromB)).toBeLessThan(0);
 		expect(compareProjectTaskListItems(fromA, createItem({ projectId: "a" }))).toBe(0);
+	});
+});
+
+describe("sessionCanAcceptPrompt", () => {
+	it("accepts a prompt while the run is live", () => {
+		expect(sessionCanAcceptPrompt(createSummary({ state: "running", pid: 4321 }))).toBe(true);
+	});
+
+	it("accepts a prompt between turns, because the CLI stays alive between them", () => {
+		expect(sessionCanAcceptPrompt(createSummary({ state: "awaiting_review", reviewReason: "hook", pid: 4321 }))).toBe(
+			true,
+		);
+	});
+
+	it("refuses a run that ended, whichever way it ended", () => {
+		// A CLI that exited cleanly still records `awaiting_review`, so the state
+		// alone would offer a box with nothing behind it.
+		expect(sessionCanAcceptPrompt(createSummary({ state: "awaiting_review", reviewReason: "exit", pid: null }))).toBe(
+			false,
+		);
+		expect(sessionCanAcceptPrompt(createSummary({ state: "interrupted", reviewReason: "interrupted" }))).toBe(false);
+		expect(sessionCanAcceptPrompt(createSummary({ state: "failed", reviewReason: "error" }))).toBe(false);
+		expect(sessionCanAcceptPrompt(createSummary({ state: "idle", startedAt: null, agentId: null }))).toBe(false);
+	});
+
+	it("refuses a summary that describes no process Kanban ran", () => {
+		// A queued Pi start is recorded `idle` with no pid, and a record hydrated
+		// from disk keeps its state after the process was reaped.
+		expect(sessionCanAcceptPrompt(createSummary({ state: "running", pid: null }))).toBe(false);
+		expect(sessionCanAcceptPrompt(null)).toBe(false);
+		expect(sessionCanAcceptPrompt(undefined)).toBe(false);
+	});
+
+	it("refuses a placeholder written by an attached terminal", () => {
+		const placeholder = createSummary({ state: "idle", agentId: null, startedAt: null, pid: 4321 });
+		expect(isPlaceholderSessionSummary(placeholder)).toBe(true);
+		expect(sessionCanAcceptPrompt(placeholder)).toBe(false);
+	});
+});
+
+describe("describePromptBlockedSession", () => {
+	it("says nothing when the session can read the prompt", () => {
+		expect(describePromptBlockedSession(createSummary({ pid: 4321 }), "Pi")).toBeNull();
+	});
+
+	it("names what is missing for a card with no session yet", () => {
+		const notStarted = createSummary({ state: "idle", startedAt: null, agentId: null });
+		expect(describePromptBlockedSession(null, "Pi")).toContain("Pi has not started");
+		expect(describePromptBlockedSession(notStarted, "Pi")).toContain("Pi has not started");
+	});
+
+	it("points at the next move for a run that has ended", () => {
+		const hint = describePromptBlockedSession(
+			createSummary({ state: "awaiting_review", reviewReason: "exit" }),
+			"Pi",
+		);
+		expect(hint).toContain("Pi is not running");
+		expect(hint).toContain("Start the run again");
 	});
 });
