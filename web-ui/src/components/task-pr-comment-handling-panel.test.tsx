@@ -103,6 +103,21 @@ describe("TaskPrCommentHandlingPanel", () => {
 		expect(toggle().disabled).toBe(true);
 	});
 
+	it("keeps the toggle left-aligned with the other PR tracking checkboxes", () => {
+		// The toggle used to sit at the right edge of its row while the merge and
+		// auto-merge checkboxes below it sit at the left edge, so the column of
+		// checkboxes in the PR tracking section was ragged.
+		render(makeState({ enabled: true }));
+		const row = toggle().parentElement;
+		expect(row).not.toBeNull();
+		expect(row?.firstElementChild).toBe(toggle());
+		// The label stays clickable: it is associated with the checkbox itself.
+		const label = row?.querySelector("label");
+		expect(label?.textContent).toContain("Handle PR comments");
+		expect(toggle().id).not.toBe("");
+		expect(label?.htmlFor).toBe(toggle().id);
+	});
+
 	it("keeps the requested value until the post-toggle refresh lands", async () => {
 		let resolveRefresh: () => void = () => undefined;
 		const refresh = vi.fn(
