@@ -157,6 +157,11 @@ submitted profile is not readable" instead of naming the port, and the next unre
 project-config save rewrote the file without `preview`, deleting what the operator stored.
 A profile that this build cannot normalize at all is now carried through such a save
 byte-for-byte rather than omitted, and refusing to *launch* with it stays validation's job.
+The same holds for a profile whose `schemaVersion` this build does not recognize:
+`normalizePreviewProfile` returns the **defaults stub carrying that version** so the mismatch
+can be reported, and persisting that stub would drop the stored command, args, image and env
+— a downgrade, or a profile written by a newer build, would lose its profile on an unrelated
+save. Write the stored bytes; keep reporting the stub.
 
 ## Mount policy, and projects that need in-worktree writes
 
@@ -204,6 +209,15 @@ conflicts are failed launches that release their resources; late events from an 
 generation are dropped. A generation whose release was never proven stays retryable: a
 retried Stop asks the engine again, and Start refuses to replace it rather than
 overwrite the one per-task ownership record with objects nobody can find anymore.
+That refusal covers a record left by an *earlier process*, not only an in-memory generation:
+after a crash or restart there is no runtime object, while the stored record may still
+describe live engine objects, because startup reconciliation can be in flight or have ended
+`blocked` with the engine down. So Start reads the stored record, drains it through the
+runner, and only then lets the launch write the new generation's record: unreadable means
+refused, unreleased means refused with the engine's own reason. Draining happens before the
+profile is read, so a Start that later refuses for a configuration reason has still released
+*this* task's leftover generation — which is what Stop and cleanup do anyway — and no other
+task's resources are touched.
 Opening the preview tab, restoring a session, a keyboard shortcut, or starting
 an agent are read-only: only `startTaskEnvironment`, `restartTaskEnvironment`, and
 `stopTaskEnvironment` can allocate or release anything.

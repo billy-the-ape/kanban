@@ -10,6 +10,7 @@ import type {
 } from "../../../src/core/api-contract";
 import { PREVIEW_MIN_READINESS_TIMEOUT_MS } from "../../../src/core/api-contract";
 import {
+	getPreviewOwnershipPath,
 	listPreviewOwnershipRecords,
 	readPreviewOwnershipState,
 	writePreviewOwnership,
@@ -143,6 +144,34 @@ async function createHarness(): Promise<Harness> {
 
 async function writeWorktreeBody(path: string, body: string): Promise<void> {
 	await writeFile(join(path, "PREVIEW_BODY.txt"), body, "utf8");
+}
+
+/**
+ * An ownership record for a generation this process never ran: exactly the state after a
+ * crash or restart, where the record is the only handle to engine objects that may exist.
+ */
+async function writeOrphanOwnership(taskId: string): Promise<string> {
+	const generationId = "gen-crashed";
+	const ownershipId = `${WORKSPACE_ID}:${taskId}`;
+	await writePreviewOwnership({
+		ownershipId,
+		workspaceId: WORKSPACE_ID,
+		workspacePath: WORKSPACE_PATH,
+		taskId,
+		generationId,
+		ownershipToken: "tokenforgenerationabcdef0123456789",
+		runnerId: "loopback-fixture",
+		backendId: "container-from-before",
+		containerName: buildPreviewContainerName(WORKSPACE_ID, taskId, generationId),
+		networkName: `kanban-preview-${WORKSPACE_ID}-${taskId}-gen-crashed`,
+		image: "node:22-slim",
+		internalPort: 4173,
+		worktreePath: `/repo/alpha/.wt/${taskId}`,
+		phase: "live",
+		startedAt: 1,
+		updatedAt: 1,
+	});
+	return ownershipId;
 }
 
 describe("TaskPreviewService lifecycle", () => {
@@ -634,6 +663,51 @@ describe("TaskPreviewService lifecycle", () => {
 		await harness.service.start("t1");
 		await harness.service.stop("t1");
 		expect(await readFile(join(worktree, "PREVIEW_BODY.txt"), "utf8")).toBe("keep me");
+	});
+
+	it("refuses to start over a stored generation it cannot prove released", async () => {
+		// There is one ownership record per task. After a crash or restart there is no
+		// in-memory runtime, so the stored record is the only handle to engine objects that
+		// may still exist - and the launch would atomically replace it, orphaning the old
+		// token, container and network forever.
+		const ownershipId = await writeOrphanOwnership("t1");
+		harness.runner.options.releaseFails = true;
+		const blocked = await harness.service.start("t1");
+		expect(blocked.ok).toBe(false);
+		expect(blocked.failure?.kind).toBe("ownership");
+		// The engine's own reason reaches the operator, not just a generic refusal.
+		expect(blocked.failure?.message ?? "").toContain("refused to release");
+		// Nothing launched, nothing forgotten: the old objects stay findable for a later Stop.
+		expect(harness.runner.launchCount).toBe(0);
+		expect((await readPreviewOwnershipState(ownershipId)).record?.backendId).toBe("container-from-before");
+	});
+
+	it("refuses to start when the stored ownership record cannot be read", async () => {
+		// Ownership unknown is ownership unproven: writing over it would lose the handle just
+		// as surely as releasing something that is still live.
+		const ownershipId = `${WORKSPACE_ID}:t1`;
+		await mkdir(join(process.env.KANBAN_PREVIEW_STATE_DIR ?? "", "ownership"), { recursive: true });
+		await writeFile(getPreviewOwnershipPath(ownershipId), "{ not json", "utf8");
+		const blocked = await harness.service.start("t1");
+		expect(blocked.ok).toBe(false);
+		expect(blocked.failure?.kind).toBe("ownership");
+		expect(blocked.failure?.message ?? "").toContain("cannot read it");
+		expect(harness.runner.launchCount).toBe(0);
+	});
+
+	it("releases a previous process's generation before writing the new ownership record", async () => {
+		const ownershipId = await writeOrphanOwnership("t1");
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(true);
+		// Released first, then replaced: the new record never shadows a live generation.
+		expect(harness.runner.releaseCount).toBe(1);
+		expect(harness.runner.releasedHandles[0]?.backendId).toBe("container-from-before");
+		const stored = await readPreviewOwnershipState(ownershipId);
+		expect(stored.record?.generationId).not.toBe("gen-crashed");
+		expect(stored.record?.backendId).not.toBe("container-from-before");
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.ok).toBe(true);
+		expect((await readPreviewOwnershipState(ownershipId)).record).toBeNull();
 	});
 
 	it("lists the tasks a workspace still owns for shutdown reporting", async () => {

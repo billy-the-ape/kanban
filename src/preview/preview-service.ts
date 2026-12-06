@@ -484,6 +484,28 @@ export class TaskPreviewService {
 			}
 		}
 
+		// `start()` short-circuits while a generation is live here, so a stored record at
+		// this point belongs to an *earlier* generation - typically one from before a crash
+		// or restart, whose engine objects may still exist. It is the only handle to them:
+		// the launch below replaces it with the new generation's record, and the old token,
+		// container and network could then never be released. Drain it first (the same
+		// drain-or-refuse rule as the in-memory case above, and as `stopStored`), so a Start
+		// that cannot prove the release says so instead of silently orphaning them. Startup
+		// reconciliation may still be running, or may have ended `blocked` with the engine
+		// down, so the record is not proof that anyone else has already cleaned up. Draining
+		// happens before the profile is read, so a Start that goes on to refuse for another
+		// reason has still released the leftover generation of *this* task - which is what
+		// Stop and task cleanup do anyway, and never touches another task's resources.
+		const storedGuard = await this.drainStoredGeneration(taskId, runner);
+		if (!storedGuard.ok) {
+			return await this.actionResponse(
+				taskId,
+				false,
+				buildFailure("ownership", "idle", storedGuard.message, this.now()),
+				[storedGuard.message],
+			);
+		}
+
 		const context = await this.readStatusContext(taskId, { force: true });
 		if (context.profileIssues.length > 0) {
 			const message = context.profileIssues.map((issue) => `${issue.field}: ${issue.message}`).join("; ");
@@ -605,6 +627,43 @@ export class TaskPreviewService {
 	 * (never relaunched), and a record this build cannot read is reported as a
 	 * blocker instead of being deleted.
 	 */
+	/**
+	 * Prove that no earlier generation still owns engine objects for this task, releasing
+	 * what it owns if the engine confirms it is gone. Used by a Start before it writes the
+	 * task's only ownership record.
+	 */
+	private async drainStoredGeneration(
+		taskId: string,
+		runner: PreviewRunner,
+	): Promise<{ ok: true } | { ok: false; message: string }> {
+		const ownershipId = buildPreviewOwnershipId(this.deps.workspaceId, taskId);
+		const stored = await readPreviewOwnershipState(ownershipId);
+		if (stored.unreadable) {
+			return {
+				ok: false,
+				message:
+					"A preview ownership record exists but this build cannot read it, so starting a new generation would orphan the containers and network it may still own.",
+			};
+		}
+		if (!stored.record) {
+			return { ok: true };
+		}
+		const outcome = await runner.release(this.handleFromRecord(stored.record));
+		if (outcome.released) {
+			await removePreviewOwnership(ownershipId);
+			this.deps.warn?.(
+				`released preview generation ${stored.record.generationId} left by an earlier run before starting a new one (task ${taskId})`,
+			);
+			return { ok: true };
+		}
+		return {
+			ok: false,
+			message:
+				outcome.reason ??
+				"The previous preview generation has not been released, so starting a new one would orphan the containers and network it still owns.",
+		};
+	}
+
 	private async stopStored(taskId: string): Promise<RuntimePreviewActionResponse> {
 		const ownershipId = buildPreviewOwnershipId(this.deps.workspaceId, taskId);
 		const stored = await readPreviewOwnershipState(ownershipId);

@@ -21,7 +21,7 @@ import type {
 	RuntimeVerificationConfig,
 	RuntimeVerificationConfigSave,
 } from "../core/api-contract";
-import { runtimeAgentIdSchema } from "../core/api-contract";
+import { PREVIEW_PROFILE_SCHEMA_VERSION, runtimeAgentIdSchema } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { mergePreviewProfileSave, normalizePreviewProfile } from "../preview/preview-profile";
 import { PR_CI_HANDOFF_GUIDANCE } from "../prompts/pr-ci-handoff";
@@ -1345,19 +1345,33 @@ async function writeRuntimeGlobalConfigFile(
 	});
 }
 
+/**
+ * What belongs in the project config file's `preview` key.
+ *
+ * `verbatim` exists because normalization is not always faithful: an unrecognized
+ * `schemaVersion` normalizes to the *defaults* stub carrying that version, and a value
+ * this build cannot parse normalizes to `null`, which the writer would encode by omitting
+ * the key. Either one written back erases a profile the operator stored, from a save that
+ * never mentioned previews, so the stored bytes are carried through untouched instead.
+ */
+type ProjectPreviewFileValue =
+	| { kind: "absent" }
+	| { kind: "normalized"; profile: RuntimePreviewProfile }
+	| { kind: "verbatim"; value: unknown };
+
 async function writeRuntimeProjectConfigFile(
 	configPath: string | null,
-	config: { shortcuts: RuntimeProjectShortcut[]; previewProfile?: RuntimePreviewProfile | null },
+	config: { shortcuts: RuntimeProjectShortcut[]; preview?: ProjectPreviewFileValue },
 ): Promise<void> {
 	const normalizedShortcuts = normalizeShortcuts(config.shortcuts);
-	const previewProfile = config.previewProfile ?? null;
+	const preview = config.preview ?? { kind: "absent" as const };
 	if (!configPath) {
 		if (normalizedShortcuts.length > 0) {
 			throw new Error("Cannot save project shortcuts without a selected project.");
 		}
 		return;
 	}
-	if (normalizedShortcuts.length === 0 && !previewProfile) {
+	if (normalizedShortcuts.length === 0 && preview.kind === "absent") {
 		await rm(configPath, { force: true });
 		try {
 			await rm(dirname(configPath));
@@ -1367,42 +1381,58 @@ async function writeRuntimeProjectConfigFile(
 		return;
 	}
 	const payload: RuntimeProjectConfigFileShape = { shortcuts: normalizedShortcuts };
-	if (previewProfile) {
-		payload.preview = previewProfile;
+	if (preview.kind === "normalized") {
+		payload.preview = preview.profile;
+	} else if (preview.kind === "verbatim") {
+		payload.preview = preview.value as RuntimePreviewProfile;
 	}
 	await lockedFileSystem.writeJsonFileAtomic(configPath, payload, {
 		lock: null,
 	});
 }
 
+/** True for a stored profile whose `schemaVersion` this build does not know. */
+function hasUnrecognizedPreviewSchemaVersion(stored: unknown): boolean {
+	const version = (stored as { schemaVersion?: unknown } | null)?.schemaVersion;
+	return typeof version === "number" && Number.isInteger(version) && version !== PREVIEW_PROFILE_SCHEMA_VERSION;
+}
+
 /**
- * The project preview profile to carry through a save that did not mention it.
+ * The project preview profile to carry through a save that did not mention it, as both the
+ * state this build reports and the bytes it writes.
  *
- * `null` means "no profile", which the writer encodes by omitting the key - so a value
- * that merely fails normalization must not collapse into it, or an unrelated save
- * (shortcuts, agents, anything else that rewrites the project config file) silently
- * deletes a profile the operator stored. When this build cannot normalize the stored
- * value it is carried byte-for-byte instead: refusing to *launch* with it stays correct
- * because `inspectPreviewProfile` reports it, and preserving beats erasing.
+ * Those differ on purpose. `null` means "no profile", which the writer encodes by omitting
+ * the key, so a value that merely fails normalization must not collapse into it - an
+ * unrelated save (shortcuts, agents, anything else that rewrites the project config file)
+ * would silently delete a profile the operator stored. The same is true of an unrecognized
+ * `schemaVersion`: `normalizePreviewProfile` returns the *defaults* stub with that version
+ * so callers can report the mismatch, and writing that stub back would drop the stored
+ * command, args, image and env (a downgrade, or a profile written by a newer build). The
+ * stored object is therefore carried byte-for-byte whenever normalization would not be
+ * faithful. Refusing to *launch* with such a profile stays correct because
+ * `inspectPreviewProfile` reports it, and preserving beats erasing.
  */
 async function readStoredPreviewProfileForPreservation(
 	projectConfigPath: string | null,
-): Promise<RuntimePreviewProfile | null | undefined> {
+): Promise<{ state: RuntimePreviewProfile | null; fileValue: ProjectPreviewFileValue }> {
 	if (projectConfigPath === null) {
-		return null;
+		return { state: null, fileValue: { kind: "absent" } };
 	}
 	const stored = (await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath))?.preview;
 	if (stored === undefined || stored === null) {
-		return null;
+		return { state: null, fileValue: { kind: "absent" } };
+	}
+	if (hasUnrecognizedPreviewSchemaVersion(stored)) {
+		return { state: normalizePreviewProfile(stored), fileValue: { kind: "verbatim", value: stored } };
 	}
 	const normalized = normalizePreviewProfile(stored);
 	if (normalized !== null) {
-		return normalized;
+		return { state: normalized, fileValue: { kind: "normalized", profile: normalized } };
 	}
 	if (typeof stored === "object" && !Array.isArray(stored)) {
-		return stored as unknown as RuntimePreviewProfile;
+		return { state: null, fileValue: { kind: "verbatim", value: stored } };
 	}
-	return null;
+	return { state: null, fileValue: { kind: "absent" } };
 }
 
 interface RuntimeConfigFiles {
@@ -1648,13 +1678,17 @@ export async function saveRuntimeConfig(
 			verification: config.verification,
 			gitDeliveryPolicy: config.gitDeliveryPolicy,
 		});
-		const preservedPreviewProfile =
-			config.previewProfile === undefined
-				? await readStoredPreviewProfileForPreservation(projectConfigPath)
-				: config.previewProfile;
+		const preservedStored =
+			config.previewProfile === undefined ? await readStoredPreviewProfileForPreservation(projectConfigPath) : null;
+		const preservedPreviewProfile = preservedStored ? preservedStored.state : config.previewProfile;
+		const previewFileValue: ProjectPreviewFileValue = preservedStored
+			? preservedStored.fileValue
+			: config.previewProfile
+				? { kind: "normalized", profile: config.previewProfile }
+				: { kind: "absent" };
 		await writeRuntimeProjectConfigFile(projectConfigPath, {
 			shortcuts: config.shortcuts,
-			previewProfile: preservedPreviewProfile ?? null,
+			preview: previewFileValue,
 		});
 		return createRuntimeConfigStateFromValues({
 			globalConfigPath,
@@ -1706,10 +1740,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 		// null for such a value, and null tells the writer to omit the key - so saving
 		// shortcuts, or any unrelated field, silently deleted a preview profile the operator
 		// stored by hand or on an older build.
-		const preservedPreviewProfile =
-			updates.previewProfile === undefined
-				? await readStoredPreviewProfileForPreservation(projectConfigPath)
-				: current.previewProfile;
+		const preservedStored =
+			updates.previewProfile === undefined ? await readStoredPreviewProfileForPreservation(projectConfigPath) : null;
+		const preservedPreviewProfile = preservedStored ? preservedStored.state : current.previewProfile;
 		const mergedPreviewProfile = mergePreviewProfileUpdates(preservedPreviewProfile, updates.previewProfile);
 		if (projectConfigPath === null && updates.previewProfile !== undefined && updates.previewProfile !== null) {
 			throw new Error("Cannot save a project preview profile without a selected project.");
@@ -1773,9 +1806,17 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			gitDeliveryPolicy: updates.gitDeliveryPolicy === undefined ? undefined : mergedGitDeliveryPolicy,
 			taskDispatchPolicy: updates.taskDispatchPolicy === undefined ? undefined : mergedTaskDispatchPolicy,
 		});
+		// An omitted update keeps the stored bytes when this build could not normalize them
+		// faithfully; see `readStoredPreviewProfileForPreservation`.
+		const previewFileValue: ProjectPreviewFileValue =
+			updates.previewProfile === undefined && preservedStored?.fileValue.kind === "verbatim"
+				? { kind: "verbatim", value: preservedStored.fileValue.value }
+				: mergedPreviewProfile
+					? { kind: "normalized", profile: mergedPreviewProfile }
+					: { kind: "absent" };
 		await writeRuntimeProjectConfigFile(projectConfigPath, {
 			shortcuts: nextConfig.shortcuts,
-			previewProfile: nextConfig.previewProfile ?? null,
+			preview: previewFileValue,
 		});
 		return createRuntimeConfigStateFromValues({
 			globalConfigPath,

@@ -123,6 +123,35 @@ describe("project preview profile configuration", () => {
 		expect(stored.limits.cpus).toBe(0.05);
 	});
 
+	it("keeps a profile whose schemaVersion this build does not recognize", async () => {
+		// A downgrade, or a profile written by a newer build. `normalizePreviewProfile`
+		// deliberately returns the *defaults* stub carrying the foreign version so the
+		// mismatch can be reported - so writing the normalized value back would silently drop
+		// the stored command, args, image and env on any unrelated save.
+		const configPath = getRuntimeProjectConfigPath(cwd);
+		await mkdir(dirname(configPath), { recursive: true });
+		const futureProfile = {
+			schemaVersion: 2,
+			enabled: true,
+			directory: "packages/web",
+			command: "pnpm",
+			args: ["dev"],
+			image: "node:24",
+			env: [{ kind: "plain", name: "PORT", value: "5180" }],
+		};
+		await writeFile(configPath, JSON.stringify({ shortcuts: [], preview: futureProfile }), "utf8");
+		await updateRuntimeConfig(cwd, { shortcuts: [{ label: "Web", command: "npm run web:dev" }] });
+		const after = await readProjectFile(cwd);
+		expect(after.preview).toEqual(futureProfile);
+		// The mismatch is still reported rather than launched with: the read path yields the
+		// disabled stub for the unknown version, and never this build's defaults as if they
+		// had been chosen.
+		const state = await loadRuntimeConfig(cwd);
+		expect(state.previewProfile?.schemaVersion).toBe(2);
+		expect(state.previewProfile?.enabled).toBe(false);
+		expect(state.previewProfile?.command).not.toBe("pnpm");
+	});
+
 	it("keeps a profile this build cannot interpret byte-for-byte rather than erasing it", async () => {
 		// A hand-edited or newer-schema profile can be structurally unreadable here. Reading
 		// it as absent is survivable; *writing* that absence back is not, because the file is
