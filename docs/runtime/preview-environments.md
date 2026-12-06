@@ -50,7 +50,8 @@ Every generation is created with the same posture, asserted directly from the ar
   control plane, or another task;
 - **no** `--publish`/`-p`/`--expose`: nothing is added to a host listener and Kanban
   never allocates or reads a host port (readiness is probed *inside* the network);
-- `--read-only` root, tmpfs only where a dev server must write, `--cap-drop ALL`,
+- `--read-only` root, tmpfs only where a dev server must write (the home tmpfs is
+  owned by the `--user` uid/gid, not a hard-coded 1000), `--cap-drop ALL`,
   `--security-opt no-new-privileges`, `--stop-signal SIGTERM` with a 10 s grace;
 - `--pids-limit`, `--memory` (with `--memory-swap` pinned to the same value), `--cpus`;
 - engine logs bounded with `--log-opt max-size=2m --log-opt max-file=2`;
@@ -121,10 +122,14 @@ environment contains exactly the declared entries plus these.
 States: `absent`, `stopped`, `starting`, `ready`, `stopping`, `failed`, with launch
 stages (`validated` → `worktree_ready` → `mounts_planned` → `secrets_resolved` →
 `container_starting` → `readiness_waiting` → `ready`). Mutations are serialized per
-task; duplicate Start/Stop are idempotent; Stop cancels an in-flight launch and
-releases what it created; readiness timeout, premature exit, and engine conflicts are
-failed launches that release their resources; late events from an older generation are
-dropped. Opening the preview tab, restoring a session, a keyboard shortcut, or starting
+task; duplicate Start/Stop are idempotent; Stop signals an in-flight launch before
+waiting for the queue (so a launch waiting on readiness is cancelled promptly, not after
+its timeout) and releases what it created; readiness timeout, premature exit, and engine
+conflicts are failed launches that release their resources; late events from an older
+generation are dropped. A generation whose release was never proven stays retryable: a
+retried Stop asks the engine again, and Start refuses to replace it rather than
+overwrite the one per-task ownership record with objects nobody can find anymore.
+Opening the preview tab, restoring a session, a keyboard shortcut, or starting
 an agent are read-only: only `startTaskEnvironment`, `restartTaskEnvironment`, and
 `stopTaskEnvironment` can allocate or release anything.
 
@@ -138,6 +143,13 @@ worktree path, phase). Cleanup lanes:
 - normal shutdown → `shutdownAllPreviews`;
 - startup → `recoverPreviewOrphans`: release what a crash left behind, never relaunch,
   and clear stale env files.
+
+For the container runner, *released* means the engine objects are gone: each owned
+container is stopped **and removed** (a stopped container still pins its private network,
+which the engine then refuses to remove, and still shows in `podman ps`), and only then is
+the network removed. An engine error is never read as "already gone" — podman exits 125
+for any failure of the command itself, so only the engine's own not-found wording counts
+as proof, and everything else is `released: false`.
 
 If a lane cannot prove the release, it reports `released: false` and the caller keeps
 the worktree instead of deleting it — the same "preserve, don't guess" rule as the
@@ -157,15 +169,22 @@ blocker, not an absence of work.
 | `test/runtime/config/runtime-config-preview.test.ts` | project config storage, preservation, absent profiles, per-project separation of the same task id |
 | `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
 
-The last suite skips loudly when the host has no engine (`it.skipIf` on a synchronous
-probe), so a green row is never mistaken for isolation coverage.
+The last suite skips unless the host has a usable engine **and** the operator opted in
+with `KANBAN_PREVIEW_ITEST=1`, both decided at collection time, so a green row is never
+mistaken for isolation coverage. The opt-in is not shirking: a real run pulls an image
+and makes the engine write rootless overlay storage under the suite's temporary `HOME`,
+whose remapped uids vitest's teardown cannot remove (an `EACCES ... containers/storage/
+...` that fails the suite after every assertion passed). CI therefore skips. When opted
+in, the suite hands that storage back itself via `podman unshare rm -rf`, scoped to a
+`HOME` inside the system temp dir.
 
 ### Manual acceptance path
 
-On a host with a rootless engine (not available in CI or this repo's test host):
+On a host with a rootless engine (not available in CI or this repo's test host). The
+suite is opt-in (`KANBAN_PREVIEW_ITEST=1`) because of the rootless storage it writes:
 
 ```bash
-KANBAN_PREVIEW_ENABLED=1 KANBAN_PREVIEW_ENGINE=podman \
+KANBAN_PREVIEW_ITEST=1 KANBAN_PREVIEW_ENABLED=1 KANBAN_PREVIEW_ENGINE=podman \
 npm vitest run test/integration/preview-container.integration.test.ts
 ```
 

@@ -144,6 +144,19 @@ function mountFlag(mount: PreviewContainerMountArg): string {
  * `create` (not `run`): the caller needs the container id before the process
  * starts so an interrupted launch still has something to release.
  */
+/**
+ * The home tmpfs belongs to the container user. A dev server runs as the caller's
+ * `uid:gid`, so a tmpfs owned by a hard-coded 1000 is unwritable (mode 700) to any
+ * other uid, and npm/yarn caches and config writes then fail against a read-only
+ * root. The runner always passes `--user` as `uid:gid`; a non-numeric user gets no
+ * owner options at all rather than a wrong pair.
+ */
+function buildHomeTmpfsOption(containerHome: string, user: string): string {
+	const [uid, gid] = user.trim().split(":");
+	const owner = /^\d+$/.test(uid ?? "") && /^\d+$/.test(gid ?? "") ? `,uid=${uid},gid=${gid}` : "";
+	return `${containerHome}:rw,size=64m${owner},mode=700`;
+}
+
 export function buildContainerCreateCommand(
 	engine: PreviewContainerEngine,
 	input: PreviewContainerCreateInput,
@@ -167,7 +180,7 @@ export function buildContainerCreateCommand(
 		input.user,
 		"--read-only",
 		"--tmpfs",
-		`${input.containerHome}:rw,size=64m,uid=1000,gid=1000,mode=700`,
+		buildHomeTmpfsOption(input.containerHome, input.user),
 		"--tmpfs",
 		"/tmp:rw,size=256m,nosuid,nodev",
 		"--security-opt",

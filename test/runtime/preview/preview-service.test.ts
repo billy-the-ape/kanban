@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	RuntimeBoardData,
 	RuntimePreviewProfile,
@@ -288,6 +288,69 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(status.failure).toBeNull();
 		expect(harness.runner.releaseCount).toBeGreaterThanOrEqual(1);
 		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
+	it("a Stop is felt during a launch, not only after it ends", async () => {
+		// The per-task mutation chain is held by `start()` for the whole launch, so a
+		// Stop that merely queued behind it would not be felt until the readiness
+		// timeout. The abort is raised before the chain is entered, so the readiness
+		// loop exits on its next probe and the generation is torn down promptly.
+		harness.runner.options.readyAfterMs = 5_000;
+		const launching = harness.service.start("t1");
+		await vi.waitFor(() => expect(harness.runner.launchesFor("t1")).toHaveLength(1));
+		const stopStarted = Date.now();
+		const stopped = await harness.service.stop("t1");
+		const waitedMs = Date.now() - stopStarted;
+		await launching;
+		expect(stopped.state).toBe("stopped");
+		expect(waitedMs).toBeLessThan(1_000);
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.state).toBe("stopped");
+		expect(status.failure).toBeNull();
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
+	it("a retried Stop re-attempts a release the engine refused", async () => {
+		// A release that was not proven must stay retryable: an "already released"
+		// answer would let the ownership record be deleted over a live container.
+		const started = await harness.service.start("t1");
+		const generationId = started.generationId ?? "";
+		harness.runner.options.releaseFails = true;
+		const blocked = await harness.service.stop("t1");
+		expect(blocked.state).toBe("failed");
+		const blockedReleases = harness.runner.releaseCount;
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record?.generationId).toBe(generationId);
+
+		harness.runner.options.releaseFails = false;
+		const retried = await harness.service.stop("t1");
+		expect(retried.state).toBe("stopped");
+		expect(harness.runner.releaseCount).toBeGreaterThan(blockedReleases);
+		expect(harness.runner.liveGenerationIds).toEqual([]);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
+	it("refuses to start over a generation whose release was never proven", async () => {
+		// There is one ownership record per task. Starting a new generation over one
+		// that still owns engine objects would overwrite the only handle to them.
+		const started = await harness.service.start("t1");
+		const generationId = started.generationId ?? "";
+		harness.runner.options.releaseFails = true;
+		expect((await harness.service.stop("t1")).state).toBe("failed");
+		const launches = harness.runner.launchCount;
+
+		const blocked = await harness.service.start("t1");
+		expect(blocked.ok).toBe(false);
+		expect(blocked.failure?.kind).toBe("ownership");
+		expect(harness.runner.launchCount).toBe(launches);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record?.generationId).toBe(generationId);
+
+		// Once the old generation is proven gone, Start works again.
+		harness.runner.options.releaseFails = false;
+		expect((await harness.service.stop("t1")).state).toBe("stopped");
+		const retried = await harness.service.start("t1");
+		expect(retried.state).toBe("ready");
+		expect(retried.generationId).not.toBe(generationId);
+		expect(harness.runner.launchCount).toBe(launches + 1);
 	});
 
 	it("a readiness timeout is a failed launch that releases its resources", async () => {

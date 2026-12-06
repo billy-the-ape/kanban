@@ -22,7 +22,11 @@ import {
 	type PreviewContainerRunnerOptions,
 	writePreviewEnvFile,
 } from "../../../src/preview/preview-container-runner";
-import { PREVIEW_LABEL_TOKEN, type PreviewCommandResult } from "../../../src/preview/preview-runner";
+import {
+	PREVIEW_LABEL_TOKEN,
+	type PreviewCommandResult,
+	type PreviewStartedHandle,
+} from "../../../src/preview/preview-runner";
 
 const WORKSPACE_ID = "a1b2c3d4e5f6";
 const TASK_ID = "aaaaa11111";
@@ -105,6 +109,18 @@ describe("preview container argv", () => {
 		// `--userns=keep-id` must sit before `--user`, or podman reads the uid as
 		// the flag's value and the image as the user.
 		expect(joined).toContain(`--userns=keep-id --user ${createInput.user}`);
+	});
+
+	it("gives the home tmpfs to the uid the dev server actually runs as", () => {
+		// The runner passes `--user` as the caller's `uid:gid`; a tmpfs owned by a
+		// hard-coded 1000 is mode 700 and unwritable for anyone else, so npm/yarn
+		// caches fail against a read-only root on the GitHub runner (uid 1001) and on
+		// most developer machines.
+		const other = buildContainerCreateCommand("podman", { ...createInput, user: "1001:1002" });
+		expect(flags(other.args)).toContain("--tmpfs /home/preview:rw,size=64m,uid=1001,gid=1002,mode=700");
+		// A non-numeric user gets no owner options at all rather than a wrong pair.
+		const named = buildContainerCreateCommand("podman", { ...createInput, user: "previewuser" });
+		expect(flags(named.args)).toContain("--tmpfs /home/preview:rw,size=64m,mode=700");
 	});
 
 	it("mounts only the planned paths, with the worktree itself read-only", () => {
@@ -244,6 +260,19 @@ function createEngineStub(
 		return options.responses?.(input.args) ?? ok();
 	});
 	return { runCommand: runCommand as unknown as EngineStub["runCommand"], commands, attached };
+}
+
+function releaseHandle(): PreviewStartedHandle {
+	return {
+		generationId: GENERATION_ID,
+		ownershipToken: OWNERSHIP_TOKEN,
+		backendId: "containerid123",
+		containerName: createInput.containerName,
+		networkName: createInput.networkName,
+		image: "node:22-slim",
+		internalPort: 5174,
+		startedAt: 1,
+	};
 }
 
 function launchRequest() {
@@ -469,6 +498,84 @@ describe("preview container runner process handling", () => {
 		const keys = stub.commands.join(" | ");
 		expect(keys).toContain("stop --time");
 		expect(keys).not.toContain("someones-else");
+	});
+
+	it("removes the stopped container so the private network can go with it", async () => {
+		// `create` has no `--rm`, and podman refuses `network rm` while a stopped
+		// container is still attached, so a release that only stops leaks both objects
+		// and leaves the container in the operator's `ps`.
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "ps"
+					? ok(`c1|${createInput.containerName}|running`)
+					: args[0] === "network" && args[1] === "ls"
+						? ok(`${createInput.networkName}\n`)
+						: null,
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const result = await runner.release(releaseHandle());
+		expect(result).toEqual({ released: true, reason: null });
+		const keys = stub.commands.filter(
+			(entry) => entry.includes(" stop ") || entry.includes(" rm ") || entry.includes("network remove"),
+		);
+		expect(keys.some((entry) => entry.includes(" stop "))).toBe(true);
+		// The container is removed by id, then the network that was pinned to it.
+		const shape = keys.map((entry) =>
+			entry
+				.split(" ")
+				.filter((word) => !word.startsWith("--"))
+				.slice(0, 2)
+				.join(" "),
+		);
+		expect(shape).toEqual(["podman stop", "podman rm", "podman network"]);
+		expect(keys.some((entry) => entry.includes("--force"))).toBe(true);
+		expect(keys.at(-1)).toContain(`network remove ${createInput.networkName}`);
+	});
+
+	it("does not read a generic engine failure as proof the objects are gone", async () => {
+		// Podman exits 125 for any failure of the command itself, `network rm` of a
+		// network that still has containers among them. Treating the code as "already
+		// gone" would report a successful release and let the caller delete the
+		// ownership record while the engine still holds both objects.
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "ps"
+					? ok("")
+					: args[0] === "network" && args[1] === "ls"
+						? ok(`${createInput.networkName}\n`)
+						: args[0] === "network" && args[1] === "remove"
+							? fail(
+									`network ${createInput.networkName} has dependent containers which must be removed before it can be removed`,
+									125,
+								)
+							: null,
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const result = await runner.release(releaseHandle());
+		expect(result.released).toBe(false);
+		expect(result.reason).toContain(`removing preview network ${createInput.networkName}`);
+	});
+
+	it("treats an engine error while listing containers as unproven, not absent", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "ps" ? fail("podman: rootless runtime is broken", 125) : null),
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const result = await runner.release(releaseHandle());
+		expect(result.released).toBe(false);
+		expect(result.reason).toContain("listing preview containers");
 	});
 
 	it("ignores a labelled container it never named", async () => {

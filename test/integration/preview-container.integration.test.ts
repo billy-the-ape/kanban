@@ -5,17 +5,28 @@
 // read-only bind of a single task worktree, and the absence of any host listener
 // are engine behaviour. This suite runs them against a real rootless engine.
 //
-// It skips when the host has no usable engine (CI, this repo's own test host).
-// The skip is loud by construction: `it.skipIf` on a synchronous engine probe, so
-// nobody reads a green row as isolation coverage. On a host with a reachable
-// daemon these same assertions fail if a preview can see a sibling worktree, the
-// host home, the engine socket, or a published port.
+// It skips unless BOTH conditions hold, and the skip is loud by construction
+// (`it.skip` decided at collection time, so nobody reads a green row as isolation
+// coverage):
+//
+// 1. the host has a usable engine (`podman` preferred, `docker` fallback); and
+// 2. the operator opted in with `KANBAN_PREVIEW_ITEST=1`.
+//
+// The opt-in is not shirking. A real run pulls an image and makes the engine write
+// rootless overlay storage under this file's per-suite temporary HOME; that storage
+// is owned by remapped uids that vitest's teardown cannot `rmdir` (an `EACCES ...
+// containers/storage/overlay/.../diff/usr` error that fails the suite even when
+// every assertion passed). CI has podman but nobody watching its storage, so the
+// default there is to skip; the suite is a deliberate, operator-run acceptance step
+// (see docs/runtime/preview-environments.md), and `afterAll` below hands the engine
+// its own storage back via `podman unshare`.
 import { spawnSync } from "node:child_process";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { RuntimeBoardData, RuntimePreviewProfile } from "../../src/core/api-contract";
 import {
@@ -50,7 +61,9 @@ function detectEngine(): "podman" | "docker" | null {
 }
 
 const engine = detectEngine();
-const testEngine = engine === null ? it.skip : it;
+/** A real engine alone is not consent: see the header. */
+const optedIn = ["1", "true", "yes"].includes((process.env.KANBAN_PREVIEW_ITEST ?? "").trim().toLowerCase());
+const testEngine = engine === null || !optedIn ? it.skip : it;
 
 const WORKSPACE_ID = "ws-itg-preview";
 const IMAGE = process.env.KANBAN_PREVIEW_IMAGE?.trim() || "node:22-slim";
@@ -203,6 +216,37 @@ async function createFixtureWorktree(taskId: string, siblingPath: string): Promi
 function scopeOf(path: string): PreviewServiceScope {
 	return { workspaceId: WORKSPACE_ID, workspacePath: path };
 }
+
+/**
+ * The engine's own storage, not the suite's. A rootless engine maps container uids
+ * onto host uids, so the overlay directories it creates under this file's temporary
+ * HOME are owned by ids vitest's teardown cannot `rmdir` (an `EACCES ...`) that fails the
+ * suite after every assertion passed. `podman unshare` runs the removal inside the
+ * engine's own userns mapping, which is the only way to take them back. Scoped to a
+ * HOME inside the system temp dir so a misconfigured run can never reach a developer's
+ * real storage.
+ */
+function releaseEngineStorage(): void {
+	const home = process.env.HOME?.trim() ?? "";
+	const tempRoot = realpathSync(tmpdir());
+	if (engine === null || !optedIn || home.length === 0 || !home.startsWith(tempRoot)) {
+		return;
+	}
+	for (const relative of [join(".local", "share", "containers"), join(".local", "share", "docker")] as const) {
+		const target = join(home, relative);
+		if (!existsSync(target)) {
+			continue;
+		}
+		const args = engine === "podman" ? ["unshare", "rm", "-rf", target] : ["system", "reset", "--force"];
+		spawnSync(engine, args, { encoding: "utf8", timeout: 120_000, stdio: "ignore" });
+		// Whatever is left is ordinary temp state the per-file HOME cleanup owns.
+		rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+	}
+}
+
+afterAll(() => {
+	releaseEngineStorage();
+});
 
 describe("preview container runner on a real engine", () => {
 	beforeEach(async () => {

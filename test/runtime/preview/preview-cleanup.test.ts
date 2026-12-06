@@ -174,14 +174,24 @@ describe("preview cleanup lanes", () => {
 
 	it("keeps the feature off when the host has no usable engine, and says why", async () => {
 		resetPreviewRunner();
-		delete process.env.KANBAN_PREVIEW_RUNNER;
-		// This host has no rootless container engine, so the probe must fail rather
-		// than the feature claiming it is ready to launch.
-		const status = await getPreviewRunnerStatus();
-		expect(status.enabled).toBe(false);
-		expect(status.availability?.ok).toBe(false);
-		expect(status.disabledReason ?? "").not.toHaveLength(0);
-		expect(await getPreviewRunner()).toBeNull();
+		// Hermetic by construction: with an empty PATH neither `podman` nor `docker`
+		// can be resolved, so this asserts the same thing whether the host has an
+		// engine (the GitHub runner does) or not. `KANBAN_PREVIEW_RUNNER=none` would
+		// not work here: it skips the probe, so `availability` would be null.
+		const emptyPath = await mkdtemp(join(tmpdir(), "kanban-preview-empty-path-"));
+		const previousPath = process.env.PATH;
+		process.env.PATH = emptyPath;
+		try {
+			const status = await getPreviewRunnerStatus();
+			expect(status.enabled).toBe(false);
+			expect(status.availability?.ok).toBe(false);
+			expect(status.availability?.reason ?? "").toContain("podman");
+			expect(status.disabledReason ?? "").not.toHaveLength(0);
+			expect(await getPreviewRunner()).toBeNull();
+		} finally {
+			process.env.PATH = previousPath;
+			await rm(emptyPath, { recursive: true, force: true });
+		}
 	});
 
 	it("releases a leftover generation at startup and never relaunches it", async () => {

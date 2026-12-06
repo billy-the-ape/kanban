@@ -323,21 +323,44 @@ export class TaskPreviewService {
 	}
 
 	async stop(taskId: string): Promise<RuntimePreviewActionResponse> {
+		this.cancelInFlightLaunch(taskId);
 		return await this.runExclusive(taskId, async () => {
 			const runtime = this.runtimes.get(taskId) ?? null;
-			if (runtime && (runtime.state === "stopped" || runtime.state === "failed")) {
-				// An idempotent Stop of something already ended.
+			if (runtime?.released && (runtime.state === "stopped" || runtime.state === "failed")) {
+				// An idempotent Stop of something that ended *and* released. A failed
+				// generation whose release was never proven falls through, so Stop
+				// re-attempts the release instead of agreeing to a leak.
 				return await this.actionResponse(taskId, false, runtime.failure ?? null);
 			}
 			return await this.stopInner(taskId);
 		});
 	}
 
+	/**
+	 * Signal an in-flight launch without waiting for the mutation queue.
+	 *
+	 * `start()` holds the per-task chain for the whole launch, readiness waiting of up
+	 * to `readinessTimeoutMs` included, so a Stop that merely queued behind it would
+	 * not be felt until the timeout expired. Aborting the generation's own signal
+	 * ends the readiness loop and the runner's attached streams promptly; the state
+	 * transition still happens inside the chain, serialized against the launch it
+	 * cancels, which is what keeps a Stop and a failing Start from both writing state.
+	 */
+	private cancelInFlightLaunch(taskId: string): void {
+		const runtime = this.runtimes.get(taskId) ?? null;
+		if (runtime && !runtime.released && runtime.state === "starting" && !runtime.abort.signal.aborted) {
+			runtime.abort.abort();
+		}
+	}
+
 	/** The only way a saved override is applied to a live environment. */
 	async restart(taskId: string): Promise<RuntimePreviewActionResponse> {
+		this.cancelInFlightLaunch(taskId);
 		return await this.runExclusive(taskId, async () => {
 			const runtime = this.runtimes.get(taskId) ?? null;
-			if (runtime && runtime.state !== "stopped" && runtime.state !== "failed") {
+			if (runtime && (!runtime.released || (runtime.state !== "stopped" && runtime.state !== "failed"))) {
+				// Anything still owned — including a failed generation whose release was
+				// never proven — goes away before a new generation may claim the record.
 				await this.stopInner(taskId);
 			}
 			return await this.startInner(taskId);
@@ -363,6 +386,9 @@ export class TaskPreviewService {
 				return { taskId, stopped: true, released: true, reason: null };
 			}
 		}
+		// A generation still launching is exactly what a worktree delete must not wait
+		// on: cancel it now, then let the serialized stop release what it created.
+		this.cancelInFlightLaunch(taskId);
 		const response = await this.runExclusive(taskId, async () => {
 			const runtime = this.runtimes.get(taskId) ?? null;
 			if (!runtime) {
@@ -430,6 +456,22 @@ export class TaskPreviewService {
 				message,
 			]);
 		}
+		const previous = this.runtimes.get(taskId) ?? null;
+		if (previous && !previous.released) {
+			// There is one ownership record per task, so starting over a generation that
+			// never proved its release would overwrite the only handle to engine objects
+			// that still exist. Drain it first, and refuse rather than orphan them.
+			this.cancelInFlightLaunch(taskId);
+			const drained = await this.releaseRuntime(taskId, previous);
+			if (!drained) {
+				const message =
+					"The previous preview generation has not been released, so starting a new one would orphan the containers and network it still owns.";
+				return await this.actionResponse(taskId, false, buildFailure("ownership", "idle", message, this.now()), [
+					message,
+				]);
+			}
+		}
+
 		const context = await this.readStatusContext(taskId, { force: true });
 		if (context.profileIssues.length > 0) {
 			const message = context.profileIssues.map((issue) => `${issue.field}: ${issue.message}`).join("; ");
@@ -757,7 +799,6 @@ export class TaskPreviewService {
 		if (runtime.released) {
 			return true;
 		}
-		runtime.released = true;
 		const ownershipId = buildPreviewOwnershipId(this.deps.workspaceId, taskId);
 		const stored = await readPreviewOwnershipState(ownershipId);
 		if (stored.record && stored.record.generationId !== runtime.generationId) {
@@ -782,6 +823,10 @@ export class TaskPreviewService {
 		}
 		await removePreviewOwnership(ownershipId);
 		this.secretValues.delete(taskId);
+		// Only now: a release that failed, a runner that disappeared, or a generation
+		// that no longer owns the record must stay retryable, or every later cleanup
+		// would answer "already released" without asking the engine.
+		runtime.released = true;
 		return true;
 	}
 

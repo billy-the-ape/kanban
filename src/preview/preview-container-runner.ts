@@ -286,13 +286,13 @@ function commandFailure(result: PreviewCommandResult, action: string): string {
 }
 
 function isNotFoundFailure(result: PreviewCommandResult): boolean {
+	// Message text only. Podman and docker both exit 125 for *any* failure of the
+	// command itself — `network remove` on a network that still has a container, a
+	// broken rootless runtime, a bad flag — so the code proves nothing about the
+	// object being absent, and reading it that way would report a release that never
+	// happened and let the caller delete the ownership record over live objects.
 	const text = `${result.stderr} ${result.stdout}`.toLowerCase();
-	return (
-		text.includes("no such") ||
-		text.includes("not found") ||
-		text.includes("does not exist") ||
-		result.exitCode === 125
-	);
+	return text.includes("no such") || text.includes("not found") || text.includes("does not exist");
 }
 
 export class PreviewContainerRunner implements PreviewRunner {
@@ -607,13 +607,27 @@ export class PreviewContainerRunner implements PreviewRunner {
 				env: this.env,
 				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
 			});
-			if ((stopped.error === null && stopped.exitCode === 0) || isNotFoundFailure(stopped)) {
-				continue;
+			if ((stopped.error !== null || stopped.exitCode !== 0) && !isNotFoundFailure(stopped)) {
+				return {
+					released: false,
+					reason: commandFailure(stopped, `stopping preview container ${entry.name || entry.id}`),
+				};
 			}
-			return {
-				released: false,
-				reason: commandFailure(stopped, `stopping preview container ${entry.name || entry.id}`),
-			};
+			// Stopping is not releasing: without `--rm` at create time the container
+			// still exists, still holds the private network (which the engine then
+			// refuses to remove), and still shows up in the operator's `ps`. A stopped
+			// container is a leak the release lane owns.
+			const removed = await this.runCommand({
+				...buildContainerRemoveCommand(engine, entry.id),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+				return {
+					released: false,
+					reason: commandFailure(removed, `removing preview container ${entry.name || entry.id}`),
+				};
+			}
 		}
 		return await this.releaseNetworks(engine, handle);
 	}
