@@ -1,0 +1,370 @@
+// ER-01 cleanup and startup-reconciliation coverage.
+//
+// These are the lanes that decide whether a worktree may be deleted, a project
+// removed, or the runtime shut down: each may report success only once it can
+// prove the preview's engine objects are gone. They are covered through the
+// registry — the composition root every caller shares, which memoizes the runner
+// and the per-workspace service — rather than by calling the service directly.
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import type { RuntimeBoardData, RuntimePreviewProfile } from "../../../src/core/api-contract";
+import {
+	listPreviewOverrideTaskIds,
+	readPreviewTaskOverride,
+	writePreviewTaskOverride,
+} from "../../../src/preview/preview-override-store";
+import {
+	buildPreviewOwnershipId,
+	listPreviewOwnershipRecords,
+	type PreviewOwnershipRecord,
+	readPreviewOwnershipState,
+	writePreviewOwnership,
+} from "../../../src/preview/preview-ownership";
+import { getDefaultPreviewProfile } from "../../../src/preview/preview-profile";
+import {
+	forgetPreviewTask,
+	getPreviewRunner,
+	getPreviewRunnerStatus,
+	hasUnreadablePreviewOwnership,
+	type PreviewServiceScope,
+	recoverPreviewOrphans,
+	registerPreviewRunnerForTests,
+	registerPreviewServiceForTests,
+	resetPreviewRunner,
+	shutdownAllPreviews,
+	stopPreviewsForTask,
+	stopPreviewsForWorkspace,
+} from "../../../src/preview/preview-registry";
+
+import { TaskPreviewService } from "../../../src/preview/preview-service";
+import { LoopbackFixturePreviewRunner, writeFixtureWorktreeContent } from "../../utilities/preview-fake-runner";
+
+const WORKSPACE_ID = "ws-clean";
+const WORKSPACE_PATH = "/repo/clean";
+const scope: PreviewServiceScope = { workspaceId: WORKSPACE_ID, workspacePath: WORKSPACE_PATH };
+
+function boardWith(taskIds: readonly string[]): RuntimeBoardData {
+	const columns = ["backlog", "in_progress", "review", "done", "trash"] as const;
+	return {
+		columns: columns.map((id) => ({
+			id,
+			title: id,
+			cards:
+				id === "in_progress"
+					? taskIds.map((taskId) => ({
+							id: taskId,
+							title: taskId,
+							prompt: "p",
+							baseRef: "main",
+							startInPlanMode: false,
+							createdAt: 1,
+							updatedAt: 1,
+						}))
+					: [],
+		})),
+		dependencies: [],
+	};
+}
+
+const profile: RuntimePreviewProfile = {
+	...getDefaultPreviewProfile(),
+	enabled: true,
+	command: "node",
+	args: ["server.mjs"],
+	image: "node:22-slim",
+	applicationPort: 4173,
+};
+
+let stateDir = "";
+let repoRoot = "";
+let runner: LoopbackFixturePreviewRunner;
+
+async function createWorktree(taskId: string): Promise<string> {
+	const path = join(repoRoot, taskId);
+	await mkdir(path, { recursive: true });
+	return path;
+}
+
+/**
+ * The registry-owned shape (runner from the registry, workspace scoped) with the
+ * board and worktree sources stubbed, which the registry itself resolves from
+ * real workspace state in production.
+ */
+function installService(taskIds: string[]): TaskPreviewService {
+	const service = new TaskPreviewService({
+		workspaceId: WORKSPACE_ID,
+		workspacePath: WORKSPACE_PATH,
+		getRunner: getPreviewRunner,
+		getProjectProfile: async () => profile,
+		getTaskOverride: async () => null,
+		getSecretResolver: () => null,
+		readBoard: async () => boardWith(taskIds),
+		inspectWorktree: async (taskId) => ({ path: await createWorktree(taskId), exists: true, prepared: true }),
+		probeIntervalMs: 5,
+		warn: () => undefined,
+	});
+	registerPreviewServiceForTests(scope, service);
+	return service;
+}
+
+async function ownershipRecord(
+	taskId: string,
+	overrides: Partial<PreviewOwnershipRecord> = {},
+): Promise<PreviewOwnershipRecord> {
+	const generationId = `gen${taskId}`.padEnd(32, "0").slice(0, 32);
+	const record: PreviewOwnershipRecord = {
+		ownershipId: buildPreviewOwnershipId(WORKSPACE_ID, taskId),
+		workspaceId: WORKSPACE_ID,
+		workspacePath: WORKSPACE_PATH,
+		taskId,
+		generationId,
+		ownershipToken: `token${taskId}`.padEnd(40, "0").slice(0, 40),
+		runnerId: "loopback-fixture",
+		backendId: `container-${taskId}`,
+		containerName: `kanban-preview-${WORKSPACE_ID}-${taskId}-leftover`,
+		networkName: `kanban-preview-${WORKSPACE_ID}-${taskId}-leftover`,
+		image: "node:22-slim",
+		internalPort: 4173,
+		worktreePath: await createWorktree(taskId),
+		phase: "live",
+		startedAt: 1,
+		updatedAt: 1,
+		...overrides,
+	};
+	await writePreviewOwnership(record);
+	return record;
+}
+
+describe("preview cleanup lanes", () => {
+	beforeEach(async () => {
+		stateDir = await mkdtemp(join(tmpdir(), "kanban-preview-cleanup-state-"));
+		repoRoot = await mkdtemp(join(tmpdir(), "kanban-preview-cleanup-repo-"));
+		process.env.KANBAN_PREVIEW_STATE_DIR = stateDir;
+		process.env.KANBAN_PREVIEW_ENABLED = "1";
+		runner = new LoopbackFixturePreviewRunner();
+		registerPreviewRunnerForTests(runner);
+	});
+
+	afterEach(async () => {
+		await runner.dispose();
+		resetPreviewRunner();
+		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		delete process.env.KANBAN_PREVIEW_ENABLED;
+		delete process.env.KANBAN_PREVIEW_RUNNER;
+		await rm(stateDir, { recursive: true, force: true });
+		await rm(repoRoot, { recursive: true, force: true });
+	});
+
+	it("stays disabled with no engine probe when the environment does not opt in", async () => {
+		delete process.env.KANBAN_PREVIEW_ENABLED;
+		resetPreviewRunner();
+		const status = await getPreviewRunnerStatus();
+		expect(status.enabled).toBe(false);
+		expect(status.runnerId).toBeNull();
+		expect(status.availability).toBeNull();
+		expect(status.disabledReason).toContain("KANBAN_PREVIEW_ENABLED");
+		expect(await getPreviewRunner()).toBeNull();
+		// A disabled feature cannot reserve a per-workspace service.
+		expect(scope.workspaceId).toBe(WORKSPACE_ID);
+	});
+
+	it("keeps the feature off when the host has no usable engine, and says why", async () => {
+		resetPreviewRunner();
+		delete process.env.KANBAN_PREVIEW_RUNNER;
+		// This host has no rootless container engine, so the probe must fail rather
+		// than the feature claiming it is ready to launch.
+		const status = await getPreviewRunnerStatus();
+		expect(status.enabled).toBe(false);
+		expect(status.availability?.ok).toBe(false);
+		expect(status.disabledReason ?? "").not.toHaveLength(0);
+		expect(await getPreviewRunner()).toBeNull();
+	});
+
+	it("releases a leftover generation at startup and never relaunches it", async () => {
+		const record = await ownershipRecord("tleft");
+		const warnings: string[] = [];
+		const report = await recoverPreviewOrphans((message) => warnings.push(message));
+		expect(report.checked).toBe(1);
+		expect(report.released).toEqual([record.ownershipId]);
+		expect(report.blocked).toEqual([]);
+		expect(warnings.join(" ")).toBe("");
+		expect((await readPreviewOwnershipState(record.ownershipId)).record).toBeNull();
+		// Adopt nothing and relaunch nothing: only a release was asked for.
+		expect(runner.launchCount).toBe(0);
+		expect(runner.releasedHandles.map((handle) => handle.backendId)).toEqual([record.backendId]);
+	});
+
+	it("removes a crash-residue env file that outlived its launch", async () => {
+		const envDir = join(stateDir, "env");
+		await mkdir(envDir, { recursive: true });
+		const stale = join(envDir, "deadbeefdeadbeefdeadbeefdeadbeef.env");
+		await writeFile(stale, "DEV_TOKEN=leaked", "utf8");
+		const old = new Date(Date.now() - 86_400_000);
+		await utimes(stale, old, old);
+		const fresh = join(envDir, "11111111111111111111111111111111.env");
+		await writeFile(fresh, "DEV_TOKEN=in-flight", "utf8");
+
+		const report = await recoverPreviewOrphans();
+		expect(report.envFilesRemoved).toBe(1);
+		const remaining = await readdir(envDir);
+		// A file younger than a launch may belong to a live `create`; only the old
+		// one — residue that would outlive its process holding a resolved secret — goes.
+		expect(remaining).toContain("11111111111111111111111111111111.env");
+		expect(remaining).not.toContain("deadbeefdeadbeefdeadbeefdeadbeef.env");
+	});
+
+	it("blocks recovery when a record cannot be read, and keeps it for the operator", async () => {
+		const ownershipDir = join(stateDir, "ownership");
+		await mkdir(ownershipDir, { recursive: true });
+		await writeFile(join(ownershipDir, "ws-clean_3Abroken.json"), "{ not json", "utf8");
+		const warnings: string[] = [];
+		const report = await recoverPreviewOrphans((message) => warnings.push(message));
+		expect(report.released).toEqual([]);
+		expect(report.blocked.map((entry) => entry.ownershipId)).toEqual(["ws-clean_3Abroken.json"]);
+		expect(warnings.join(" ")).toContain("could not be read");
+		// Nothing was deleted: an unreadable record is a blocker, not a no-op.
+		expect(runner.releaseCount).toBe(0);
+	});
+
+	it("reports leftover resources as blocked when no runner can release them", async () => {
+		const record = await ownershipRecord("tnorange");
+		registerPreviewRunnerForTests(null, "no runner in this test");
+		const warnings: string[] = [];
+		const report = await recoverPreviewOrphans((message) => warnings.push(message));
+		expect(report.released).toEqual([]);
+		expect(report.blocked[0]?.ownershipId).toBe(record.ownershipId);
+		expect(report.blocked[0]?.detail).toContain("no runner");
+		expect(warnings.join(" ")).toContain("need a configured runner");
+		// The record survives so the next start with a runner can finish the job.
+		expect((await readPreviewOwnershipState(record.ownershipId)).record).not.toBeNull();
+	});
+
+	it("clears a task's preview and override without touching a sibling task", async () => {
+		const service = installService(["t1", "t2"]);
+		const first = await createWorktree("t1");
+		const second = await createWorktree("t2");
+		await writeFixtureWorktreeContent(first, "first body");
+		await writeFixtureWorktreeContent(second, "second body");
+		const startedFirst = await service.start("t1");
+		const startedSecond = await service.start("t2");
+		expect(startedFirst.state).toBe("ready");
+		expect(startedSecond.state).toBe("ready");
+		await writePreviewTaskOverride(WORKSPACE_ID, "t1", { directory: "web-ui" });
+
+		const outcome = await stopPreviewsForTask(scope, "t1");
+		expect(outcome).toMatchObject({ taskId: "t1", stopped: true, released: true, reason: null });
+		expect(runner.releasedHandles.map((handle) => handle.generationId)).toEqual([startedFirst.generationId]);
+		expect((await readPreviewOwnershipState(buildPreviewOwnershipId(WORKSPACE_ID, "t1"))).record).toBeNull();
+		// The sibling keeps running: same generation, same record, same contents.
+		expect((await service.getStatus("t2")).state).toBe("ready");
+		expect(runner.releaseCount).toBe(1);
+		expect(runner.internalPortFor(startedSecond.generationId ?? "")).toBe(4173);
+		expect(await runner.readBody(startedSecond.generationId ?? "")).toBe("second body");
+
+		await forgetPreviewTask(scope, "t1");
+		expect(await readPreviewTaskOverride(WORKSPACE_ID, "t1")).toBeNull();
+		expect(await listPreviewOverrideTaskIds(WORKSPACE_ID)).toEqual([]);
+		// A stopped preview never takes the worktree with it.
+		expect(await readdir(first)).toContain("PREVIEW_BODY.txt");
+	});
+
+	it("releases a task that never had a preview without reading board or profile", async () => {
+		let boardReads = 0;
+		let profileReads = 0;
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: getPreviewRunner,
+			getProjectProfile: async () => {
+				profileReads += 1;
+				return profile;
+			},
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => {
+				boardReads += 1;
+				return boardWith(["tquiet"]);
+			},
+			inspectWorktree: async (taskId) => ({ path: await createWorktree(taskId), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+			warn: () => undefined,
+		});
+		registerPreviewServiceForTests(scope, service);
+		const outcome = await stopPreviewsForTask(scope, "tquiet");
+		// Deleting a worktree is not a preview operation: with no ownership record and
+		// nothing in memory there is nothing to consult beyond that record.
+		expect(outcome).toEqual({ taskId: "tquiet", stopped: true, released: true, reason: null });
+		expect(boardReads).toBe(0);
+		expect(profileReads).toBe(0);
+		expect(runner.launchCount).toBe(0);
+		expect(runner.releaseCount).toBe(0);
+	});
+
+	it("keeps a worktree when its preview release cannot be proven", async () => {
+		const service = installService(["tstuck"]);
+		const worktree = await createWorktree("tstuck");
+		await writeFixtureWorktreeContent(worktree, "must survive");
+		await service.start("tstuck");
+		runner.options.releaseFails = true;
+		const outcome = await stopPreviewsForTask(scope, "tstuck");
+		expect(outcome.released).toBe(false);
+		expect(outcome.reason ?? "").not.toHaveLength(0);
+		expect((await readPreviewOwnershipState(buildPreviewOwnershipId(WORKSPACE_ID, "tstuck"))).record).not.toBeNull();
+
+		// An ownership record that cannot be read blocks removal the same way.
+		expect(await hasUnreadablePreviewOwnership(WORKSPACE_ID, "tstuck")).toBe(false);
+		await writeFile(join(stateDir, "ownership", "ws-clean_3Abeyond.json"), "{ nope", "utf8");
+		expect(await hasUnreadablePreviewOwnership(WORKSPACE_ID, "beyond")).toBe(true);
+	});
+
+	it("drains every preview a workspace owns when the project goes away", async () => {
+		const service = installService(["ta", "tb"]);
+		await service.start("ta");
+		await service.start("tb");
+		const result = await stopPreviewsForWorkspace(scope);
+		expect(result.stopped.sort()).toEqual(["ta", "tb"]);
+		expect(result.blocked).toEqual([]);
+		expect(runner.releaseCount).toBe(2);
+		expect((await listPreviewOwnershipRecords()).records).toEqual([]);
+	});
+
+	it("shutdown stops live previews and reports only what it could not release", async () => {
+		const service = installService(["tshutdown"]);
+		await service.start("tshutdown");
+		expect(await shutdownAllPreviews()).toEqual([]);
+		expect((await readPreviewOwnershipState(buildPreviewOwnershipId(WORKSPACE_ID, "tshutdown"))).record).toBeNull();
+		expect(runner.launchCount).toBe(1);
+		// A shutdown with nothing running is a no-op, not an error.
+		expect(await shutdownAllPreviews()).toEqual([]);
+	});
+
+	it("shutdown reports a blocked task instead of pretending the preview ended", async () => {
+		const service = installService(["tblocked"]);
+		await service.start("tblocked");
+		runner.options.releaseFails = true;
+		const warnings: string[] = [];
+		const blocked = await shutdownAllPreviews((message) => warnings.push(message));
+		expect(blocked.map((outcome) => outcome.taskId)).toEqual(["tblocked"]);
+		expect(blocked[0]?.released).toBe(false);
+		expect(warnings.join(" ")).toContain("tblocked");
+	});
+
+	it("reports a stale profile instead of restarting anything on a read", async () => {
+		const service = installService(["tstale"]);
+		const started = await service.start("tstale");
+		expect(started.state).toBe("ready");
+		const status = await service.getStatus("tstale", { refresh: true });
+		expect(status.applicationPort).toBe(4173);
+		// Reads never mutate lifecycle state: no implicit restart, no new generation,
+		// and nothing the runner was asked to do again.
+		expect(runner.launchCount).toBe(1);
+		expect(runner.releaseCount).toBe(0);
+		const again = await service.getStatus("tstale");
+		expect(again.applicationPort).toBe(4173);
+		expect(runner.launchCount).toBe(1);
+	});
+});

@@ -34,6 +34,7 @@ import { getPullRequestIdentityKey, parsePullRequestUrl } from "../core/pull-req
 import { removeTaskPullRequest, setPrimaryTaskPullRequest } from "../core/task-board-mutations";
 import { resolveWorkspaceSessionSummaries } from "../core/workspace-session-summaries";
 import type { PrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
+import { forgetPreviewTask, stopPreviewsForTask } from "../preview/preview-registry";
 import { isTaskWriterActive } from "../server/task-writer-activity";
 import {
 	loadWorkspaceBoardById,
@@ -408,10 +409,31 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				const blockedReason = "The task's agent session is still running; stop it before cleaning up its worktree.";
 				return { ok: false, removed: false, preserved: false, blockedReason, error: blockedReason };
 			}
-			return await deleteTaskWorktree({
+			// ER-01: a preview is a reader of this worktree. Drain it first, and if
+			// its release cannot be proven, keep the worktree instead of deleting
+			// underneath a running dev server.
+			const preview = await stopPreviewsForTask(
+				{ workspaceId: workspaceScope.workspaceId, workspacePath: workspaceScope.workspacePath },
+				body.taskId,
+			);
+			if (!preview.released) {
+				const blockedReason =
+					preview.reason ?? "The task's preview environment could not be released, so its worktree was kept.";
+				return { ok: false, removed: false, preserved: true, blockedReason, error: blockedReason };
+			}
+			const deleted = await deleteTaskWorktree({
 				repoPath: workspaceScope.workspacePath,
 				taskId: body.taskId,
 			});
+			if (deleted.ok) {
+				// The task's preview state (including any operator override) has no
+				// owner once its worktree is gone.
+				await forgetPreviewTask(
+					{ workspaceId: workspaceScope.workspaceId, workspacePath: workspaceScope.workspacePath },
+					body.taskId,
+				);
+			}
+			return deleted;
 		},
 		getTaskPreservationInfo: async (workspaceScope, input) => {
 			const body = parseTaskPreservationRequest(input);
@@ -439,6 +461,13 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				readDeliveryReceipt: readTaskDeliveryReceipt,
 				isTaskWriterActive: async (taskId) =>
 					isTaskWriterActive(taskId, { clineTaskSessionService, terminalManager }),
+				// ER-01: maintenance may remove a Done/trash worktree, so drain its
+				// preview first and treat an unverifiable release as a blocked cleanup.
+				stopTaskPreview: async (taskId) =>
+					await stopPreviewsForTask(
+						{ workspaceId: workspaceScope.workspaceId, workspacePath: workspaceScope.workspacePath },
+						taskId,
+					),
 			});
 		},
 		listBlockedTaskCleanups: async (workspaceScope) => ({

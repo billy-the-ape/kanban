@@ -48,7 +48,10 @@ const prLinkMocks = vi.hoisted(() => ({
 	setPrimaryTaskPullRequest: vi.fn(),
 }));
 
-vi.mock("../../../src/state/workspace-state.js", () => ({
+// Partially mocked: task deletion also drains the preview lane, which resolves the
+// Kanban runtime home through this module, so the real exports must survive.
+vi.mock("../../../src/state/workspace-state.js", async (importOriginal) => ({
+	...(await importOriginal()),
 	loadWorkspaceBoardById: prLinkMocks.loadWorkspaceBoardById,
 	saveWorkspaceState: prLinkMocks.saveWorkspaceState,
 	mutateWorkspaceState: prLinkMocks.mutateWorkspaceState,

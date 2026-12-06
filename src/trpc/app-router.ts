@@ -243,6 +243,18 @@ import {
 	runtimePrConflictRecheckResponseSchema,
 	runtimePrConflictRepairRequestSchema,
 	runtimePrConflictRepairResponseSchema,
+	runtimePreviewActionResponseSchema,
+	runtimePreviewEffectiveProfileRequestSchema,
+	runtimePreviewEffectiveProfileResponseSchema,
+	runtimePreviewLogsRequestSchema,
+	runtimePreviewLogsResponseSchema,
+	runtimePreviewProfileGetResponseSchema,
+	runtimePreviewProfileSaveRequestSchema,
+	runtimePreviewProfileSaveResponseSchema,
+	runtimePreviewStatusResponseSchema,
+	runtimePreviewTaskOverrideSaveRequestSchema,
+	runtimePreviewTaskOverrideSaveResponseSchema,
+	runtimePreviewTaskRequestSchema,
 	runtimePrOperationReleaseRequestSchema,
 	runtimePrOperationReservationRequestSchema,
 	runtimePrOperationReservationResponseSchema,
@@ -354,6 +366,7 @@ import {
 	runtimeWorktreeEnsureResponseSchema,
 } from "../core/api-contract";
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
+import type { PreviewApi } from "./preview-api";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -693,6 +706,9 @@ export interface RuntimeTrpcContext {
 	hooksApi: {
 		ingest: (input: RuntimeHookIngestRequest) => Promise<RuntimeHookIngestResponse>;
 	};
+	// ER-01: task preview environments. Named type (not an inline block) because
+	// every procedure is the same three-scoped-argument shape.
+	previewApi: PreviewApi;
 	prTrackingApi: {
 		setTaskPrSettings: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -1402,6 +1418,62 @@ export const runtimeAppRouter = t.router({
 					return await ctx.prTrackingApi.readPrSnapshotEvents(ctx.workspaceScope, input);
 				}),
 		}),
+	}),
+	// ER-01: task preview environments. The three reads never start anything, and
+	// the three mutations are separate procedures so no page read, shortcut, or
+	// agent start can reach a launch by accident.
+	preview: t.router({
+		getProjectProfile: workspaceProcedure.output(runtimePreviewProfileGetResponseSchema).query(async ({ ctx }) => {
+			return await ctx.previewApi.getProjectProfile(ctx.workspaceScope);
+		}),
+		saveProjectProfile: workspaceProcedure
+			.input(runtimePreviewProfileSaveRequestSchema)
+			.output(runtimePreviewProfileSaveResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.saveProjectProfile(ctx.workspaceScope, input);
+			}),
+		getTaskProfile: workspaceProcedure
+			.input(runtimePreviewEffectiveProfileRequestSchema)
+			.output(runtimePreviewEffectiveProfileResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getTaskProfile(ctx.workspaceScope, input);
+			}),
+		saveTaskOverride: workspaceProcedure
+			.input(runtimePreviewTaskOverrideSaveRequestSchema)
+			.output(runtimePreviewTaskOverrideSaveResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.saveTaskOverride(ctx.workspaceScope, input);
+			}),
+		getTaskStatus: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewStatusResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getStatus(ctx.workspaceScope, input);
+			}),
+		getTaskLogs: workspaceProcedure
+			.input(runtimePreviewLogsRequestSchema)
+			.output(runtimePreviewLogsResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getLogs(ctx.workspaceScope, input);
+			}),
+		startTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.start(ctx.workspaceScope, input);
+			}),
+		stopTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.stop(ctx.workspaceScope, input);
+			}),
+		restartTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.restart(ctx.workspaceScope, input);
+			}),
 	}),
 	projects: t.router({
 		list: t.procedure.output(runtimeProjectsResponseSchema).query(async ({ ctx }) => {

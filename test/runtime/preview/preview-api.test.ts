@@ -1,0 +1,326 @@
+// ER-01 typed runtime boundary coverage.
+//
+// The acceptance rule this file exists to protect: a page read, a keyboard
+// shortcut, or an agent start must never begin or end a preview. Only the three
+// mutation procedures can, and the settings save refuses anything the launch
+// path would later refuse.
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { clearProjectPreviewProfileCache, readProjectRuntimePreviewProfile } from "../../../src/config/runtime-config";
+import type {
+	RuntimeBoardData,
+	RuntimePreviewProfile,
+	RuntimePreviewTaskOverride,
+} from "../../../src/core/api-contract";
+import {
+	PREVIEW_DEFAULT_LIMIT_CPUS,
+	PREVIEW_DEFAULT_LIMIT_MEMORY_MB,
+	PREVIEW_DEFAULT_LIMIT_PIDS,
+	PREVIEW_MAX_LOG_LINES,
+} from "../../../src/core/api-contract";
+import { readPreviewTaskOverride } from "../../../src/preview/preview-override-store";
+import { getDefaultPreviewProfile, inspectPreviewProfile } from "../../../src/preview/preview-profile";
+import {
+	getPreviewRunner,
+	getTaskPreviewService,
+	type PreviewServiceScope,
+	registerPreviewRunnerForTests,
+	registerPreviewServiceForTests,
+	resetPreviewRunner,
+} from "../../../src/preview/preview-registry";
+import { TaskPreviewService } from "../../../src/preview/preview-service";
+import { createPreviewApi, createPreviewApiDependencies } from "../../../src/trpc/preview-api";
+import { LoopbackFixturePreviewRunner, writeFixtureWorktreeContent } from "../../utilities/preview-fake-runner";
+
+const WORKSPACE_ID = "ws-api";
+
+/** The scope's path is a real temp project so the profile save hits a real config. */
+function scope(): PreviewServiceScope {
+	return { workspaceId: WORKSPACE_ID, workspacePath: projectDir };
+}
+
+function boardWith(taskIds: readonly string[]): RuntimeBoardData {
+	const columns = ["backlog", "in_progress", "review", "done", "trash"] as const;
+	return {
+		columns: columns.map((id) => ({
+			id,
+			title: id,
+			cards:
+				id === "in_progress"
+					? taskIds.map((taskId) => ({
+							id: taskId,
+							title: taskId,
+							prompt: "p",
+							baseRef: "main",
+							startInPlanMode: false,
+							createdAt: 1,
+							updatedAt: 1,
+						}))
+					: [],
+		})),
+		dependencies: [],
+	};
+}
+
+const storedProfile: RuntimePreviewProfile = {
+	...getDefaultPreviewProfile(),
+	enabled: true,
+	command: "node",
+	args: ["server.mjs"],
+	image: "node:22-slim",
+	applicationPort: 4173,
+};
+
+let stateDir = "";
+let projectDir = "";
+let worktreeDir = "";
+let runner: LoopbackFixturePreviewRunner;
+let service: TaskPreviewService;
+const api = createPreviewApi({
+	...createPreviewApiDependencies(() => undefined),
+	// The registry owns the real wiring; the test installs the service it hands back.
+	getService: getTaskPreviewService,
+});
+
+async function createWorktree(taskId: string): Promise<string> {
+	const path = join(worktreeDir, taskId);
+	await mkdir(path, { recursive: true });
+	return path;
+}
+
+describe("preview runtime api", () => {
+	beforeEach(async () => {
+		stateDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-state-"));
+		projectDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-project-"));
+		worktreeDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-worktrees-"));
+		process.env.KANBAN_PREVIEW_STATE_DIR = stateDir;
+		clearProjectPreviewProfileCache();
+		runner = new LoopbackFixturePreviewRunner();
+		registerPreviewRunnerForTests(runner);
+		service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: projectDir,
+			getRunner: getPreviewRunner,
+			getProjectProfile: async () => await readProjectRuntimePreviewProfile(projectDir),
+			getTaskOverride: async (taskId) => await readPreviewTaskOverride(WORKSPACE_ID, taskId),
+			getSecretResolver: () => null,
+			readBoard: async () => boardWith(["t1", "t2"]),
+			inspectWorktree: async (taskId) => ({ path: await createWorktree(taskId), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+			warn: () => undefined,
+		});
+		registerPreviewServiceForTests(scope(), service);
+	});
+
+	afterEach(async () => {
+		await runner.dispose();
+		resetPreviewRunner();
+		clearProjectPreviewProfileCache();
+		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		await rm(stateDir, { recursive: true, force: true });
+		await rm(projectDir, { recursive: true, force: true });
+		await rm(worktreeDir, { recursive: true, force: true });
+	});
+
+	it("reports the stored profile, the defaults, and why nothing can launch here", async () => {
+		const empty = await api.getProjectProfile(scope());
+		expect(empty.ok).toBe(true);
+		expect(empty.profile).toBeNull();
+		// The read hands the settings form its starting point, and that starting
+		// point is a profile that cannot launch anything.
+		expect(empty.defaults).toEqual(getDefaultPreviewProfile());
+		expect(empty.defaults.enabled).toBe(false);
+		// No runner registered as available in this assertion path: the disabled
+		// reason belongs on the profile read so the UI can explain an inert button.
+		registerPreviewRunnerForTests(null, "no engine on this host");
+		const disabled = await api.getProjectProfile(scope());
+		expect(disabled.issues.map((issue) => issue.field)).toContain("runner");
+		expect(disabled.issues.map((issue) => issue.message).join(" ")).toContain("no engine on this host");
+	});
+
+	it("refuses to store a profile the launch would refuse, and stores nothing", async () => {
+		const rejected = await api.saveProjectProfile(scope(), {
+			profile: { ...storedProfile, command: "/bin/sh", readinessPath: "../etc/passwd" },
+		});
+		expect(rejected.ok).toBe(false);
+		const fields = rejected.issues.map((issue) => issue.field);
+		expect(fields).toContain("command");
+		expect(fields).toContain("readinessPath");
+		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
+	});
+
+	it("stores a valid profile once and returns it on the next read", async () => {
+		const saved = await api.saveProjectProfile(scope(), { profile: storedProfile });
+		expect(saved.ok).toBe(true);
+		expect(saved.issues).toEqual([]);
+		const stored = await readProjectRuntimePreviewProfile(projectDir);
+		expect(stored?.applicationPort).toBe(4173);
+		// A stored profile is by definition one the launch accepts.
+		expect(
+			inspectPreviewProfile(stored ?? getDefaultPreviewProfile(), {
+				allowImage: true,
+				secretResolverAvailable: false,
+			}).issues,
+		).toEqual([]);
+		const read = await api.getProjectProfile(scope());
+		expect(read.profile?.command).toBe("node");
+	});
+
+	it("removes a project profile explicitly", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		const removed = await api.saveProjectProfile(scope(), { profile: null });
+		expect(removed.ok).toBe(true);
+		expect(removed.profile).toBeNull();
+		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
+	});
+
+	it("reads never start, stop, or prepare anything", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		for (let index = 0; index < 5; index += 1) {
+			await api.getProjectProfile(scope());
+			const status = await api.getStatus(scope(), { taskId: "t1" });
+			expect(status.state).toBe("absent");
+			expect(status.ok).toBe(true);
+			const profile = await api.getTaskProfile(scope(), { taskId: "t1" });
+			expect(profile.profile?.applicationPort).toBe(4173);
+			const logs = await api.getLogs(scope(), { taskId: "t1" });
+			expect(logs.lines).toEqual([]);
+		}
+		expect(runner.launchCount).toBe(0);
+		expect(runner.releaseCount).toBe(0);
+		expect((await service.getStatus("t1")).state).toBe("absent");
+	});
+
+	it("starts, restarts, and stops only when a mutation asks for it", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		const worktree = await createWorktree("t1");
+		await writeFixtureWorktreeContent(worktree, "api body");
+
+		const started = await api.start(scope(), { taskId: "t1" });
+		expect(started).toMatchObject({ ok: true, changed: true, state: "ready" });
+		expect(runner.launchCount).toBe(1);
+		const firstGeneration = started.generationId ?? "";
+		expect(await runner.readBody(firstGeneration)).toBe("api body");
+
+		const status = await api.getStatus(scope(), { taskId: "t1" });
+		expect(status).toMatchObject({ ok: true, state: "ready", stage: "ready", applicationPort: 4173 });
+		expect(status.generationId).toBe(firstGeneration);
+
+		const restarted = await api.restart(scope(), { taskId: "t1" });
+		expect(restarted.state).toBe("ready");
+		expect(restarted.generationId).not.toBe(firstGeneration);
+		expect(runner.launchCount).toBe(2);
+		expect(runner.releaseCount).toBe(1);
+
+		const stopped = await api.stop(scope(), { taskId: "t1" });
+		expect(stopped).toMatchObject({ ok: true, state: "stopped" });
+		// A read after a stop must not resurrect the preview.
+		expect((await api.getStatus(scope(), { taskId: "t1" })).state).toBe("stopped");
+		expect(runner.launchCount).toBe(2);
+	});
+
+	it("refuses a start the profile cannot honor and reports it as a failure, not a silent downgrade", async () => {
+		await api.saveProjectProfile(scope(), { profile: { ...storedProfile, enabled: false } });
+		const started = await api.start(scope(), { taskId: "t1" });
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("disabled");
+		expect(runner.launchCount).toBe(0);
+	});
+
+	it("keeps image and resource limits operator-only: a task override cannot raise them", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		const smuggled = {
+			directory: "packages/desktop",
+			applicationPort: 4321,
+			image: "attacker-controlled:latest",
+			limits: { memoryLimitMb: 999_999, cpuQuotaPercent: 800, pidsLimit: 100_000, diskQuotaMb: 100_000 },
+		};
+		const saved = await api.saveTaskOverride(scope(), {
+			taskId: "t1",
+			// The request shape has no image/limits fields at all; anything a caller
+			// adds must not survive normalization.
+			override: smuggled as unknown as RuntimePreviewTaskOverride,
+		});
+		expect(saved.ok).toBe(true);
+		expect(saved.override?.applicationPort).toBe(4321);
+		expect(saved.effective?.applicationPort).toBe(4321);
+		expect(saved.effective?.directory).toBe("packages/desktop");
+		expect(saved.effective?.image).toBe("node:22-slim");
+		// Limits come from the project profile only: the smuggled 999 GB / 800 % /
+		// 100k pids request is gone, not clamped-but-honoured.
+		expect(saved.effective?.limits).toEqual({
+			cpus: PREVIEW_DEFAULT_LIMIT_CPUS,
+			memoryMb: PREVIEW_DEFAULT_LIMIT_MEMORY_MB,
+			pids: PREVIEW_DEFAULT_LIMIT_PIDS,
+		});
+		expect(JSON.stringify(saved.effective)).not.toContain("attacker");
+		const effective = await api.getTaskProfile(scope(), { taskId: "t1" });
+		expect(effective.profile?.applicationPort).toBe(4321);
+		expect(effective.profile?.image).toBe("node:22-slim");
+		// The sibling task keeps the project's own profile.
+		expect((await api.getTaskProfile(scope(), { taskId: "t2" })).profile?.applicationPort).toBe(4173);
+	});
+
+	it("clears a task override and returns to the project profile", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		await api.saveTaskOverride(scope(), { taskId: "t1", override: { applicationPort: 4321 } });
+		expect((await api.getTaskProfile(scope(), { taskId: "t1" })).profile?.applicationPort).toBe(4321);
+		const cleared = await api.saveTaskOverride(scope(), { taskId: "t1", override: null });
+		expect(cleared.ok).toBe(true);
+		expect(cleared.override).toBeNull();
+		expect(cleared.effective?.applicationPort).toBe(4173);
+	});
+
+	it("returns a bounded log window", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		const started = await api.start(scope(), { taskId: "t1" });
+		const generationId = started.generationId ?? "";
+		for (let index = 0; index < 900; index += 1) {
+			runner.emitLog(generationId, `line ${index}`);
+		}
+		const logs = await api.getLogs(scope(), { taskId: "t1", limit: PREVIEW_MAX_LOG_LINES });
+		expect(logs.lines.length).toBeLessThanOrEqual(PREVIEW_MAX_LOG_LINES);
+		expect(logs.truncated).toBe(true);
+		expect(logs.lines.at(-1)).toBe("line 899");
+		await api.stop(scope(), { taskId: "t1" });
+	});
+
+	it("refuses to store a secret reference when no resolver is configured", async () => {
+		const saved = await api.saveProjectProfile(scope(), {
+			profile: { ...storedProfile, env: [{ kind: "secret_ref", name: "DEV_TOKEN", secretRef: "dev/token" }] },
+		});
+		expect(saved.ok).toBe(false);
+		expect(saved.issues.some((issue) => issue.field.startsWith("env"))).toBe(true);
+		// The value is not stored either: only the reference could ever be.
+		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
+	});
+
+	it("asks for a secret resolver instead of launching without one", async () => {
+		const secretDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-secrets-"));
+		process.env.KANBAN_PREVIEW_SECRET_DIR = secretDir;
+		try {
+			const saved = await api.saveProjectProfile(scope(), {
+				profile: { ...storedProfile, env: [{ kind: "secret_ref", name: "DEV_TOKEN", secretRef: "dev/token" }] },
+			});
+			expect(saved.ok).toBe(true);
+		} finally {
+			// The operator pointed the profile at a secret store that has gone away.
+			delete process.env.KANBAN_PREVIEW_SECRET_DIR;
+		}
+		const profile = await api.getTaskProfile(scope(), { taskId: "t1" });
+		expect(profile.secretResolverConfigured).toBe(false);
+		expect(profile.issues.some((issue) => issue.field.startsWith("env"))).toBe(true);
+		const started = await api.start(scope(), { taskId: "t1" });
+		expect(started.ok).toBe(false);
+		// A profile that needs a resolver this host does not have is a configuration
+		// refusal (nothing was launched); a resolver that cannot answer a specific
+		// reference is the separate `secret` failure the service reports.
+		expect(started.failure?.kind).toBe("configuration");
+		expect(JSON.stringify(started.failure)).toContain("secret");
+		expect(runner.launchCount).toBe(0);
+		await rm(secretDir, { recursive: true, force: true });
+	});
+});

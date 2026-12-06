@@ -50,6 +50,7 @@ import { PrRecordStore } from "../pr-tracking/pr-record-store";
 import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking/pr-task-subscriptions";
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
 import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
+import { recoverPreviewOrphans, setPreviewWarnSink, stopPreviewsForTask } from "../preview/preview-registry";
 import { extractSessionTokenFromCookie, isPasscodeEnabled, validateSession } from "../security/passcode-manager";
 import {
 	listWorkspaceIndexEntries,
@@ -66,6 +67,7 @@ import { createTerminalWebSocketBridge } from "../terminal/ws-server";
 import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRouter } from "../trpc/app-router";
 import { createHooksApi } from "../trpc/hooks-api";
 import { createPrTrackingApi } from "../trpc/pr-tracking-api";
+import { createPreviewApi, createPreviewApiDependencies } from "../trpc/preview-api";
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
@@ -422,6 +424,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastTaskChatCleared: deps.runtimeStateHub.broadcastTaskChatCleared,
 		resolveClineLaunchConfig: () => clineProviderService.resolveLaunchConfig(),
 	});
+	// ER-01: task preview environments. One API instance (and thus one service
+	// registry) per runtime, because a live preview is per workspace/task and a
+	// second registry could start a second generation for the same task.
+	setPreviewWarnSink((message) => deps.warn(message));
+	const previewApi = createPreviewApi(createPreviewApiDependencies((message) => deps.warn(`[preview] ${message}`)));
 	const conflictRepairService = createConflictRepairService({
 		loadWorkspaceState: (workspacePath) => loadWorkspaceState(workspacePath),
 		getCoordinator: () => getPrTrackingState().coordinator,
@@ -1007,6 +1014,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				pickDirectoryPathFromSystemDialog: deps.pickDirectoryPathFromSystemDialog,
 				serverCwd: process.cwd(),
 			}),
+			previewApi,
 			hooksApi: createHooksApi({
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 				ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
@@ -1214,9 +1222,26 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	}
 
+	// ER-01: startup reconciliation for preview environments. It adopts nothing,
+	// releases what a crash left behind (proven by the generation's ownership
+	// label), and never relaunches a preview — a reboot must not start one.
+	// Background: an unavailable engine warns and leaves the records in place for
+	// the next startup rather than blocking Kanban.
+	void recoverPreviewOrphans((message) => deps.warn(`[preview] ${message}`)).catch((error: unknown) => {
+		deps.warn(`[preview] Startup reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
+	});
 	// B-5.7/B-5.9: background maintenance; close() waits for it so no git
-	// subprocess outlives the server.
-	const startupMaintenance = runStartupTaskWorkspaceMaintenance(deps.warn);
+	// subprocess outlives the server. A task whose preview could not be drained
+	// keeps its worktree, reported as a blocked cleanup.
+	const startupMaintenance = runStartupTaskWorkspaceMaintenance(deps.warn, {
+		stopTaskPreview: async (scope, taskId) => {
+			const outcome = await stopPreviewsForTask(
+				{ workspaceId: scope.workspaceId, workspacePath: scope.repoPath },
+				taskId,
+			);
+			return { released: outcome.released, reason: outcome.reason };
+		},
+	});
 	// PRTRACK-0/1: one runtime-wide PR tracking coordinator (created lazily
 	// with the durable record store and consumer registry). Starts idle;
 	// task-derived subscriptions are reconciled at startup in the background.

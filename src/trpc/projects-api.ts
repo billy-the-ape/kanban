@@ -9,6 +9,7 @@ import type {
 	RuntimeProjectTasksResponse,
 } from "../core/api-contract";
 import { parseDirectoryListRequest, parseProjectAddRequest, parseProjectRemoveRequest } from "../core/api-validation";
+import { stopPreviewsForWorkspace } from "../preview/preview-registry";
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceContext,
@@ -185,6 +186,28 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					}
 				} catch {
 					// Best effort: if board state cannot be read, skip worktree cleanup IDs.
+				}
+
+				// ER-01: removing the project removes every task worktree it owns, so
+				// its previews are drained first; a task whose preview could not be
+				// proven released keeps its worktree.
+				const previewCleanup = await stopPreviewsForWorkspace({
+					workspaceId: body.projectId,
+					workspacePath: projectToRemove.repoPath,
+				}).catch((error: unknown) => {
+					deps.warn(
+						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					return { stopped: [] as string[], blocked: [] };
+				});
+				const previewBlockedTaskIds = new Set(previewCleanup.blocked.map((outcome) => outcome.taskId));
+				for (const outcome of previewCleanup.blocked) {
+					deps.warn(
+						`[preview] Task "${outcome.taskId}" worktree was kept in ${projectToRemove.repoPath}: ${outcome.reason ?? "its preview environment could not be released."}`,
+					);
+				}
+				for (const taskId of previewBlockedTaskIds) {
+					taskIdsToCleanup.delete(taskId);
 				}
 
 				const removedTerminalManager = deps.getTerminalManagerForWorkspace(body.projectId);

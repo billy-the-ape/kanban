@@ -1,0 +1,569 @@
+import { constants, existsSync } from "node:fs";
+import { mkdtemp, open, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
+
+import type { RuntimePreviewEffectiveProfile } from "../../../src/core/api-contract";
+import {
+	buildContainerCreateCommand,
+	buildContainerListByTokenCommand,
+	buildContainerProbeCommand,
+	buildNetworkCreateCommand,
+	buildPreviewLabels,
+	buildPreviewProbeUrl,
+	PREVIEW_PROBE_SCRIPT,
+	parseIdNameStateLines,
+} from "../../../src/preview/preview-container-argv";
+import {
+	createPreviewContainerRunner,
+	type PreviewAttachedInput,
+	type PreviewContainerRunnerOptions,
+	writePreviewEnvFile,
+} from "../../../src/preview/preview-container-runner";
+import { PREVIEW_LABEL_TOKEN, type PreviewCommandResult } from "../../../src/preview/preview-runner";
+
+const WORKSPACE_ID = "a1b2c3d4e5f6";
+const TASK_ID = "aaaaa11111";
+const GENERATION_ID = "b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8";
+const OWNERSHIP_TOKEN = "0123456789abcdef0123456789abcdef01234567";
+const WORKTREE_PATH = "/home/user/.cline/worktrees/aaaaa11111/alpha";
+const CONTAINER_ROOT = "/srv/preview";
+
+const profile: RuntimePreviewEffectiveProfile = {
+	enabled: true,
+	directory: "web-ui",
+	command: "npm",
+	args: ["run", "dev", "--port", "5174"],
+	applicationPort: 5174,
+	entryPath: "/",
+	readinessPath: "/health/live",
+	readinessTimeoutMs: 30_000,
+	image: "node:22-slim",
+	env: [],
+	writablePaths: ["tmp"],
+	limits: { cpus: 1.5, memoryMb: 1024, pids: 128 },
+};
+
+const createInput = {
+	containerName: "kanban-preview-a1b2c3d4e5f6-aaaaa11111-b3c4d5e6f7a8",
+	networkName: "kanban-preview-a1b2c3d4e5f6-aaaaa11111-b3c4d5e6f7a8b9c0d1e2",
+	image: "node:22-slim",
+	labels: { workspaceId: WORKSPACE_ID, taskId: TASK_ID, generationId: GENERATION_ID, ownershipToken: OWNERSHIP_TOKEN },
+	mounts: [
+		{ source: WORKTREE_PATH, target: CONTAINER_ROOT, access: "read" as const },
+		{ source: `${WORKTREE_PATH}/tmp`, target: `${CONTAINER_ROOT}/tmp`, access: "write" as const },
+	],
+	envFile: "/tmp/preview-env/secret.env",
+	workdir: `${CONTAINER_ROOT}/web-ui`,
+	containerHome: "/home/preview",
+	internalPort: 5174,
+	limits: { cpus: 1.5, memoryMb: 1024, pids: 128 },
+	stopGraceSeconds: 10,
+	user: "1000:1000",
+	useUserNamespace: true,
+	command: "npm",
+	args: ["run", "dev", "--port", "5174"],
+};
+
+function flags(args: readonly string[]): string {
+	return args.join(" ");
+}
+
+describe("preview container argv", () => {
+	it("creates a container that cannot reach the host, the network, or extra capabilities", () => {
+		const { args } = buildContainerCreateCommand("podman", createInput);
+		const joined = flags(args);
+		expect(args.slice(0, 2)).toEqual(["create", "--name"]);
+		// Read-only root filesystem, no ambient capabilities, no privilege escalation.
+		expect(args).toContain("--read-only");
+		expect(joined).toContain("--security-opt no-new-privileges");
+		expect(joined).toContain("--cap-drop ALL");
+		expect(joined).toContain("--tmpfs /tmp:rw,size=256m,nosuid,nodev");
+		// Process and resource limits, with swap pinned to the memory cap.
+		expect(joined).toContain("--pids-limit 128");
+		expect(joined).toContain("--memory 1024m");
+		expect(joined).toContain("--memory-swap 1024m");
+		expect(joined).toContain("--cpus 1.5");
+		// Bounded engine-side logs.
+		expect(joined).toContain("--log-opt max-size=2m");
+		expect(joined).toContain("--log-opt max-file=2");
+		// Nothing is published to the host and no host namespace is shared.
+		expect(args).not.toContain("-p");
+		expect(args).not.toContain("--publish");
+		expect(args).not.toContain("--publish-all");
+		expect(joined).not.toContain("--network host");
+		expect(joined).not.toContain("--privileged");
+		expect(joined).not.toContain("--pid=host");
+		expect(joined).not.toContain("--ipc host");
+		expect(joined).not.toContain("--network-alias");
+		// Private network, not the default bridge.
+		expect(joined).toContain(`--network ${createInput.networkName}`);
+		expect(joined).not.toContain("--network default");
+		// Rootless podman keeps the caller's uid inside so the bind stays readable.
+		// `--userns=keep-id` must sit before `--user`, or podman reads the uid as
+		// the flag's value and the image as the user.
+		expect(joined).toContain(`--userns=keep-id --user ${createInput.user}`);
+	});
+
+	it("mounts only the planned paths, with the worktree itself read-only", () => {
+		const { args } = buildContainerCreateCommand("podman", createInput);
+		const mounts = args.filter((arg) => arg.startsWith("--mount=type=bind"));
+		expect(mounts).toEqual([
+			`--mount=type=bind,src=${WORKTREE_PATH},dst=${CONTAINER_ROOT},ro,bind-propagation=rprivate`,
+			`--mount=type=bind,src=${WORKTREE_PATH}/tmp,dst=${CONTAINER_ROOT}/tmp,rw,bind-propagation=rprivate`,
+		]);
+		const joined = flags(args);
+		// The host home, the engine socket, ambient credentials, and any sibling
+		// checkout are never reachable from inside the preview.
+		expect(joined).not.toContain("/home/user:");
+		expect(joined).not.toContain("docker.sock");
+		expect(joined).not.toContain(".aws");
+		expect(joined).not.toContain(".ssh");
+		expect(joined).not.toContain(".docker");
+		expect(joined).not.toContain(".cline/worktrees/other");
+		// Declared writable paths are the only writes, and only inside the mount.
+		expect(mounts.filter((mount) => mount.includes(",rw,"))).toHaveLength(1);
+		expect(
+			mounts.filter((mount) => mount.includes(",rw,")).some((mount) => mount.includes(`dst=${CONTAINER_ROOT}`)),
+		).toBe(true);
+	});
+
+	it("labels every object with the ownership proof and the task identity", () => {
+		const labels = buildPreviewLabels(createInput.labels);
+		expect(labels).toEqual([
+			`io.kanban.preview.managed-by=kanban`,
+			`io.kanban.preview.workspace-id=${WORKSPACE_ID}`,
+			`io.kanban.preview.task-id=${TASK_ID}`,
+			`io.kanban.preview.generation-id=${GENERATION_ID}`,
+			`${PREVIEW_LABEL_TOKEN}=${OWNERSHIP_TOKEN}`,
+		]);
+		const joined = flags(buildContainerCreateCommand("podman", createInput).args);
+		for (const label of labels) {
+			expect(joined).toContain(`--label ${label}`);
+		}
+	});
+
+	it("creates a private network that cannot reach the outside world", () => {
+		const { args } = buildNetworkCreateCommand("podman", createInput.networkName, createInput.labels);
+		expect(args.slice(0, 2)).toEqual(["network", "create"]);
+		expect(args).toContain("--internal");
+		expect(args).toContain("--ipv6=false");
+		expect(args).not.toContain("-p");
+		expect(args).not.toContain("--publish");
+		expect(args.at(-1)).toBe(createInput.networkName);
+	});
+
+	it("probes readiness from inside the private network, never from the host", () => {
+		const url = buildPreviewProbeUrl(5174, "/health/live");
+		expect(url).toBe("http://127.0.0.1:5174/health/live");
+		const { args } = buildContainerProbeCommand("podman", "containerid123", url);
+		expect(args.slice(0, 2)).toEqual(["exec", "containerid123"]);
+		expect(args).toContain("sh");
+		expect(args).toContain("-c");
+		expect(args.at(-1)).toBe(url);
+		// The readiness path is configuration that reaches a shell: it is passed as
+		// an argument the script reads with `$1`, never interpolated into the script.
+		expect(PREVIEW_PROBE_SCRIPT).toContain('"$1"');
+		expect(PREVIEW_PROBE_SCRIPT).toContain("curl");
+		expect(PREVIEW_PROBE_SCRIPT).toContain("wget");
+		expect(PREVIEW_PROBE_SCRIPT).not.toContain("health/live");
+	});
+
+	it("reads engine listings without a shell and scopes them by ownership token", () => {
+		const { args } = buildContainerListByTokenCommand("podman", OWNERSHIP_TOKEN);
+		expect(args.slice(0, 2)).toEqual(["ps", "--all"]);
+		expect(flags(args)).toContain(`--filter label=${PREVIEW_LABEL_TOKEN}=${OWNERSHIP_TOKEN}`);
+		// Parsed by the runner, not by a shell.
+		expect(args).not.toContain("sh");
+		expect(args).not.toContain("-c");
+		expect(args).not.toContain("&&");
+		const parsed = parseIdNameStateLines(`c1|kanban-preview-a-b-c|running\nc2|kanban-preview-d-e-f|exited\n`);
+		expect(parsed).toEqual([
+			{ id: "c1", name: "kanban-preview-a-b-c", state: "running" },
+			{ id: "c2", name: "kanban-preview-d-e-f", state: "exited" },
+		]);
+	});
+});
+
+describe("preview launch environment", () => {
+	it("writes resolved secrets to a private file and disposes it", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "kanban-preview-env-"));
+		process.env.KANBAN_PREVIEW_STATE_DIR = dir;
+		try {
+			const handle = await writePreviewEnvFile(
+				{ DEV_TOKEN: "declared-secret", MULTILINE: "one\ntwo" },
+				GENERATION_ID,
+			);
+			expect(existsSync(handle.path)).toBe(true);
+			// Owner-only: a resolved secret must not be world-readable on disk.
+			expect(((await stat(handle.path)).mode & 0o777).toString(8)).toBe("600");
+			const content = await readFile(handle.path, "utf8");
+			expect(content).toContain("DEV_TOKEN=declared-secret");
+			// A newline in a value cannot inject an extra variable.
+			expect(content.split("\n").filter((line) => line.includes("="))).toHaveLength(2);
+			await handle.dispose();
+			expect(existsSync(handle.path)).toBe(false);
+		} finally {
+			delete process.env.KANBAN_PREVIEW_STATE_DIR;
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+interface EngineStub {
+	runCommand: NonNullable<PreviewContainerRunnerOptions["runCommand"]>;
+	commands: string[];
+	attached: PreviewAttachedInput[];
+	failFor?: (args: readonly string[]) => boolean;
+}
+
+function ok(stdout = ""): PreviewCommandResult {
+	return { exitCode: 0, stdout, stderr: "", error: null, timedOut: false };
+}
+
+function fail(stderr: string, exitCode = 1): PreviewCommandResult {
+	return { exitCode, stdout: "", stderr, error: null, timedOut: false };
+}
+
+function createEngineStub(
+	options: {
+		responses?: (args: readonly string[]) => PreviewCommandResult | null;
+		failFor?: (args: readonly string[]) => boolean;
+	} = {},
+): EngineStub {
+	const commands: string[] = [];
+	const attached: PreviewAttachedInput[] = [];
+	const runCommand = vi.fn(async (input: { command: string; args: string[] }) => {
+		const key = [input.command, ...input.args].join(" ");
+		commands.push(key);
+		if (options.failFor?.(input.args)) {
+			return fail(`engine refused: ${input.args.slice(0, 2).join(" ")}`);
+		}
+		return options.responses?.(input.args) ?? ok();
+	});
+	return { runCommand: runCommand as unknown as EngineStub["runCommand"], commands, attached };
+}
+
+function launchRequest() {
+	return {
+		scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+		generationId: GENERATION_ID,
+		ownershipToken: OWNERSHIP_TOKEN,
+		containerName: createInput.containerName,
+		networkName: createInput.networkName,
+		image: createInput.image,
+		profile,
+		worktreePath: WORKTREE_PATH,
+		containerWorktreeRoot: CONTAINER_ROOT,
+		mounts: createInput.mounts,
+		env: { DEV_TOKEN: "declared-secret", PORT: "5174", HOME: "/home/preview", PATH: "/usr/local/bin:/usr/bin:/bin" },
+		limits: createInput.limits,
+		internalPort: 5174,
+		readinessPath: "/health/live",
+		readinessTimeoutMs: 30_000,
+	};
+}
+
+const NO_EVENTS = {
+	onLog: () => undefined,
+	onExit: () => undefined,
+	signal: new AbortController().signal,
+};
+
+describe("preview container runner process handling", () => {
+	it("refuses to launch before an engine has been probed", async () => {
+		const stub = createEngineStub();
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		await expect(runner.launch(launchRequest(), NO_EVENTS)).rejects.toThrow("probed");
+		expect(stub.commands).toHaveLength(0);
+	});
+
+	it("reports an unavailable engine instead of launching anyway", async () => {
+		const stub = createEngineStub({ responses: () => fail("podman: command not found", 127) });
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		const availability = await runner.inspectAvailability();
+		expect(availability.ok).toBe(false);
+		expect(availability.reason).toContain("command not found");
+		expect(stub.commands.some((entry) => entry.includes("version"))).toBe(true);
+	});
+
+	it("launches through the engine argv with a private network, then disposes the env file", async () => {
+		const written: { path: string; content: string }[] = [];
+		const attached: PreviewAttachedInput[] = [];
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("containerid123");
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: (input) => {
+				attached.push(input);
+			},
+			writeEnvFile: async (env) => {
+				const dir = await mkdtemp(join(tmpdir(), "kanban-preview-envfile-"));
+				const path = join(dir, `${GENERATION_ID}.env`);
+				const handle = await open(path, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY, 0o600);
+				await handle.writeFile(
+					Object.entries(env)
+						.map(([key, value]) => `${key}=${value}`)
+						.join("\n"),
+					"utf8",
+				);
+				await handle.close();
+				written.push({ path, content: await readFile(path, "utf8") });
+				return {
+					path,
+					dispose: async () => {
+						await rm(path, { force: true });
+					},
+				};
+			},
+		});
+		const handle = await runner.launch(launchRequest(), NO_EVENTS);
+		expect(handle.backendId).toBe("containerid123");
+		expect(handle.internalPort).toBe(5174);
+
+		const order = stub.commands.map((entry) => entry.split(" ").slice(0, 2).join(" "));
+		const networkStep = order.indexOf("podman network");
+		const createStep = order.indexOf("podman create");
+		const startStep = order.indexOf("podman start");
+		expect(networkStep).toBeGreaterThanOrEqual(0);
+		expect(networkStep).toBeLessThan(createStep);
+		expect(createStep).toBeLessThan(startStep);
+		// The env file exists only between create and its disposal, and its contents
+		// never travel through argv or a shell.
+		expect(written).toHaveLength(1);
+		expect(written[0]?.content).toContain("DEV_TOKEN=declared-secret");
+		expect(existsSync(written[0]?.path ?? "")).toBe(false);
+		const createCommand = stub.commands.find((entry) => entry.startsWith("podman create"));
+		expect(createCommand).toContain("--env-file");
+		expect(createCommand ?? "").not.toContain("declared-secret");
+		expect(createCommand ?? "").not.toMatch(/sh -c/);
+		// Attached before start so neither the first log lines nor the exit can be missed.
+		expect(attached.map((input) => input.args[0])).toEqual(["logs", "wait"]);
+		// The attached streams are the runner's, not extra `run` calls.
+		expect(order.some((entry) => entry.includes("logs"))).toBe(false);
+	});
+
+	it("releases the container it started when the engine refuses to start it", async () => {
+		const stub = createEngineStub({
+			failFor: (args) => args[0] === "start",
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("containerid9");
+				}
+				// The rollback finds this generation's network through its token label.
+				if (args[0] === "network" && args[1] === "ls") {
+					return ok(createInput.networkName);
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		await expect(runner.launch(launchRequest(), NO_EVENTS)).rejects.toThrow("starting the preview container");
+		const keys = stub.commands.join(" | ");
+		// Rollback is bounded to this generation's objects, by ownership token.
+		expect(keys).toContain(`--filter label=${PREVIEW_LABEL_TOKEN}=${OWNERSHIP_TOKEN}`);
+		expect(keys).toContain(`network remove ${createInput.networkName}`);
+	});
+
+	it("ends the generation when the container process exits", async () => {
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("containerid123");
+				}
+				if (args[0] === "inspect") {
+					return ok("exited|1|false|");
+				}
+				return null;
+			},
+		});
+		const waitStreams: PreviewAttachedInput[] = [];
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: (input) => {
+				if (input.args[0] === "wait") {
+					waitStreams.push(input);
+				}
+			},
+		});
+		let exitReason: string | null = null;
+		const handle = await runner.launch(launchRequest(), {
+			onLog: () => undefined,
+			onExit: (event) => {
+				exitReason = event.reason;
+			},
+			signal: new AbortController().signal,
+		});
+		expect(exitReason).toBeNull();
+		// The engine reports the wait as ended: the container process is gone.
+		waitStreams[0]?.onClose(1);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(exitReason).toBe("exited with code 1");
+		expect(handle.generationId).toBe(GENERATION_ID);
+	});
+
+	it("reports an oom kill as the reason when the engine says so", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "inspect" ? ok("killed|-1|true|") : args[0] === "create" ? ok("cid") : null),
+		});
+		const waitStreams: PreviewAttachedInput[] = [];
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: (input) => {
+				if (input.args[0] === "wait") {
+					waitStreams.push(input);
+				}
+			},
+		});
+		let exitReason: string | null = null;
+		await runner.launch(launchRequest(), {
+			onLog: () => {},
+			onExit: (event) => {
+				exitReason = event.reason;
+			},
+			signal: new AbortController().signal,
+		});
+		waitStreams[0]?.onClose(137);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(exitReason).toContain("memory limit");
+	});
+
+	it("releases only objects this feature named, and says so when the engine refuses", async () => {
+		const stub = createEngineStub({
+			failFor: (args) => args[0] === "stop",
+			responses: (args) =>
+				args[0] === "ps" ? ok("c1|kanban-preview-a1b2c3d4e5f6-aaaaa11111-b3c4d5e6f7a8|running") : null,
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const result = await runner.release({
+			generationId: GENERATION_ID,
+			ownershipToken: OWNERSHIP_TOKEN,
+			backendId: "containerid123",
+			containerName: createInput.containerName,
+			networkName: createInput.networkName,
+			image: "node:22-slim",
+			internalPort: 5174,
+			startedAt: 1,
+		});
+		expect(result.released).toBe(false);
+		expect(result.reason).toContain("stopping preview container");
+		const keys = stub.commands.join(" | ");
+		expect(keys).toContain("stop --time");
+		expect(keys).not.toContain("someones-else");
+	});
+
+	it("ignores a labelled container it never named", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "ps" ? ok("c9|someone-elses-container|running") : null),
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const result = await runner.release({
+			generationId: GENERATION_ID,
+			ownershipToken: OWNERSHIP_TOKEN,
+			backendId: "containerid123",
+			containerName: createInput.containerName,
+			networkName: createInput.networkName,
+			image: "node:22-slim",
+			internalPort: 5174,
+			startedAt: 1,
+		});
+		expect(result.released).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
+		expect(stub.commands.some((entry) => entry.includes("stop"))).toBe(false);
+	});
+
+	it("reconciles a leftover generation without ever starting anything", async () => {
+		const stub = createEngineStub({
+			responses: (args) =>
+				args[0] === "version"
+					? ok("1.19.6")
+					: args[0] === "ps"
+						? ok("c1|kanban-preview-a1b2c3d4e5f6-aaaaa11111-deadbeefdead|exited")
+						: null,
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const [outcome] = await runner.reconcileOrphans([
+			{
+				ownershipId: `${WORKSPACE_ID}:${TASK_ID}`,
+				workspaceId: WORKSPACE_ID,
+				workspacePath: "/repo/alpha",
+				taskId: TASK_ID,
+				generationId: GENERATION_ID,
+				ownershipToken: OWNERSHIP_TOKEN,
+				runnerId: "container",
+				backendId: "c1",
+				containerName: "kanban-preview-a1b2c3d4e5f6-aaaaa11111-deadbeefdead",
+				networkName: createInput.networkName,
+				image: "node:22-slim",
+				internalPort: 5174,
+				worktreePath: WORKTREE_PATH,
+				phase: "live",
+				startedAt: 1,
+				updatedAt: 1,
+			},
+		]);
+		expect(outcome?.action).toBe("released");
+		expect(stub.commands.some((entry) => entry.includes(" rm --force c1"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes(" start "))).toBe(false);
+		expect(stub.commands.some((entry) => entry.includes(" run "))).toBe(false);
+	});
+
+	it("blocks reconciliation when the record cannot prove ownership", async () => {
+		const stub = createEngineStub({ responses: (args) => (args[0] === "version" ? ok("1.19.6") : null) });
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+		});
+		const [outcome] = await runner.reconcileOrphans([
+			{
+				ownershipId: `${WORKSPACE_ID}:${TASK_ID}`,
+				workspaceId: WORKSPACE_ID,
+				workspacePath: "/repo/alpha",
+				taskId: TASK_ID,
+				generationId: GENERATION_ID,
+				ownershipToken: "",
+				runnerId: "container",
+				backendId: "c1",
+				containerName: "kanban-preview-a-b-c",
+				networkName: createInput.networkName,
+				image: "node:22-slim",
+				internalPort: 5174,
+				worktreePath: WORKTREE_PATH,
+				phase: "live",
+				startedAt: 1,
+				updatedAt: 1,
+			},
+		]);
+		expect(outcome?.action).toBe("blocked");
+		expect(outcome?.detail).toContain("token");
+		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
+	});
+});

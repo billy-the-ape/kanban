@@ -1,7 +1,7 @@
 // Persists Kanban-owned runtime preferences on disk.
 // This module should store Kanban settings such as selected agents,
 // shortcuts, and prompt templates, not SDK-owned Cline secrets or OAuth data.
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "../core/agent-catalog";
@@ -11,6 +11,8 @@ import type {
 	RuntimeContextBudgetSave,
 	RuntimeGitDeliveryPolicy,
 	RuntimeGitDeliveryPolicySave,
+	RuntimePreviewProfile,
+	RuntimePreviewProfileSave,
 	RuntimeProjectShortcut,
 	RuntimeReviewPolicy,
 	RuntimeReviewPolicySave,
@@ -21,6 +23,7 @@ import type {
 } from "../core/api-contract";
 import { runtimeAgentIdSchema } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
+import { mergePreviewProfileSave, normalizePreviewProfile } from "../preview/preview-profile";
 import { PR_CI_HANDOFF_GUIDANCE } from "../prompts/pr-ci-handoff";
 import { detectInstalledCommands } from "../terminal/agent-registry";
 import { areRuntimeProjectShortcutsEqual } from "./shortcut-utils";
@@ -46,6 +49,12 @@ interface RuntimeGlobalConfigFileShape {
 
 interface RuntimeProjectConfigFileShape {
 	shortcuts?: RuntimeProjectShortcut[];
+	/**
+	 * ER-01: opt-in task preview profile. Absent means the feature is off, which
+	 * is every project that predates it; the stored shape is versioned so an
+	 * unrecognized schema version is reported rather than rewritten.
+	 */
+	preview?: RuntimePreviewProfile;
 }
 
 export interface RuntimeConfigState {
@@ -75,6 +84,11 @@ export interface RuntimeConfigState {
 	gitDeliveryPolicy?: RuntimeGitDeliveryPolicy;
 	/** B-9: global sequential task dispatch policy; absent means the queue is off (legacy browser auto-start). */
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicy;
+	/**
+	 * ER-01: project-scoped preview profile. Absent or null means absent, i.e. the
+	 * feature stays disabled for this project (every project that predates ER-01).
+	 */
+	previewProfile?: RuntimePreviewProfile | null;
 }
 
 export interface RuntimeConfigUpdateInput {
@@ -99,6 +113,8 @@ export interface RuntimeConfigUpdateInput {
 	gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
 	/** B-9: `null` clears all task dispatch settings; `undefined` leaves them untouched. */
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicySave | null;
+	/** ER-01: `null` removes the project preview profile entirely. */
+	previewProfile?: RuntimePreviewProfileSave | null;
 }
 
 const RUNTIME_HOME_PARENT_DIR = ".cline";
@@ -1020,6 +1036,41 @@ function areRuntimeTaskDispatchPoliciesEqual(
 	return JSON.stringify(normalizedLeft) === JSON.stringify(normalizedRight);
 }
 
+/**
+ * ER-01: merge a save-shape preview profile update. `null` removes the project
+ * profile (back to the absent, disabled default), `undefined` leaves it alone,
+ * and an object is normalized into the full stored shape. The preview module owns
+ * the merge so a save that validates and a save that persists cannot disagree.
+ */
+function mergePreviewProfileUpdates(
+	stored: RuntimePreviewProfile | null | undefined,
+	updates: RuntimePreviewProfileSave | null | undefined,
+): RuntimePreviewProfile | null | undefined {
+	if (updates === undefined) {
+		return stored;
+	}
+	return mergePreviewProfileSave(stored, updates);
+}
+
+/**
+ * ER-01: compare stored and next profiles. Both sides are normalized first, so a
+ * save that only restates the defaults (or reorders keys) is not a change.
+ */
+function areRuntimePreviewProfilesEqual(
+	left: RuntimePreviewProfile | null | undefined,
+	right: RuntimePreviewProfile | null | undefined,
+): boolean {
+	const normalizedLeft = left ? normalizePreviewProfile(left) : null;
+	const normalizedRight = right ? normalizePreviewProfile(right) : null;
+	if (!normalizedLeft && !normalizedRight) {
+		return true;
+	}
+	if (!normalizedLeft || !normalizedRight) {
+		return false;
+	}
+	return JSON.stringify(normalizedLeft) === JSON.stringify(normalizedRight);
+}
+
 function hasOwnKey<T extends object>(value: T | null, key: keyof T): boolean {
 	if (!value) {
 		return false;
@@ -1129,6 +1180,7 @@ function toRuntimeConfigState({
 		verification: normalizeVerificationConfig(globalConfig?.verification),
 		gitDeliveryPolicy: normalizeGitDeliveryPolicy(globalConfig?.gitDeliveryPolicy),
 		taskDispatchPolicy: normalizeTaskDispatchPolicy(globalConfig?.taskDispatchPolicy),
+		previewProfile: normalizePreviewProfile(projectConfig?.preview),
 	};
 }
 
@@ -1295,16 +1347,17 @@ async function writeRuntimeGlobalConfigFile(
 
 async function writeRuntimeProjectConfigFile(
 	configPath: string | null,
-	config: { shortcuts: RuntimeProjectShortcut[] },
+	config: { shortcuts: RuntimeProjectShortcut[]; previewProfile?: RuntimePreviewProfile | null },
 ): Promise<void> {
 	const normalizedShortcuts = normalizeShortcuts(config.shortcuts);
+	const previewProfile = config.previewProfile ?? null;
 	if (!configPath) {
 		if (normalizedShortcuts.length > 0) {
 			throw new Error("Cannot save project shortcuts without a selected project.");
 		}
 		return;
 	}
-	if (normalizedShortcuts.length === 0) {
+	if (normalizedShortcuts.length === 0 && !previewProfile) {
 		await rm(configPath, { force: true });
 		try {
 			await rm(dirname(configPath));
@@ -1313,15 +1366,13 @@ async function writeRuntimeProjectConfigFile(
 		}
 		return;
 	}
-	await lockedFileSystem.writeJsonFileAtomic(
-		configPath,
-		{
-			shortcuts: normalizedShortcuts,
-		} satisfies RuntimeProjectConfigFileShape,
-		{
-			lock: null,
-		},
-	);
+	const payload: RuntimeProjectConfigFileShape = { shortcuts: normalizedShortcuts };
+	if (previewProfile) {
+		payload.preview = previewProfile;
+	}
+	await lockedFileSystem.writeJsonFileAtomic(configPath, payload, {
+		lock: null,
+	});
 }
 
 interface RuntimeConfigFiles {
@@ -1377,6 +1428,7 @@ function createRuntimeConfigStateFromValues(input: {
 	verification?: RuntimeVerificationConfigSave | null;
 	gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicySave | null;
+	previewProfile?: RuntimePreviewProfile | null;
 }): RuntimeConfigState {
 	return {
 		globalConfigPath: input.globalConfigPath,
@@ -1404,6 +1456,7 @@ function createRuntimeConfigStateFromValues(input: {
 		verification: normalizeVerificationConfig(input.verification),
 		gitDeliveryPolicy: normalizeGitDeliveryPolicy(input.gitDeliveryPolicy),
 		taskDispatchPolicy: normalizeTaskDispatchPolicy(input.taskDispatchPolicy),
+		previewProfile: input.previewProfile ?? null,
 	};
 }
 
@@ -1425,6 +1478,50 @@ export async function readGlobalRuntimeContextBudget(): Promise<RuntimeContextBu
 export async function readGlobalRuntimeReviewPolicy(): Promise<RuntimeReviewPolicy | undefined> {
 	const globalConfig = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
 	return normalizeReviewPolicy(globalConfig?.reviewPolicy);
+}
+
+interface ProjectPreviewProfileCacheEntry {
+	configPath: string;
+	mtimeMs: number;
+	size: number;
+	profile: RuntimePreviewProfile | null;
+}
+
+let projectPreviewProfileCache: ProjectPreviewProfileCacheEntry | null = null;
+
+/**
+ * ER-01: read only this project's preview profile, without the agent
+ * auto-selection side effects of loadRuntimeConfig, so a preview status poll is
+ * safe on a hot path.
+ *
+ * The parsed profile is cached by the config file's path, mtime, and size: while
+ * the file is unchanged the read performs no filesystem work and returns the
+ * same object, which is what keeps repeated status reads allocation-free.
+ */
+export async function readProjectRuntimePreviewProfile(cwd: string): Promise<RuntimePreviewProfile | null> {
+	const configPath = getRuntimeProjectConfigPath(cwd);
+	const info = await stat(configPath).catch(() => null);
+	if (projectPreviewProfileCache?.configPath === configPath) {
+		if (
+			info === null
+				? projectPreviewProfileCache.mtimeMs === -1
+				: info.mtimeMs === projectPreviewProfileCache.mtimeMs && info.size === projectPreviewProfileCache.size
+		) {
+			return projectPreviewProfileCache.profile;
+		}
+	}
+	let profile: RuntimePreviewProfile | null = null;
+	if (info) {
+		const parsed = await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(configPath);
+		profile = normalizePreviewProfile(parsed?.preview);
+	}
+	projectPreviewProfileCache = { configPath, mtimeMs: info?.mtimeMs ?? -1, size: info?.size ?? -1, profile };
+	return profile;
+}
+
+/** Test seam: drop the cached profile so the next read re-reads the file. */
+export function clearProjectPreviewProfileCache(): void {
+	projectPreviewProfileCache = null;
 }
 
 /**
@@ -1496,6 +1593,8 @@ export async function saveRuntimeConfig(
 		reviewPolicy?: RuntimeReviewPolicySave | null;
 		verification?: RuntimeVerificationConfigSave | null;
 		gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
+		/** ER-01: omission preserves the stored project preview profile as-is. */
+		previewProfile?: RuntimePreviewProfile | null;
 	},
 ): Promise<RuntimeConfigState> {
 	validateClineConcurrencyLimit(config.clineConcurrencyLimit);
@@ -1519,10 +1618,23 @@ export async function saveRuntimeConfig(
 			verification: config.verification,
 			gitDeliveryPolicy: config.gitDeliveryPolicy,
 		});
-		await writeRuntimeProjectConfigFile(projectConfigPath, { shortcuts: config.shortcuts });
+		const preservedPreviewProfile =
+			config.previewProfile === undefined
+				? normalizePreviewProfile(
+						projectConfigPath
+							? ((await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath))?.preview ??
+									undefined)
+							: undefined,
+					)
+				: config.previewProfile;
+		await writeRuntimeProjectConfigFile(projectConfigPath, {
+			shortcuts: config.shortcuts,
+			previewProfile: preservedPreviewProfile ?? null,
+		});
 		return createRuntimeConfigStateFromValues({
 			globalConfigPath,
 			projectConfigPath,
+			previewProfile: preservedPreviewProfile ?? null,
 			selectedAgentId: config.selectedAgentId,
 			selectedShortcutLabel: config.selectedShortcutLabel,
 			agentAutonomousModeEnabled: config.agentAutonomousModeEnabled,
@@ -1564,6 +1676,10 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			current.taskDispatchPolicy,
 			updates.taskDispatchPolicy,
 		);
+		const mergedPreviewProfile = mergePreviewProfileUpdates(current.previewProfile, updates.previewProfile);
+		if (projectConfigPath === null && updates.previewProfile !== undefined && updates.previewProfile !== null) {
+			throw new Error("Cannot save a project preview profile without a selected project.");
+		}
 		const nextConfig = {
 			selectedAgentId: updates.selectedAgentId ?? current.selectedAgentId,
 			selectedShortcutLabel:
@@ -1583,6 +1699,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			gitDeliveryPolicy: mergedGitDeliveryPolicy === undefined ? current.gitDeliveryPolicy : mergedGitDeliveryPolicy,
 			taskDispatchPolicy:
 				mergedTaskDispatchPolicy === undefined ? current.taskDispatchPolicy : mergedTaskDispatchPolicy,
+			previewProfile: mergedPreviewProfile ?? null,
 		};
 		validateTaskDispatchRequiresDelivery(updates, nextConfig);
 
@@ -1600,7 +1717,8 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			!areRuntimeReviewPoliciesEqual(nextConfig.reviewPolicy, current.reviewPolicy) ||
 			!areRuntimeVerificationConfigsEqual(nextConfig.verification, current.verification) ||
 			!areRuntimeGitDeliveryPoliciesEqual(nextConfig.gitDeliveryPolicy, current.gitDeliveryPolicy) ||
-			!areRuntimeTaskDispatchPoliciesEqual(nextConfig.taskDispatchPolicy, current.taskDispatchPolicy);
+			!areRuntimeTaskDispatchPoliciesEqual(nextConfig.taskDispatchPolicy, current.taskDispatchPolicy) ||
+			!areRuntimePreviewProfilesEqual(nextConfig.previewProfile, current.previewProfile);
 
 		if (!hasChanges) {
 			return current;
@@ -1623,6 +1741,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 		});
 		await writeRuntimeProjectConfigFile(projectConfigPath, {
 			shortcuts: nextConfig.shortcuts,
+			previewProfile: nextConfig.previewProfile ?? null,
 		});
 		return createRuntimeConfigStateFromValues({
 			globalConfigPath,
@@ -1641,6 +1760,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			verification: nextConfig.verification,
 			gitDeliveryPolicy: nextConfig.gitDeliveryPolicy,
 			taskDispatchPolicy: nextConfig.taskDispatchPolicy,
+			previewProfile: nextConfig.previewProfile ?? null,
 		});
 	});
 }
@@ -1740,6 +1860,9 @@ export async function updateGlobalRuntimeConfig(
 			return createRuntimeConfigStateFromValues({
 				globalConfigPath,
 				projectConfigPath: current.projectConfigPath,
+				// ER-01: the preview profile is project-scoped, so a global update
+				// carries it through unchanged and never writes the project file.
+				previewProfile: current.previewProfile ?? null,
 				selectedAgentId: nextConfig.selectedAgentId,
 				selectedShortcutLabel: nextConfig.selectedShortcutLabel,
 				agentAutonomousModeEnabled: nextConfig.agentAutonomousModeEnabled,

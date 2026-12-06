@@ -1,0 +1,770 @@
+// ER-01: the first Linux preview runner — a rootless container engine.
+//
+// Supported runner: `podman` (preferred, rootless by construction) or `docker`
+// (rootless dockerd / rootlesskit). The engine CLI is invoked directly with no
+// shell, and everything the container may see comes from the mount plan, so:
+//
+// * the host home directory, `~/.ssh`, cloud credentials, and the engine's own
+//   socket are never mounted;
+// * sibling task worktrees are unreachable — the only bind sources are paths
+//   inside this task's worktree, and Kanban is the only writer of those mounts;
+// * the container sits on its own `--internal` network with no published port,
+//   so it cannot open the Kanban control plane, and every preview on the host can
+//   bind the same internal port at the same time;
+// * privileged work (network create/remove, container create/remove) stays in
+//   this supervisor process: the container itself has all capabilities dropped,
+//   `no-new-privileges`, and a read-only root filesystem.
+//
+// In-worktree writes: the worktree is mounted read-only, so a dev server that
+// writes into its own source tree needs those paths declared as `writablePaths`
+// in the project profile (`.next`, `tmp`, `storage`, ...). They are granted
+// individually and only after the mount policy proves they resolve inside the
+// task worktree and contain no symlink out of it. An undeclared write fails with
+// `Read-only file system` in the preview log, which is the intended signal to
+// declare the path — never a fallback to a writable worktree root.
+import { spawn } from "node:child_process";
+import { constants, type FileHandle, mkdir, open, readdir, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+import {
+	buildContainerCreateCommand,
+	buildContainerFollowLogsCommand,
+	buildContainerInspectStateCommand,
+	buildContainerListByTokenCommand,
+	buildContainerLogsCommand,
+	buildContainerProbeCommand,
+	buildContainerRemoveCommand,
+	buildContainerStartCommand,
+	buildContainerStopCommand,
+	buildContainerWaitCommand,
+	buildEngineRootlessProbeCommand,
+	buildEngineVersionCommand,
+	buildNetworkCreateCommand,
+	buildNetworkListCommand,
+	buildNetworkRemoveCommand,
+	buildPreviewProbeUrl,
+	type PreviewContainerEngine,
+	type PreviewEngineCommand,
+	parseContainerStateLine,
+	parseIdNameStateLines,
+	parseNetworkNames,
+} from "./preview-container-argv";
+import type { PreviewOwnershipRecord } from "./preview-ownership";
+import { getPreviewStatePath } from "./preview-ownership";
+import {
+	PREVIEW_CONTAINER_PREFIX,
+	PREVIEW_NETWORK_PREFIX,
+	type PreviewAvailability,
+	type PreviewCommandResult,
+	type PreviewLaunchEvents,
+	type PreviewLaunchRequest,
+	type PreviewOrphanOutcome,
+	type PreviewProbeResult,
+	type PreviewReleaseResult,
+	type PreviewRunner,
+	type PreviewStartedHandle,
+} from "./preview-runner";
+
+const ENGINE_COMMAND_TIMEOUT_MS = 15_000;
+const ENGINE_PROBE_TIMEOUT_MS = 10_000;
+/** Dev servers get a real shutdown window before the engine escalates to SIGKILL. */
+const DEFAULT_STOP_GRACE_SECONDS = 10;
+const MAX_COMMAND_OUTPUT_BYTES = 512_000;
+/** An env file only lives between `create` and the engine reading it. */
+const STALE_ENV_FILE_MAX_AGE_MS = 15 * 60 * 1000;
+
+export interface PreviewAttachedInput {
+	command: string;
+	args: string[];
+	env: Record<string, string>;
+	signal: AbortSignal;
+	/** Fired per output line for `logs --follow`. */
+	onLine: (line: string) => void;
+	/** Fired once when the attached command ends (used by `wait`). */
+	onClose: (exitCode: number | null) => void;
+}
+
+/** Long-lived engine invocations (`logs --follow`, `wait`), killed by the signal. */
+export type PreviewAttachedRunner = (input: PreviewAttachedInput) => void;
+
+export interface PreviewEnvFileHandle {
+	path: string;
+	dispose: () => Promise<void>;
+}
+
+export type PreviewEnvFileWriter = (env: Record<string, string>, generationId: string) => Promise<PreviewEnvFileHandle>;
+
+export interface PreviewContainerRunnerOptions {
+	/** `auto` prefers rootless podman and falls back to docker. */
+	engine?: PreviewContainerEngine | "auto";
+	runCommand?: (input: {
+		command: string;
+		args: string[];
+		env: Record<string, string>;
+		timeoutMs: number;
+	}) => Promise<PreviewCommandResult>;
+	openAttached?: PreviewAttachedRunner;
+	writeEnvFile?: PreviewEnvFileWriter;
+	now?: () => number;
+	stopGraceSeconds?: number;
+	/** `uid:gid` the dev server runs as; defaults to the caller's. */
+	user?: string;
+}
+
+/** Minimal environment for the engine CLI itself (rootless config lives in HOME). */
+export function buildEngineCommandEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+	const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+	const builder: Record<string, string> = {
+		PATH: env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+		HOME: env.HOME ?? homedir(),
+	};
+	const runtimeDir = env.XDG_RUNTIME_DIR ?? (uid >= 0 ? `/run/user/${uid}` : undefined);
+	if (runtimeDir) {
+		builder.XDG_RUNTIME_DIR = runtimeDir;
+	}
+	if (env.XDG_CONFIG_HOME) {
+		builder.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
+	}
+	if (env.CONTAINER_HOST) {
+		builder.CONTAINER_HOST = env.CONTAINER_HOST;
+	}
+	if (env.DOCKER_HOST) {
+		builder.DOCKER_HOST = env.DOCKER_HOST;
+	}
+	return builder;
+}
+
+export async function runEngineCommand(input: {
+	command: string;
+	args: string[];
+	env: Record<string, string>;
+	timeoutMs: number;
+}): Promise<PreviewCommandResult> {
+	return await new Promise((resolve) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(input.command, input.args, {
+				env: input.env,
+				stdio: ["ignore", "pipe", "pipe"],
+				shell: false,
+				windowsHide: true,
+			});
+		} catch (error) {
+			resolve({
+				exitCode: null,
+				stdout: "",
+				stderr: "",
+				error: error instanceof Error ? error.message : String(error),
+				timedOut: false,
+			});
+			return;
+		}
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, input.timeoutMs);
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
+		child.stdout?.on("data", (chunk: string) => {
+			if (stdout.length < MAX_COMMAND_OUTPUT_BYTES) {
+				stdout += chunk;
+			}
+		});
+		child.stderr?.on("data", (chunk: string) => {
+			if (stderr.length < MAX_COMMAND_OUTPUT_BYTES) {
+				stderr += chunk;
+			}
+		});
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			resolve({ exitCode: null, stdout, stderr, error: error.message, timedOut: false });
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ exitCode: code, stdout, stderr, error: null, timedOut });
+		});
+	});
+}
+
+export function openEngineAttached(input: PreviewAttachedInput): void {
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = spawn(input.command, input.args, {
+			env: input.env,
+			stdio: ["ignore", "pipe", "pipe"],
+			shell: false,
+			windowsHide: true,
+		});
+	} catch (error) {
+		input.onLine(`kanban preview runner: ${error instanceof Error ? error.message : String(error)}`);
+		input.onClose(null);
+		return;
+	}
+	let buffer = "";
+	const emit = (chunk: string): void => {
+		buffer += chunk;
+		const lines = buffer.split("\n");
+		buffer = lines.pop() ?? "";
+		for (const line of lines) {
+			if (line.trim().length > 0) {
+				input.onLine(line);
+			}
+		}
+	};
+	child.stdout?.setEncoding("utf8");
+	child.stderr?.setEncoding("utf8");
+	child.stdout?.on("data", (chunk: string) => emit(chunk));
+	child.stderr?.on("data", (chunk: string) => emit(chunk));
+	child.on("error", (error) => {
+		input.onLine(`kanban preview runner: ${error.message}`);
+	});
+	child.on("close", (code) => {
+		if (buffer.trim().length > 0) {
+			input.onLine(buffer.trim());
+		}
+		input.onClose(code);
+	});
+	const kill = (): void => {
+		child.kill("SIGKILL");
+	};
+	if (input.signal.aborted) {
+		kill();
+		return;
+	}
+	input.signal.addEventListener("abort", kill, { once: true });
+}
+
+function quoteEnvValue(value: string): string {
+	// The engine's env-file parser takes `KEY=VALUE` literally; the only thing to
+	// keep out is a newline, which would inject an extra variable.
+	return value.replace(/[\r\n]+/g, " ");
+}
+
+export function buildPreviewEnvFileContent(env: Record<string, string>): string {
+	return `${Object.entries(env)
+		.map(([key, value]) => `${key}=${quoteEnvValue(value)}`)
+		.join("\n")}\n`;
+}
+
+/**
+ * Resolved secrets must not appear in argv (`ps` and engine inspect both show
+ * it), so they are written to a private file the engine reads during `create`
+ * and Kanban deletes as soon as the container exists.
+ */
+export async function writePreviewEnvFile(
+	env: Record<string, string>,
+	generationId: string,
+): Promise<PreviewEnvFileHandle> {
+	const dir = join(getPreviewStatePath(), "env");
+	const path = join(dir, `${generationId}.env`);
+	// The state directory does not exist until the first launch ever, and `open`
+	// with O_CREAT does not create parents: without this the first preview on a
+	// fresh install fails before the engine is asked for anything.
+	await mkdir(dir, { recursive: true, mode: 0o700 });
+	const handle: FileHandle = await open(path, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY, 0o600);
+	await handle.writeFile(buildPreviewEnvFileContent(env), "utf8");
+	await handle.close();
+	return {
+		path,
+		dispose: async () => {
+			await rm(path, { force: true });
+		},
+	};
+}
+
+function singleLine(stdout: string): string {
+	return stdout.split("\n")[0]?.trim() ?? "";
+}
+
+function commandFailure(result: PreviewCommandResult, action: string): string {
+	const detail = result.stderr.trim() || result.stdout.trim() || result.error || `exit code ${result.exitCode}`;
+	return `${action} failed: ${detail}`;
+}
+
+function isNotFoundFailure(result: PreviewCommandResult): boolean {
+	const text = `${result.stderr} ${result.stdout}`.toLowerCase();
+	return (
+		text.includes("no such") ||
+		text.includes("not found") ||
+		text.includes("does not exist") ||
+		result.exitCode === 125
+	);
+}
+
+export class PreviewContainerRunner implements PreviewRunner {
+	readonly id = "container";
+	readonly displayName = "Linux rootless container runner";
+
+	private readonly engineChoice: PreviewContainerEngine | "auto";
+	private readonly runCommand: NonNullable<PreviewContainerRunnerOptions["runCommand"]>;
+	private readonly openAttached: PreviewAttachedRunner;
+	private readonly writeEnvFile: PreviewEnvFileWriter;
+	private readonly now: () => number;
+	private readonly stopGraceSeconds: number;
+	private readonly user: string;
+	private resolvedEngine: PreviewContainerEngine | null;
+
+	constructor(options: PreviewContainerRunnerOptions = {}) {
+		this.engineChoice = options.engine ?? "auto";
+		this.runCommand = options.runCommand ?? runEngineCommand;
+		this.openAttached = options.openAttached ?? openEngineAttached;
+		this.writeEnvFile = options.writeEnvFile ?? writePreviewEnvFile;
+		this.now = options.now ?? (() => Date.now());
+		this.stopGraceSeconds = options.stopGraceSeconds ?? DEFAULT_STOP_GRACE_SECONDS;
+		this.user =
+			options.user ??
+			(typeof process.getuid === "function" && typeof process.getgid === "function"
+				? `${process.getuid()}:${process.getgid()}`
+				: "1000:1000");
+		this.resolvedEngine = options.engine && options.engine !== "auto" ? options.engine : null;
+	}
+
+	get engine(): PreviewContainerEngine | null {
+		return this.resolvedEngine;
+	}
+
+	private get env(): Record<string, string> {
+		return buildEngineCommandEnv();
+	}
+
+	private requireEngine(): PreviewContainerEngine {
+		if (!this.resolvedEngine) {
+			throw new Error("No container engine has been probed yet; check preview availability first.");
+		}
+		return this.resolvedEngine;
+	}
+
+	private async probeEngine(engine: PreviewContainerEngine): Promise<PreviewAvailability> {
+		const version = await this.runCommand({
+			...buildEngineVersionCommand(engine),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+		});
+		if (version.error !== null || version.exitCode !== 0) {
+			return {
+				ok: false,
+				reason: version.stderr.trim() || version.error || `${engine} is not usable`,
+				engineVersion: null,
+			};
+		}
+		const engineVersion = singleLine(version.stdout);
+		const rootless = await this.runCommand({
+			...buildEngineRootlessProbeCommand(engine),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+		});
+		const rootlessValue = singleLine(rootless.stdout).toLowerCase();
+		if (rootlessValue === "true") {
+			return { ok: true, reason: null, engineVersion };
+		}
+		return {
+			ok: true,
+			reason:
+				rootless.error !== null || rootless.exitCode !== 0
+					? `${engine} answered but could not confirm a rootless engine.`
+					: `${engine} answered but did not report a rootless engine; the documented pilot runs rootless.`,
+			engineVersion,
+		};
+	}
+
+	async inspectAvailability(): Promise<PreviewAvailability> {
+		if (this.resolvedEngine) {
+			return await this.probeEngine(this.resolvedEngine);
+		}
+		const candidates: PreviewContainerEngine[] =
+			this.engineChoice === "auto" ? ["podman", "docker"] : [this.engineChoice];
+		const failures: string[] = [];
+		for (const candidate of candidates) {
+			const availability = await this.probeEngine(candidate);
+			if (availability.ok) {
+				this.resolvedEngine = candidate;
+				return availability;
+			}
+			failures.push(`${candidate}: ${availability.reason ?? "unavailable"}`);
+		}
+		return {
+			ok: false,
+			reason: `No usable container engine (${failures.join("; ")}). Preview launch is unavailable on this host.`,
+		};
+	}
+
+	async launch(request: PreviewLaunchRequest, events: PreviewLaunchEvents): Promise<PreviewStartedHandle> {
+		const engine = this.requireEngine();
+		const labels = {
+			workspaceId: request.scope.workspaceId,
+			taskId: request.scope.taskId,
+			generationId: request.generationId,
+			ownershipToken: request.ownershipToken,
+		};
+		const directory =
+			request.profile.directory === "."
+				? request.containerWorktreeRoot
+				: `${request.containerWorktreeRoot}/${request.profile.directory}`;
+		const containerHome = "/home/preview";
+
+		const network = await this.runCommand({
+			...buildNetworkCreateCommand(engine, request.networkName, labels),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+		});
+		if (network.error !== null || network.exitCode !== 0) {
+			throw new Error(commandFailure(network, `creating private network ${request.networkName}`));
+		}
+
+		let envFile: PreviewEnvFileHandle;
+		try {
+			envFile = await this.writeEnvFile(request.env, request.generationId);
+		} catch (error) {
+			await this.runCommand({
+				...buildNetworkRemoveCommand(engine, request.networkName),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			throw error;
+		}
+
+		let containerId = "";
+		try {
+			const created = await this.runCommand({
+				...buildContainerCreateCommand(engine, {
+					containerName: request.containerName,
+					networkName: request.networkName,
+					image: request.image,
+					labels,
+					mounts: request.mounts,
+					envFile: envFile.path,
+					workdir: directory,
+					containerHome,
+					internalPort: request.internalPort,
+					limits: request.limits,
+					stopGraceSeconds: this.stopGraceSeconds,
+					user: this.user,
+					useUserNamespace: engine === "podman",
+					command: request.profile.command,
+					args: request.profile.args,
+				}),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (created.error !== null || created.exitCode !== 0) {
+				throw new Error(commandFailure(created, "creating the preview container"));
+			}
+			containerId = singleLine(created.stdout);
+			if (containerId.length === 0) {
+				throw new Error("The engine created no container to track.");
+			}
+		} finally {
+			await envFile.dispose().catch(() => undefined);
+		}
+
+		// Attached before `start` so the first lines of output are never missed.
+		this.attachLogs(engine, containerId, events);
+		this.attachExitWaiter(engine, containerId, request, events);
+
+		const started = await this.runCommand({
+			...buildContainerStartCommand(engine, containerId),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+		});
+		const handle: PreviewStartedHandle = {
+			generationId: request.generationId,
+			ownershipToken: request.ownershipToken,
+			backendId: containerId,
+			containerName: request.containerName,
+			networkName: request.networkName,
+			image: request.image,
+			internalPort: request.internalPort,
+			startedAt: this.now(),
+		};
+		if (started.error !== null || started.exitCode !== 0) {
+			await this.release(handle);
+			throw new Error(commandFailure(started, "starting the preview container"));
+		}
+		return handle;
+	}
+
+	private attachLogs(engine: PreviewContainerEngine, containerId: string, events: PreviewLaunchEvents): void {
+		this.openAttached({
+			...this.attachCommandParts(buildContainerFollowLogsCommand(engine, containerId)),
+			signal: events.signal,
+			onLine: (line) => {
+				if (!events.signal.aborted) {
+					events.onLog(line);
+				}
+			},
+			onClose: () => {
+				// `wait` reports the process ending, not the log stream.
+			},
+		});
+	}
+
+	private attachExitWaiter(
+		engine: PreviewContainerEngine,
+		containerId: string,
+		request: PreviewLaunchRequest,
+		events: PreviewLaunchEvents,
+	): void {
+		this.openAttached({
+			...this.attachCommandParts(buildContainerWaitCommand(engine, containerId)),
+			signal: events.signal,
+			onLine: () => {
+				// The wait command carries no useful output.
+			},
+			onClose: () => {
+				if (events.signal.aborted) {
+					return;
+				}
+				void (async () => {
+					const state = await this.runCommand({
+						...buildContainerInspectStateCommand(engine, containerId),
+						env: this.env,
+						timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+					});
+					const parsed = parseContainerStateLine(state.stdout);
+					events.onExit({
+						generationId: request.generationId,
+						reason: parsed.oomKilled
+							? "was killed for exceeding its memory limit"
+							: (parsed.engineError ?? `exited with code ${parsed.exitCode ?? "unknown"}`),
+						exitCode: parsed.exitCode,
+					});
+				})().catch(() => undefined);
+			},
+		});
+	}
+
+	private attachCommandParts(cmd: PreviewEngineCommand): {
+		command: string;
+		args: string[];
+		env: Record<string, string>;
+	} {
+		return { command: cmd.command, args: cmd.args, env: this.env };
+	}
+
+	/**
+	 * Readiness is an HTTP request made *inside* the private network: the host is
+	 * deliberately unable to reach the internal port.
+	 */
+	async probe(handle: PreviewStartedHandle, path: string): Promise<PreviewProbeResult> {
+		const engine = this.requireEngine();
+		const result = await this.runCommand({
+			...buildContainerProbeCommand(engine, handle.backendId, buildPreviewProbeUrl(handle.internalPort, path)),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		if (result.error !== null) {
+			return { ok: false, status: null, error: result.error };
+		}
+		const status = Number.parseInt(singleLine(result.stdout), 10);
+		if (result.exitCode === 0 && Number.isFinite(status)) {
+			// Any HTTP response means the dev server is listening. A 500 from a
+			// half-started app is still "listening" for ER-01; ER-03 shows the page.
+			return { ok: true, status, error: null };
+		}
+		return { ok: false, status: null, error: result.stderr.trim() || "no HTTP response yet" };
+	}
+
+	async readLogs(handle: PreviewStartedHandle, limitLines: number): Promise<{ lines: string[]; truncated: boolean }> {
+		const engine = this.requireEngine();
+		const result = await this.runCommand({
+			...buildContainerLogsCommand(engine, handle.backendId, limitLines),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		if (result.error !== null) {
+			return { lines: [`kanban preview runner: ${result.error}`], truncated: false };
+		}
+		const all = result.stdout.split("\n").filter((line) => line.trim().length > 0);
+		const truncated = all.length > limitLines;
+		return { lines: truncated ? all.slice(all.length - limitLines) : all, truncated };
+	}
+
+	/**
+	 * Release exactly what this generation owns: the engine objects are found by
+	 * their ownership label, never by the ids in memory alone, and a network is
+	 * only removed when this feature named it.
+	 */
+	async release(handle: PreviewStartedHandle): Promise<PreviewReleaseResult> {
+		const engine = this.requireEngine();
+		const containers = await this.runCommand({
+			...buildContainerListByTokenCommand(engine, handle.ownershipToken),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		if (containers.error !== null || containers.exitCode !== 0) {
+			if (isNotFoundFailure(containers)) {
+				return await this.releaseNetworks(engine, handle);
+			}
+			return { released: false, reason: commandFailure(containers, "listing preview containers") };
+		}
+		for (const entry of this.filterOwnedContainers(parseIdNameStateLines(containers.stdout))) {
+			const stopped = await this.runCommand({
+				...buildContainerStopCommand(engine, entry.id, this.stopGraceSeconds),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if ((stopped.error === null && stopped.exitCode === 0) || isNotFoundFailure(stopped)) {
+				continue;
+			}
+			return {
+				released: false,
+				reason: commandFailure(stopped, `stopping preview container ${entry.name || entry.id}`),
+			};
+		}
+		return await this.releaseNetworks(engine, handle);
+	}
+
+	private filterOwnedContainers(
+		entries: ReadonlyArray<{ id: string; name: string; state: string }>,
+	): Array<{ id: string; name: string; state: string }> {
+		// Never touch a container this feature did not name, even if it carries our
+		// label: a copied label proves nothing about ownership.
+		return entries.filter((entry) => entry.name.startsWith(PREVIEW_CONTAINER_PREFIX));
+	}
+
+	private async releaseNetworks(
+		engine: PreviewContainerEngine,
+		handle: PreviewStartedHandle,
+	): Promise<PreviewReleaseResult> {
+		const listed = await this.runCommand({
+			...buildNetworkListCommand(engine, handle.ownershipToken),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		if (listed.error !== null || listed.exitCode !== 0) {
+			if (isNotFoundFailure(listed)) {
+				return { released: true, reason: null };
+			}
+			return { released: false, reason: commandFailure(listed, "listing preview networks") };
+		}
+		for (const name of parseNetworkNames(listed.stdout)) {
+			if (!name.startsWith(PREVIEW_NETWORK_PREFIX)) {
+				continue;
+			}
+			const removed = await this.runCommand({
+				...buildNetworkRemoveCommand(engine, name),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+				return { released: false, reason: commandFailure(removed, `removing preview network ${name}`) };
+			}
+		}
+		return { released: true, reason: null };
+	}
+
+	async reconcileOrphans(records: readonly PreviewOwnershipRecord[]): Promise<PreviewOrphanOutcome[]> {
+		const outcomes: PreviewOrphanOutcome[] = [];
+		for (const record of records) {
+			if (record.ownershipToken.length < 8) {
+				outcomes.push({
+					ownershipId: record.ownershipId,
+					action: "blocked",
+					detail: "the ownership record carries no usable ownership token, so nothing can be proven owned.",
+				});
+				continue;
+			}
+			const availability = await this.inspectAvailability();
+			if (!availability.ok) {
+				outcomes.push({
+					ownershipId: record.ownershipId,
+					action: "blocked",
+					detail: availability.reason ?? "the container engine is unavailable",
+				});
+				continue;
+			}
+			const engine = this.requireEngine();
+			const listed = await this.runCommand({
+				...buildContainerListByTokenCommand(engine, record.ownershipToken),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+			});
+			if (listed.error !== null || listed.exitCode !== 0) {
+				outcomes.push({
+					ownershipId: record.ownershipId,
+					action: "blocked",
+					detail: commandFailure(listed, "listing orphan preview containers"),
+				});
+				continue;
+			}
+			const found = this.filterOwnedContainers(parseIdNameStateLines(listed.stdout));
+			let blocked: string | null = null;
+			for (const entry of found) {
+				const removed = await this.runCommand({
+					...buildContainerRemoveCommand(engine, entry.id),
+					env: this.env,
+					timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+				});
+				if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+					blocked = commandFailure(removed, `removing orphan preview container ${entry.name || entry.id}`);
+					break;
+				}
+			}
+			const networks = await this.runCommand({
+				...buildNetworkListCommand(engine, record.ownershipToken),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+			});
+			if (networks.error === null && networks.exitCode === 0) {
+				for (const name of parseNetworkNames(networks.stdout)) {
+					if (!name.startsWith(PREVIEW_NETWORK_PREFIX)) {
+						continue;
+					}
+					const removed = await this.runCommand({
+						...buildNetworkRemoveCommand(engine, name),
+						env: this.env,
+						timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+					});
+					if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+						blocked = blocked ?? commandFailure(removed, `removing orphan preview network ${name}`);
+					}
+				}
+			}
+			if (blocked) {
+				outcomes.push({ ownershipId: record.ownershipId, action: "blocked", detail: blocked });
+				continue;
+			}
+			outcomes.push({
+				ownershipId: record.ownershipId,
+				action: found.length > 0 ? "released" : "absent",
+				detail:
+					found.length > 0
+						? `released ${found.length} leftover container(s) and their private network`
+						: "no leftover engine object carries this generation's ownership label",
+			});
+		}
+		return outcomes;
+	}
+}
+
+export function createPreviewContainerRunner(options: PreviewContainerRunnerOptions = {}): PreviewContainerRunner {
+	return new PreviewContainerRunner(options);
+}
+
+/**
+ * A resolved-secret env file only exists between `create` and the engine reading
+ * it, so anything older than a launch is the residue of a process that died
+ * mid-launch. Startup removes those; nothing reads them afterwards.
+ */
+export async function cleanupStalePreviewEnvFiles(
+	now = Date.now(),
+	maxAgeMs = STALE_ENV_FILE_MAX_AGE_MS,
+): Promise<number> {
+	const dir = join(getPreviewStatePath(), "env");
+	const names = await readdir(dir).catch(() => [] as string[]);
+	let removed = 0;
+	for (const name of names.filter((entry) => entry.endsWith(".env"))) {
+		const path = join(dir, name);
+		const info = await stat(path).catch(() => null);
+		if (!info || now - info.mtimeMs < maxAgeMs) {
+			continue;
+		}
+		await rm(path, { force: true }).catch(() => undefined);
+		removed += 1;
+	}
+	return removed;
+}

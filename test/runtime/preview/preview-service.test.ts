@@ -1,0 +1,560 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type {
+	RuntimeBoardData,
+	RuntimePreviewProfile,
+	RuntimePreviewTaskOverride,
+} from "../../../src/core/api-contract";
+import { PREVIEW_MIN_READINESS_TIMEOUT_MS } from "../../../src/core/api-contract";
+import { listPreviewOwnershipRecords, readPreviewOwnershipState } from "../../../src/preview/preview-ownership";
+import { getDefaultPreviewProfile } from "../../../src/preview/preview-profile";
+import type { PreviewSecretResolver, PreviewWorktreeContext } from "../../../src/preview/preview-service";
+import {
+	buildPreviewContainerName,
+	findCardEligibility,
+	TaskPreviewService,
+} from "../../../src/preview/preview-service";
+import { LoopbackFixturePreviewRunner, writeFixtureWorktreeContent } from "../../utilities/preview-fake-runner";
+
+const WORKSPACE_ID = "ws-alpha";
+const WORKSPACE_PATH = "/repo/alpha";
+
+interface Harness {
+	service: TaskPreviewService;
+	runner: LoopbackFixturePreviewRunner;
+	stateDir: string;
+	worktrees: Map<string, string>;
+	profile: RuntimePreviewProfile;
+	ensureWorktree(taskId: string): Promise<string>;
+	setProfile(profile: RuntimePreviewProfile | null): void;
+	setOverride(override: RuntimePreviewTaskOverride | null): void;
+	setWorktree(taskId: string, context: PreviewWorktreeContext): void;
+	setBoard(board: RuntimeBoardData | null): void;
+	releaseBlocked(): void;
+}
+
+type BoardColumnId = "backlog" | "in_progress" | "review" | "done" | "trash";
+
+function boardWith(taskIds: string[] | string, columnId: BoardColumnId): RuntimeBoardData {
+	const ids = Array.isArray(taskIds) ? taskIds : [taskIds];
+	const columns: BoardColumnId[] = ["backlog", "in_progress", "review", "done", "trash"];
+	return {
+		columns: columns.map((id) => ({
+			id,
+			title: id,
+			cards:
+				id === columnId
+					? ids.map((taskId) => ({
+							id: taskId,
+							title: taskId,
+							prompt: "p",
+							baseRef: "main",
+							startInPlanMode: false,
+							createdAt: 1,
+							updatedAt: 1,
+						}))
+					: [],
+		})),
+		dependencies: [],
+	};
+}
+
+async function createHarness(): Promise<Harness> {
+	const stateDir = await mkdtemp(join(tmpdir(), "kanban-preview-state-"));
+	const repoRoot = await mkdtemp(join(tmpdir(), "kanban-preview-repo-"));
+	const runner = new LoopbackFixturePreviewRunner();
+	const worktrees = new Map<string, string>();
+	const worktreeStates = new Map<string, PreviewWorktreeContext>();
+	let profile: RuntimePreviewProfile | null = {
+		...getDefaultPreviewProfile(),
+		enabled: true,
+		command: "node",
+		args: ["server.mjs"],
+		image: "node:22-slim",
+		applicationPort: 4173,
+	};
+	let override: RuntimePreviewTaskOverride | null = null;
+	let board: RuntimeBoardData | null = boardWith("t1", "in_progress");
+
+	const ensureWorktree = async (taskId: string): Promise<string> => {
+		const existing = worktrees.get(taskId);
+		if (existing) {
+			return existing;
+		}
+		const path = join(repoRoot, "worktrees", taskId);
+		await mkdir(path, { recursive: true });
+		worktrees.set(taskId, path);
+		return path;
+	};
+
+	const service = new TaskPreviewService({
+		workspaceId: WORKSPACE_ID,
+		workspacePath: WORKSPACE_PATH,
+		getRunner: async () => runner,
+		getProjectProfile: async () => profile,
+		getTaskOverride: async () => override,
+		getSecretResolver: () => null,
+		readBoard: async () => board,
+		inspectWorktree: async (taskId) => {
+			const context = worktreeStates.get(taskId);
+			if (context) {
+				return context;
+			}
+			const path = await ensureWorktree(taskId);
+			return { path, exists: true, prepared: true };
+		},
+		probeIntervalMs: 5,
+		warn: () => undefined,
+	});
+
+	return {
+		service,
+		runner,
+		stateDir,
+		worktrees,
+		ensureWorktree: ensureWorktree,
+		get profile() {
+			return (profile ?? getDefaultPreviewProfile()) as RuntimePreviewProfile;
+		},
+		setProfile(next) {
+			profile = next;
+		},
+		setOverride(next) {
+			override = next;
+		},
+		setWorktree(taskId, context) {
+			worktreeStates.set(taskId, context);
+		},
+		setBoard(next) {
+			board = next;
+		},
+		releaseBlocked() {
+			runner.options.releaseFails = true;
+		},
+	};
+}
+
+async function writeWorktreeBody(path: string, body: string): Promise<void> {
+	await writeFile(join(path, "PREVIEW_BODY.txt"), body, "utf8");
+}
+
+describe("TaskPreviewService lifecycle", () => {
+	let harness: Harness;
+
+	beforeEach(async () => {
+		process.env.KANBAN_PREVIEW_STATE_DIR = await mkdtemp(join(tmpdir(), "kanban-preview-ownership-"));
+		harness = await createHarness();
+	});
+
+	afterEach(async () => {
+		await harness.runner.dispose();
+		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		await rm(harness.stateDir, { recursive: true, force: true });
+	});
+
+	it("refuses to launch when no runner is configured (the feature stays off)", async () => {
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => null,
+			getProjectProfile: async () => harness.profile,
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: "/repo/alpha/.wt/t1", exists: true, prepared: true }),
+			probeIntervalMs: 5,
+		});
+		const status = await service.getStatus("t1");
+		expect(status.featureEnabled).toBe(false);
+		expect(status.state).toBe("absent");
+		const started = await service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("disabled");
+		expect(harness.runner.launchCount).toBe(0);
+	});
+
+	it("refuses a task without a prepared worktree and never prepares one itself", async () => {
+		harness.setWorktree("t1", { path: "/repo/alpha/.wt/t1", exists: false, prepared: false });
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("worktree");
+		expect(started.blockers.join(" ")).toContain("does not exist yet");
+		expect(harness.runner.launchCount).toBe(0);
+
+		harness.setWorktree("t1", { path: "/repo/alpha/.wt/t1", exists: true, prepared: false });
+		const unregistered = await harness.service.start("t1");
+		expect(unregistered.ok).toBe(false);
+		expect(unregistered.blockers.join(" ")).toContain("not registered");
+	});
+
+	it("refuses a card outside In Progress/In Review/Done", async () => {
+		harness.setBoard(boardWith("t1", "backlog"));
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.taskEligible).toBe(false);
+		expect(status.worktreePrepared).toBe(true);
+		expect(findCardEligibility(boardWith("t1", "review"), "t1")).toEqual({ eligible: true });
+		expect(findCardEligibility(boardWith("t1", "trash"), "t1")).toEqual({ eligible: false });
+		expect(findCardEligibility(boardWith("t1", "done"), "t1")).toEqual({ eligible: true });
+		expect(findCardEligibility(boardWith("other", "in_progress"), "t1")).toBeNull();
+	});
+
+	it("starts, becomes ready, and records ownership that no pid or port could provide", async () => {
+		const worktree = await harness.ensureWorktree("t1");
+		await writeWorktreeBody(worktree, "alpha body");
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(true);
+		expect(started.changed).toBe(true);
+		expect(started.state).toBe("ready");
+		expect(started.generationId).not.toBeNull();
+
+		const status = await harness.service.getStatus("t1");
+		expect(status).toMatchObject({ state: "ready", stage: "ready", applicationPort: 4173, worktreePrepared: true });
+		expect(status.readyAt).not.toBeNull();
+
+		const generationId = started.generationId ?? "";
+		expect(await harness.runner.readBody(generationId)).toBe("alpha body");
+
+		const ownershipId = `${WORKSPACE_ID}:t1`;
+		const stored = await readPreviewOwnershipState(ownershipId);
+		expect(stored.record).not.toBeNull();
+		expect(stored.record?.phase).toBe("live");
+		expect(stored.record?.generationId).toBe(generationId);
+		expect(stored.unreadable).toBe(false);
+		// The proof of ownership is the token, not an addressable pid/port.
+		expect(stored.record?.ownershipToken).toHaveLength(40);
+		expect(JSON.stringify(stored.record)).not.toContain("pid");
+
+		const launch = harness.runner.lastLaunchFor("t1");
+		expect(launch?.containerWorktreeRoot).toBe("/srv/preview");
+		expect(launch?.mounts.map((mount) => mount.access)).toEqual(["read"]);
+
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.state).toBe("stopped");
+		expect((await readPreviewOwnershipState(ownershipId)).record).toBeNull();
+		expect(harness.runner.releaseCount).toBe(1);
+	});
+
+	it("lets two tasks use the same internal application port and keeps their contents separate", async () => {
+		harness.setBoard(boardWith(["t1", "t2"], "in_progress"));
+		const first = await harness.service.start("t1");
+		const second = await harness.service.start("t2");
+		expect(first.generationId).not.toBe(second.generationId);
+		expect(first.state).toBe("ready");
+		expect(second.state).toBe("ready");
+		const firstGenerationId = first.generationId ?? "";
+		const secondGenerationId = second.generationId ?? "";
+		// Same configured port, different private network: the point of the runner.
+		expect(harness.runner.internalPortFor(firstGenerationId)).toBe(4173);
+		expect(harness.runner.internalPortFor(secondGenerationId)).toBe(4173);
+		const firstBody = await harness.runner.readBody(firstGenerationId);
+		const secondBody = await harness.runner.readBody(secondGenerationId);
+		// Separate contents: each generation only sees its own task worktree.
+		expect(firstBody).not.toBe(secondBody);
+		expect(firstBody).toContain("t1");
+		expect(secondBody).toContain("t2");
+
+		await harness.service.stop("t1");
+		expect((await harness.service.getStatus("t2")).state).toBe("ready");
+		expect(harness.runner.releaseCount).toBe(1);
+	});
+
+	it("a second Start is idempotent and never creates a second live generation", async () => {
+		const first = await harness.service.start("t1");
+		const second = await harness.service.start("t1");
+		expect(second.changed).toBe(false);
+		expect(second.generationId).toBe(first.generationId);
+		expect(harness.runner.launchCount).toBe(1);
+		expect(harness.runner.liveGenerationIds).toEqual([first.generationId]);
+		const stoppedTwice = await harness.service.stop("t1");
+		expect(stoppedTwice.state).toBe("stopped");
+		const stoppedAgain = await harness.service.stop("t1");
+		expect(stoppedAgain.changed).toBe(false);
+		expect(harness.runner.releaseCount).toBe(1);
+	});
+
+	it("a Stop during readiness cancels the launch and releases what it created", async () => {
+		harness.runner.options.launchDelayMs = 40;
+		const launching = harness.service.start("t1");
+		const stopped = await harness.service.stop("t1");
+		await launching;
+		expect(stopped.state).toBe("stopped");
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.state).toBe("stopped");
+		expect(status.failure).toBeNull();
+		expect(harness.runner.releaseCount).toBeGreaterThanOrEqual(1);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
+	it("a readiness timeout is a failed launch that releases its resources", async () => {
+		harness.runner.options.neverReady = true;
+		harness.setProfile({
+			...harness.profile,
+			// The profile validator's floor is the shortest timeout a launch may use.
+			readinessTimeoutMs: PREVIEW_MIN_READINESS_TIMEOUT_MS,
+		});
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("readiness");
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.state).toBe("failed");
+		expect(status.stage).toBe("failed");
+		expect(harness.runner.releaseCount).toBe(1);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+
+	it("a premature exit ends the generation, and a stale event from an older one is dropped", async () => {
+		const started = await harness.service.start("t1");
+		const generationId = started.generationId ?? "";
+		harness.runner.emitExit(generationId, "exited with code 1", 1);
+		const crashed = await harness.service.getStatus("t1", { refresh: true });
+		expect(crashed.state).toBe("failed");
+		expect(crashed.failure?.kind).toBe("exit");
+		expect(crashed.exitReason).toBe("exited with code 1");
+
+		const restarted = await harness.service.restart("t1");
+		expect(restarted.generationId).not.toBe(generationId);
+		expect(restarted.state).toBe("ready");
+		// A late event from the generation that has already ended must be ignored.
+		harness.runner.emitExit(generationId, "exited with code 1 (stale)", 1);
+		const afterStale = await harness.service.getStatus("t1", { refresh: true });
+		expect(afterStale.state).toBe("ready");
+		expect(afterStale.generationId).toBe(restarted.generationId);
+
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.state).toBe("stopped");
+	});
+
+	it("an explicit restart applies the saved profile as a new generation", async () => {
+		const first = await harness.service.start("t1");
+		harness.setProfile({ ...harness.profile, applicationPort: 4300 });
+		const statusWhileStale = await harness.service.getStatus("t1", { refresh: true });
+		expect(statusWhileStale.staleProfile).toBe(true);
+		expect(statusWhileStale.applicationPort).toBe(4173);
+
+		const restarted = await harness.service.restart("t1");
+		expect(restarted.state).toBe("ready");
+		expect(restarted.generationId).not.toBe(first.generationId);
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.applicationPort).toBe(4300);
+		expect(status.staleProfile).toBe(false);
+		expect(harness.runner.releaseCount).toBe(1);
+	});
+
+	it("reports a profile problem instead of launching a half-configured preview", async () => {
+		harness.setProfile({ ...harness.profile, command: "/bin/sh" });
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("configuration");
+		const status = await harness.service.getStatus("t1", { refresh: true });
+		expect(status.profileIssues.map((issue) => issue.field)).toContain("command");
+		expect(harness.runner.launchCount).toBe(0);
+	});
+
+	it("resolves a secret reference at launch, never returns it, and redacts it from logs", async () => {
+		const secret = "super-secret-token-value";
+		const resolver: PreviewSecretResolver = {
+			id: "test",
+			resolve: async (reference) => (reference === "dev/token" ? secret : null),
+		};
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => harness.runner,
+			getProjectProfile: async () => ({
+				...getDefaultPreviewProfile(),
+				enabled: true,
+				command: "node",
+				image: "node:22-slim",
+				env: [{ kind: "secret_ref", name: "DEV_TOKEN", secretRef: "dev/token" }],
+			}),
+			getTaskOverride: async () => null,
+			getSecretResolver: () => resolver,
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: await harness.ensureWorktree("t1"), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+		});
+		const started = await service.start("t1");
+		expect(started.ok).toBe(true);
+		const launch = harness.runner.lastLaunchFor("t1");
+		expect(launch?.env.DEV_TOKEN).toBe(secret);
+		// Runner-owned values are set last, and nothing of Kanban's environment is
+		// inherited: the launch environment is exactly what was declared.
+		expect(launch?.env.PATH).toBe("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+		expect(launch?.env.HOME).toBe("/home/preview");
+		expect(Object.keys(launch?.env ?? {}).filter((key) => !key.startsWith("KANBAN_") && key !== "DEV_TOKEN")).toEqual(
+			expect.arrayContaining(["PATH", "HOME", "PORT", "HOST"]),
+		);
+		harness.runner.emitLog(started.generationId ?? "", `booting with DEV_TOKEN=${secret} and Bearer ${secret}`);
+		const logs = service.getRecentLogs("t1");
+		expect(logs.lines.join("\n")).toContain("[redacted]");
+		expect(logs.lines.join("\n")).not.toContain(secret);
+		await service.stop("t1");
+	});
+
+	it("refuses a launch whose secret reference cannot be resolved", async () => {
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => harness.runner,
+			getProjectProfile: async () => ({
+				...getDefaultPreviewProfile(),
+				enabled: true,
+				command: "node",
+				image: "node:22-slim",
+				env: [{ kind: "secret_ref", name: "DEV_TOKEN", secretRef: "dev/missing" }],
+			}),
+			getTaskOverride: async () => null,
+			getSecretResolver: () => ({ id: "test", resolve: async () => null }),
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: await harness.ensureWorktree("t1"), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+		});
+		const started = await service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("secret");
+		expect(harness.runner.launchCount).toBe(0);
+	});
+
+	it("a cleanup that cannot prove its release is a blocker, not a silent success", async () => {
+		await harness.service.start("t1");
+		harness.releaseBlocked();
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.ok).toBe(false);
+		expect(stopped.failure?.kind).toBe("ownership");
+		const cleanup = await harness.service.stopForTaskCleanup("t1");
+		expect(cleanup.released).toBe(false);
+		expect(cleanup.reason).toContain("generation");
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).not.toBeNull();
+	});
+
+	it("releases an orphan from a previous process at cleanup and never relaunches it", async () => {
+		const ownershipId = `${WORKSPACE_ID}:t1`;
+		const { writePreviewOwnership } = await import("../../../src/preview/preview-ownership");
+		await writePreviewOwnership({
+			ownershipId,
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			taskId: "t1",
+			generationId: "gen-crashed",
+			ownershipToken: "tokenforgenerationabcdef0123456789",
+			runnerId: "loopback-fixture",
+			backendId: "container-from-before",
+			containerName: buildPreviewContainerName(WORKSPACE_ID, "t1", "gen-crashed"),
+			networkName: "kanban-preview-ws-alpha-t1-gen-crashed",
+			image: "node:22-slim",
+			internalPort: 4173,
+			worktreePath: "/repo/alpha/.wt/t1",
+			phase: "live",
+			startedAt: 1,
+			updatedAt: 1,
+		});
+		const cleanup = await harness.service.stopForTaskCleanup("t1");
+		expect(cleanup.released).toBe(true);
+		expect(harness.runner.launchCount).toBe(0);
+		expect(harness.runner.releaseCount).toBe(1);
+		expect(harness.runner.releasedHandles[0]?.backendId).toBe("container-from-before");
+		expect((await readPreviewOwnershipState(ownershipId)).record).toBeNull();
+	});
+
+	it("treats an ownership record it cannot read as unknown ownership rather than as nothing owned", async () => {
+		const ownershipDir = join(process.env.KANBAN_PREVIEW_STATE_DIR ?? "", "ownership");
+		await mkdir(ownershipDir, { recursive: true });
+		// The store sanitizes `workspaceId:taskId` into a file name; an unreadable
+		// record must never be treated as "nothing owned".
+		await writeFile(join(ownershipDir, "ws-beta_3At2.json"), "{ not json", "utf8");
+		const service = new TaskPreviewService({
+			workspaceId: "ws-beta",
+			workspacePath: "/repo/beta",
+			getRunner: async () => harness.runner,
+			getProjectProfile: async () => null,
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => null,
+			inspectWorktree: async () => ({ path: "/repo/beta/.wt/t2", exists: false, prepared: false }),
+			probeIntervalMs: 5,
+		});
+		const stopped = await service.stop("t2");
+		expect(stopped.ok).toBe(false);
+		expect(stopped.failure?.kind).toBe("ownership");
+		const cleanup = await service.stopForTaskCleanup("t2");
+		expect(cleanup.released).toBe(false);
+		expect(cleanup.reason).toContain("could not be read");
+		expect(harness.runner.releaseCount).toBe(0);
+	});
+
+	it("reads status repeatedly with zero new work: no fs, no board, no new snapshot", async () => {
+		let worktreeReads = 0;
+		let boardReads = 0;
+		let profileReads = 0;
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => harness.runner,
+			getProjectProfile: async () => {
+				profileReads += 1;
+				return harness.profile;
+			},
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => {
+				boardReads += 1;
+				return boardWith("t1", "in_progress");
+			},
+			inspectWorktree: async () => {
+				worktreeReads += 1;
+				return { path: await harness.ensureWorktree("t1"), exists: true, prepared: true };
+			},
+			probeIntervalMs: 5,
+		});
+		const started = await service.start("t1");
+		expect(started.state).toBe("ready");
+		const readsAfterStart = { worktreeReads, boardReads, profileReads };
+		const first = await service.getStatus("t1");
+		for (let index = 0; index < 2_000; index += 1) {
+			// A repeated status read of an unchanged preview returns the identical
+			// frozen snapshot and re-reads nothing: no config, board, or worktree I/O.
+			expect(await service.getStatus("t1")).toBe(first);
+		}
+		expect(worktreeReads).toBe(readsAfterStart.worktreeReads);
+		expect(boardReads).toBe(readsAfterStart.boardReads);
+		expect(profileReads).toBe(readsAfterStart.profileReads);
+		await service.stop("t1");
+	});
+
+	it("caps stored logs and reports that they were truncated", async () => {
+		const started = await harness.service.start("t1");
+		const generationId = started.generationId ?? "";
+		for (let index = 0; index < 700; index += 1) {
+			harness.runner.emitLog(generationId, `line ${index}`);
+		}
+		const logs = harness.service.getRecentLogs("t1", 500);
+		expect(logs.lines).toHaveLength(500);
+		expect(logs.truncated).toBe(true);
+		expect(logs.lines.at(-1)).toBe("line 699");
+		expect((await harness.service.getStatus("t1")).logLines).toBe(500);
+		await harness.service.stop("t1");
+	});
+
+	it("leaves the task worktree intact when its preview is stopped", async () => {
+		const worktree = await harness.ensureWorktree("t1");
+		await writeFixtureWorktreeContent(worktree, "keep me");
+		await harness.service.start("t1");
+		await harness.service.stop("t1");
+		expect(await readFile(join(worktree, "PREVIEW_BODY.txt"), "utf8")).toBe("keep me");
+	});
+
+	it("lists the tasks a workspace still owns for shutdown reporting", async () => {
+		await harness.service.start("t1");
+		const { records } = await listPreviewOwnershipRecords();
+		expect(records.map((record) => record.taskId)).toContain("t1");
+		expect(await harness.service.listOwnedTaskIds()).toEqual(["t1"]);
+		const stopped = await harness.service.stopAll();
+		expect(stopped.stopped).toEqual(["t1"]);
+		expect(stopped.blocked).toEqual([]);
+	});
+});
