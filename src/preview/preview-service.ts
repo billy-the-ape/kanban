@@ -37,6 +37,7 @@ import type { PreviewOwnershipRecord } from "./preview-ownership";
 import {
 	buildPreviewOwnershipId,
 	listPreviewOwnershipRecords,
+	previewOwnershipTaskIdFromFileName,
 	readPreviewOwnershipState,
 	removePreviewOwnership,
 	writePreviewOwnership,
@@ -118,6 +119,18 @@ interface PreviewStatusContext {
 	profileIssues: RuntimePreviewIssue[];
 	fingerprint: string;
 	secretResolverConfigured: boolean;
+}
+
+/** What a per-workspace drain learned, and how much of it it can prove. */
+export interface PreviewWorkspaceDrainResult {
+	stopped: string[];
+	blocked: PreviewCleanupOutcome[];
+	/**
+	 * True when the ownership state could not be read at all, so the absence of blockers is
+	 * no evidence: callers must keep every worktree of the workspace rather than remove the
+	 * ones no record named.
+	 */
+	ownershipUnknown: boolean;
 }
 
 export interface PreviewCleanupOutcome {
@@ -432,13 +445,16 @@ export class TaskPreviewService {
 	}
 
 	/** Normal shutdown / project removal: end every live preview, report blockers. */
-	async stopAll(): Promise<{ stopped: string[]; blocked: PreviewCleanupOutcome[] }> {
+	async stopAll(): Promise<PreviewWorkspaceDrainResult> {
+		const owned = await this.listOwnedTaskIdsWithBlockers();
 		const taskIds = new Set<string>(this.runtimes.keys());
-		for (const taskId of await this.listOwnedTaskIds()) {
+		for (const taskId of owned.taskIds) {
 			taskIds.add(taskId);
 		}
 		const stopped: string[] = [];
-		const blocked: PreviewCleanupOutcome[] = [];
+		// Blockers that never reached a per-task lane come first: they are what a shutdown
+		// caller must preserve worktrees for even though no task id was visitable.
+		const blocked: PreviewCleanupOutcome[] = [...owned.blockers];
 		for (const taskId of taskIds) {
 			const outcome = await this.stopForTaskCleanup(taskId);
 			if (outcome.released) {
@@ -447,15 +463,61 @@ export class TaskPreviewService {
 				blocked.push(outcome);
 			}
 		}
-		return { stopped, blocked };
+		// See `listOwnedTaskIdsWithBlockers`: an ownership directory this build cannot list
+		// proves nothing, so the caller must not treat "no blockers named" as "nothing owned".
+		return { stopped, blocked, ownershipUnknown: owned.ownershipUnknown };
 	}
 
 	async listOwnedTaskIds(): Promise<string[]> {
-		const { records } = await listPreviewOwnershipRecords();
-		return records
+		return (await this.listOwnedTaskIdsWithBlockers()).taskIds;
+	}
+
+	/**
+	 * The tasks a bulk lane (shutdown, project removal) must visit, plus the blockers it must
+	 * report without visiting anything.
+	 *
+	 * A record this build cannot parse - corrupt, or written by an incompatible version - is
+	 * not a task id, so it cannot be handed to `stopForTaskCleanup`, and skipping it would
+	 * report "no blocker" for the one case where cleanup can prove least. That is also why the
+	 * blocker is synthesized here instead of re-derived: the decoded task id is only ever used
+	 * to *name* the blocker, never to rebuild an ownership id and declare it released. A
+	 * directory it cannot even list fails closed for this workspace, because an unlistable
+	 * directory proves nothing about what is owned.
+	 */
+	async listOwnedTaskIdsWithBlockers(): Promise<{
+		taskIds: string[];
+		blockers: PreviewCleanupOutcome[];
+		ownershipUnknown: boolean;
+	}> {
+		const { records, unreadableFiles, listingError } = await listPreviewOwnershipRecords();
+		const taskIds = records
 			.filter((record) => record.workspaceId === this.deps.workspaceId)
 			.map((record) => record.taskId)
 			.sort();
+		const blockers: PreviewCleanupOutcome[] = [];
+		if (listingError !== null) {
+			blockers.push({
+				taskId: "*",
+				stopped: false,
+				released: false,
+				reason: `The preview ownership directory could not be read (${listingError}), so this runtime cannot prove that no preview of this workspace is live.`,
+			});
+		}
+		for (const file of unreadableFiles) {
+			const taskId = previewOwnershipTaskIdFromFileName(file, this.deps.workspaceId);
+			if (taskId === null) {
+				// Another workspace's record: its own drain reports it, and startup recovery
+				// reports every entry regardless of attribution.
+				continue;
+			}
+			blockers.push({
+				taskId,
+				stopped: false,
+				released: false,
+				reason: "The preview ownership record could not be read, so cleanup cannot prove what it owns.",
+			});
+		}
+		return { taskIds: Array.from(new Set(taskIds)), blockers, ownershipUnknown: listingError !== null };
 	}
 
 	// --- internals ----------------------------------------------------------

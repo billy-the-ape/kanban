@@ -126,6 +126,62 @@ export async function removePreviewOwnership(ownershipId: string): Promise<void>
 	await rm(getPreviewOwnershipPath(ownershipId), { force: true }).catch(() => undefined);
 }
 
+/**
+ * Remove a record only while it still describes the generation the caller released.
+ *
+ * A record is one file per task, and reconciling a leftover generation can take seconds of
+ * engine calls. If an operator starts a preview for the same task in that window, the Start
+ * drains the old generation and the launch writes a *new* record under the same ownership id
+ * - deleting it then would leave a live container and network with no owner, which every
+ * later lane would read as "nothing owned". Compare-and-delete closes that window: the
+ * caller proves the record is still the one it released, and reports otherwise.
+ *
+ * Returns true when the record is gone or was removed. In-process lanes do not need this:
+ * every mutation of a task is serialized by `TaskPreviewService.runExclusive`, so only a
+ * cross-process (startup) lane can interleave.
+ */
+export async function removePreviewOwnershipIfUnchanged(
+	record: Pick<PreviewOwnershipRecord, "ownershipId" | "generationId" | "ownershipToken">,
+): Promise<boolean> {
+	const state = await readPreviewOwnershipState(record.ownershipId);
+	if (state.unreadable) {
+		// Cannot prove it is still ours, so cannot prove deleting it is safe.
+		return false;
+	}
+	if (state.record === null) {
+		return true;
+	}
+	if (state.record.generationId !== record.generationId || state.record.ownershipToken !== record.ownershipToken) {
+		return false;
+	}
+	await removePreviewOwnership(record.ownershipId);
+	return true;
+}
+
+/**
+ * The task a record file belongs to, or null when the name is not one of this workspace's.
+ *
+ * Used to report a record this build cannot parse: the file name is the only surviving
+ * evidence of which task it owns, and an unattributable entry must not be silently dropped.
+ * The name is `encodeURIComponent(workspaceId:taskId)` with `%` replaced by `_`, so the
+ * decode is exact for the identifiers Kanban generates (uuids and slugs); a task id that
+ * itself contained `_` decodes lossily, which is acceptable because the value is used to
+ * *name* a blocker, never to re-derive an ownership id and declare it released.
+ */
+export function previewOwnershipTaskIdFromFileName(fileName: string, workspaceId: string): string | null {
+	const prefix = sanitizeForFileName(`${workspaceId}:`);
+	const suffix = ".json";
+	if (!fileName.startsWith(prefix) || fileName.length <= prefix.length + suffix.length) {
+		return null;
+	}
+	const encodedTask = fileName.slice(prefix.length, -suffix.length);
+	try {
+		return decodeURIComponent(encodedTask.replace(/_/g, "%"));
+	} catch {
+		return encodedTask;
+	}
+}
+
 export interface PreviewOwnershipReadResult {
 	record: PreviewOwnershipRecord | null;
 	/** Set when a file exists but could not be parsed (ownership unknown). */
@@ -149,11 +205,22 @@ export async function readPreviewOwnershipState(ownershipId: string): Promise<Pr
 	}
 }
 
-/** Every recorded preview this runtime owns, oldest first; corrupt files are reported. */
-export async function listPreviewOwnershipRecords(): Promise<{
+export interface PreviewOwnershipListing {
 	records: PreviewOwnershipRecord[];
+	/** File names that exist but this build cannot interpret. */
 	unreadableFiles: string[];
-}> {
+	/**
+	 * Set when the ownership directory itself could not be listed. Callers must then fail
+	 * closed for *their* workspace: an unreadable directory proves nothing about what is
+	 * owned, and per-workspace callers cannot attribute a directory-level failure to any
+	 * single record. The failure is repeated in `unreadableFiles` so lanes that only count
+	 * entries still block.
+	 */
+	listingError: string | null;
+}
+
+/** Every recorded preview this runtime owns, oldest first; corrupt files are reported. */
+export async function listPreviewOwnershipRecords(): Promise<PreviewOwnershipListing> {
 	const dir = getPreviewOwnershipDir();
 	// A missing directory means no records. Any other readdir error means the opposite
 	// of that, so it is reported through `unreadableFiles` (which blocks reconciliation
@@ -164,10 +231,10 @@ export async function listPreviewOwnershipRecords(): Promise<{
 	);
 	if (!entries.ok) {
 		if (isMissingFileError(entries.cause)) {
-			return { records: [], unreadableFiles: [] };
+			return { records: [], unreadableFiles: [], listingError: null };
 		}
 		const message = entries.cause instanceof Error ? entries.cause.message : String(entries.cause);
-		return { records: [], unreadableFiles: [`${dir}: ${message}`] };
+		return { records: [], unreadableFiles: [`${dir}: ${message}`], listingError: `${dir}: ${message}` };
 	}
 	const names = entries.value.filter((entry) => entry.isFile()).map((entry) => entry.name);
 	const records: PreviewOwnershipRecord[] = [];
@@ -181,5 +248,5 @@ export async function listPreviewOwnershipRecords(): Promise<{
 		}
 	}
 	records.sort((left, right) => left.startedAt - right.startedAt || left.ownershipId.localeCompare(right.ownershipId));
-	return { records, unreadableFiles };
+	return { records, unreadableFiles, listingError: null };
 }

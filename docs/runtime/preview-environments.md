@@ -254,6 +254,22 @@ covers listing the ownership directory, so a listing that cannot be trusted bloc
 reconciliation instead of reporting a clean slate. Treating any read error as "nothing
 owned" is how a worktree gets deleted under a live preview.
 
+The bulk lanes carry the same rule as the per-task ones. `stopAll` (shutdown, project
+removal) cannot visit a record it cannot parse, because such a record is not a task id, so
+it reports those files as blockers directly — the file name's workspace prefix attributes
+them, and the decoded task id is used only to *name* the blocker, never to rebuild an
+ownership id and declare it released. A drain also returns `ownershipUnknown` when the
+ownership directory could not be listed at all: the absence of blockers is then no evidence,
+and both the shutdown coordinator and project removal keep **every** worktree of that
+workspace instead of only the ones a record named (a drain that threw counts the same way).
+
+Startup recovery never deletes a record it did not confirm is still its own. Reconciling
+orphans costs several engine commands per record, and an operator Start in that window drains
+the leftover generation and writes a *new* record under the same ownership id; removing
+unconditionally would leave the new container and network ownerless, which every later lane
+reads as "nothing owned". Recovery re-reads and compares `generationId` and token before
+removing, and otherwise reports the record as blocked with the race named.
+
 ## Verification
 
 | Suite | Covers |

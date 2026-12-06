@@ -339,6 +339,9 @@ describe("preview cleanup lanes", () => {
 		const result = await stopPreviewsForWorkspace(scope);
 		expect(result.stopped.sort()).toEqual(["ta", "tb"]);
 		expect(result.blocked).toEqual([]);
+		// The clean case must not become "unknown" by accident, or every shutdown would keep
+		// every worktree forever.
+		expect(result.ownershipUnknown).toBe(false);
 		expect(runner.releaseCount).toBe(2);
 		expect((await listPreviewOwnershipRecords()).records).toEqual([]);
 	});
@@ -404,12 +407,89 @@ describe("preview cleanup lanes", () => {
 		}
 	});
 
+	it("blocks a workspace drain on a record it cannot read instead of reporting nothing", async () => {
+		// A corrupt record is not a task id, so the bulk lane cannot visit it - and skipping it
+		// would report "no blocker", letting the shutdown coordinator and project removal
+		// delete the worktree under a container this build cannot name. The per-task lanes
+		// already block correctly, so this is what makes the bulk lanes agree with them.
+		installService(["tlost"]);
+		const ownershipId = buildPreviewOwnershipId(WORKSPACE_ID, "tlost");
+		await mkdir(join(stateDir, "ownership"), { recursive: true });
+		await writeFile(getPreviewOwnershipPath(ownershipId), "{ not json", "utf8");
+		const result = await stopPreviewsForWorkspace(scope);
+		expect(result.stopped).toEqual([]);
+		expect(result.blocked.map((outcome) => outcome.taskId)).toEqual(["tlost"]);
+		expect(result.blocked[0]?.released).toBe(false);
+		expect(result.blocked[0]?.reason ?? "").toContain("could not be read");
+		// Blocking asks nothing of the engine and destroys nothing.
+		expect(runner.releaseCount).toBe(0);
+	});
+
+	it("fails a workspace drain closed when the ownership directory cannot be listed", async () => {
+		// No records, no task ids, and no evidence either: a listing failure must not read as
+		// "this workspace owns nothing".
+		installService(["tokay"]);
+		const previous = process.env.KANBAN_PREVIEW_STATE_DIR;
+		process.env.KANBAN_PREVIEW_STATE_DIR = join(stateDir, "q".repeat(300));
+		try {
+			const result = await stopPreviewsForWorkspace(scope);
+			expect(result.stopped).toEqual([]);
+			// Beyond naming a blocker: the drain reports that ownership is unknown, which is what
+			// makes the shutdown coordinator and project removal keep every worktree of the
+			// workspace instead of only the ones a record named.
+			expect(result.ownershipUnknown).toBe(true);
+			expect(result.blocked).toHaveLength(1);
+			expect(result.blocked[0]?.released).toBe(false);
+			expect(result.blocked[0]?.reason ?? "").toContain("ownership directory could not be read");
+		} finally {
+			if (previous === undefined) {
+				delete process.env.KANBAN_PREVIEW_STATE_DIR;
+			} else {
+				process.env.KANBAN_PREVIEW_STATE_DIR = previous;
+			}
+		}
+	});
+
+	it("keeps a record a newer generation claimed during reconciliation", async () => {
+		// Reconciling orphans costs several engine commands per record. If an operator starts a
+		// preview for the same task in that window, the Start drains this generation and the
+		// launch writes a new record under the same ownership id; deleting the record
+		// afterwards would leave the new container and network ownerless, and every later lane
+		// would read the task as "nothing owned".
+		const record = await ownershipRecord("trace");
+		runner.options.onReconcile = async () => {
+			await writePreviewOwnership({
+				...record,
+				generationId: "genclaimedduringreconcile00000000000".slice(0, 32),
+				ownershipToken: "tokenclaimedduringreconcile0000000000000000".slice(0, 40),
+				backendId: "container-new-generation",
+				containerName: `kanban-preview-${WORKSPACE_ID}-trace-new`,
+				networkName: `kanban-preview-${WORKSPACE_ID}-trace-new-network`,
+				phase: "live",
+			});
+		};
+		const warnings: string[] = [];
+		const report = await recoverPreviewOrphans((message) => warnings.push(message));
+		// The leftover objects were released, but the record is no longer ours to delete.
+		expect(runner.releasedHandles.map((handle) => handle.backendId)).toEqual([record.backendId]);
+		expect(report.released).toEqual([]);
+		expect(report.blocked.map((entry) => entry.ownershipId)).toEqual([record.ownershipId]);
+		expect(report.blocked[0]?.detail ?? "").toContain("claimed the record");
+		expect(warnings.join(" ")).toContain("claimed the record");
+		const stored = await readPreviewOwnershipState(record.ownershipId);
+		expect(stored.record?.backendId).toBe("container-new-generation");
+	});
+
 	it("reports an unreadable ownership directory instead of an empty one", async () => {
 		// A missing directory genuinely means nothing was owned, and that must stay a
 		// non-event; any other readdir error means the opposite, and swallowing it into an
 		// empty list is the same harm as the per-record case above. An over-long path
 		// component yields ENAMETOOLONG deterministically for root and non-root alike.
-		expect(await listPreviewOwnershipRecords()).toEqual({ records: [], unreadableFiles: [] });
+		expect(await listPreviewOwnershipRecords()).toEqual({
+			records: [],
+			unreadableFiles: [],
+			listingError: null,
+		});
 		const previous = process.env.KANBAN_PREVIEW_STATE_DIR;
 		process.env.KANBAN_PREVIEW_STATE_DIR = join(stateDir, "n".repeat(300));
 		try {

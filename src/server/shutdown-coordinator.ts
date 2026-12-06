@@ -103,10 +103,17 @@ async function persistInterruptedSessions(
 async function drainWorkspacePreviews(
 	scope: { workspaceId: string; workspacePath: string },
 	deps: RuntimeShutdownCoordinatorDependencies,
-): Promise<Set<string>> {
+): Promise<{ blockedTaskIds: Set<string>; ownershipUnknown: boolean }> {
 	const blocked = new Set<string>();
+	let ownershipUnknown = false;
 	try {
 		const result = await stopPreviewsForWorkspace(scope);
+		ownershipUnknown = result.ownershipUnknown;
+		if (ownershipUnknown) {
+			deps.warn(
+				`preview ownership state could not be read for ${scope.workspacePath}, so no task worktree will be removed from it`,
+			);
+		}
 		for (const outcome of result.blocked) {
 			blocked.add(outcome.taskId);
 			deps.warn(
@@ -116,8 +123,11 @@ async function drainWorkspacePreviews(
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		deps.warn(`Could not drain preview environments for ${scope.workspacePath}: ${message}`);
+		// A drain that threw proves nothing about what is owned, which is the same state as an
+		// unreadable record: keep every worktree instead of removing the unnamed ones.
+		return { blockedTaskIds: blocked, ownershipUnknown: true };
 	}
-	return blocked;
+	return { blockedTaskIds: blocked, ownershipUnknown };
 }
 
 async function cleanupInterruptedTaskWorktrees(
@@ -206,6 +216,8 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 		resolveSummary?: (taskId: string) => RuntimeTaskSessionSummary | null;
 		/** ER-01: previews this shutdown could not prove released; their worktrees stay. */
 		previewBlockedTaskIds: Set<string>;
+		/** ER-01: true when ownership could not be read at all, so none of them goes. */
+		previewOwnershipUnknown: boolean;
 	}> = [];
 	const managedWorkspacePaths = new Set<string>();
 
@@ -219,7 +231,8 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 		// ER-01: a live preview is owned runtime infrastructure, so shutdown ends it
 		// here — before any worktree is removed — and a preview whose release cannot
 		// be proven keeps its task's worktree.
-		const previewBlockedTaskIds = await drainWorkspacePreviews({ workspaceId, workspacePath }, deps);
+		const { blockedTaskIds: previewBlockedTaskIds, ownershipUnknown: previewOwnershipUnknown } =
+			await drainWorkspacePreviews({ workspaceId, workspacePath }, deps);
 		try {
 			const workspaceState = await loadWorkspaceState(workspacePath);
 			for (const taskId of collectWorkColumnTaskIds(workspaceState)) {
@@ -232,6 +245,7 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 				liveTaskIds: new Set(interrupted.map((summary) => summary.taskId)),
 				resolveSummary: (taskId) => terminalManager.getSummary(taskId),
 				previewBlockedTaskIds,
+				previewOwnershipUnknown,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -247,10 +261,8 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 		// ER-01: previews can outlive the workspace's in-process manager (a worker
 		// that died, a restart between two runs), so drain before deciding the
 		// worktree is disposable.
-		const previewBlockedTaskIds = await drainWorkspacePreviews(
-			{ workspaceId: workspace.workspaceId, workspacePath: workspace.repoPath },
-			deps,
-		);
+		const { blockedTaskIds: previewBlockedTaskIds, ownershipUnknown: previewOwnershipUnknown } =
+			await drainWorkspacePreviews({ workspaceId: workspace.workspaceId, workspacePath: workspace.repoPath }, deps);
 		try {
 			const workspaceState = await loadWorkspaceState(workspace.repoPath);
 			const interruptedTaskIds = collectWorkColumnTaskIds(workspaceState);
@@ -265,6 +277,7 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 				// persisted Pi record can only have ended on its own.
 				liveTaskIds: new Set<string>(),
 				previewBlockedTaskIds,
+				previewOwnershipUnknown,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -281,7 +294,9 @@ export async function shutdownRuntimeServer(deps: RuntimeShutdownCoordinatorDepe
 			});
 			// ER-01: a task whose preview could not be released keeps its worktree.
 			const worktreeTaskIds = persisted.worktreeTaskIds.filter(
-				(taskId) => !workspace.previewBlockedTaskIds.has(taskId),
+				// An unreadable ownership state means no task can be shown to own nothing, so
+				// nothing in this workspace is removed rather than what no record named.
+				(taskId) => !workspace.previewOwnershipUnknown && !workspace.previewBlockedTaskIds.has(taskId),
 			);
 			await cleanupInterruptedTaskWorktrees(
 				workspace.workspacePath,

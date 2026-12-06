@@ -198,9 +198,19 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					deps.warn(
 						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
 					);
-					return { stopped: [] as string[], blocked: [] };
+					// A drain that threw proves nothing about what is owned, so it is the same
+					// "unknown ownership" state as an unreadable record.
+					return { stopped: [] as string[], blocked: [] as [], ownershipUnknown: true };
 				});
 				const previewBlockedTaskIds = new Set(previewCleanup.blocked.map((outcome) => outcome.taskId));
+				if (previewCleanup.ownershipUnknown) {
+					// The ownership state could not be read, so no task can be shown to own
+					// nothing: keep every worktree rather than remove the unnamed ones.
+					deps.warn(
+						`[preview] Could not read preview ownership for ${body.projectId}, so no task worktree will be removed.`,
+					);
+					taskIdsToCleanup.clear();
+				}
 				for (const outcome of previewCleanup.blocked) {
 					deps.warn(
 						`[preview] Task "${outcome.taskId}" worktree was kept in ${projectToRemove.repoPath}: ${outcome.reason ?? "its preview environment could not be released."}`,

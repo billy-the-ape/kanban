@@ -40,6 +40,13 @@ export interface FakePreviewOptions {
 	launchError?: string | null;
 	/** Delay before the launch resolves, so a Stop can race it. */
 	launchDelayMs?: number;
+	/**
+	 * Run after the leftover objects have been released but before the outcomes are returned.
+	 * Reconciling orphans costs several engine commands per record in the real runner, so a
+	 * caller can start a preview for the same task in that window; this hook makes that
+	 * interleaving observable without a real engine or a sleep.
+	 */
+	onReconcile?: (records: readonly PreviewOwnershipRecord[]) => void | Promise<void>;
 }
 
 interface FakeGeneration {
@@ -276,6 +283,8 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 				detail: "released the leftover fixture generation",
 			});
 		}
+		// The window in which a concurrent Start would claim the ownership record.
+		await this.options.onReconcile?.(records);
 		return outcomes;
 	}
 

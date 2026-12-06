@@ -16,9 +16,15 @@ import {
 	listPreviewOwnershipRecords,
 	readPreviewOwnershipState,
 	removePreviewOwnership,
+	removePreviewOwnershipIfUnchanged,
 } from "./preview-ownership";
 import type { PreviewAvailability, PreviewRunner } from "./preview-runner";
-import { type PreviewCleanupOutcome, type PreviewSecretResolver, TaskPreviewService } from "./preview-service";
+import {
+	type PreviewCleanupOutcome,
+	type PreviewSecretResolver,
+	type PreviewWorkspaceDrainResult,
+	TaskPreviewService,
+} from "./preview-service";
 import { createPreviewSecretResolver, resolvePreviewSettings } from "./preview-settings";
 import { inspectPreviewWorktree } from "./preview-worktree";
 
@@ -204,10 +210,7 @@ export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: stri
 }
 
 /** Project removal / workspace disposal: drain every preview this workspace owns. */
-export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<{
-	stopped: string[];
-	blocked: PreviewCleanupOutcome[];
-}> {
+export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<PreviewWorkspaceDrainResult> {
 	const service = getTaskPreviewService(scope);
 	const result = await service.stopAll();
 	forgetPreviewWorkspace(scope.workspaceId);
@@ -265,17 +268,37 @@ export async function recoverPreviewOrphans(
 		return report;
 	}
 	const outcomes = await runner.reconcileOrphans(records);
+	const reconciledById = new Map(records.map((record) => [record.ownershipId, record]));
 	for (const outcome of outcomes) {
 		report.checked += 1;
 		if (outcome.action === "blocked") {
 			report.blocked.push({ ownershipId: outcome.ownershipId, detail: outcome.detail });
 			continue;
 		}
-		report.released.push(outcome.ownershipId);
-		const [workspaceId, taskId] = splitOwnershipId(outcome.ownershipId);
-		if (workspaceId && taskId) {
-			await removePreviewOwnership(buildPreviewOwnershipId(workspaceId, taskId));
+		// Compare-and-delete. `reconcileOrphans` issues several engine commands per record and
+		// can take seconds; if an operator starts a preview for the same task in that window,
+		// the Start drains this very generation and the launch writes a *new* record under the
+		// same ownership id. Removing unconditionally would leave the new container and network
+		// ownerless, and every later lane would read the task as "nothing owned" - the same
+		// leak, one step later, that the release proofs exist to prevent.
+		const reconciled = reconciledById.get(outcome.ownershipId) ?? null;
+		if (reconciled !== null) {
+			const removed = await removePreviewOwnershipIfUnchanged(reconciled);
+			if (!removed) {
+				report.blocked.push({
+					ownershipId: outcome.ownershipId,
+					detail:
+						"its leftover resources were released, but a newer generation claimed the record during reconciliation, so that record was left in place.",
+				});
+				continue;
+			}
+		} else {
+			const [workspaceId, taskId] = splitOwnershipId(outcome.ownershipId);
+			if (workspaceId && taskId) {
+				await removePreviewOwnership(buildPreviewOwnershipId(workspaceId, taskId));
+			}
 		}
+		report.released.push(outcome.ownershipId);
 	}
 	for (const blocked of report.blocked) {
 		warn(`preview recovery could not finish for ${blocked.ownershipId}: ${blocked.detail}`);
