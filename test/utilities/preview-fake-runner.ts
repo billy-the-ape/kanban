@@ -52,6 +52,12 @@ export interface FakePreviewOptions {
 	 */
 	onLaunchBlocked?: () => void;
 	/**
+	 * ER-02: stand in for the container runner, whose `--internal` network has no
+	 * host-side endpoint: the handle records `gatewayEndpoint: null` and the
+	 * gateway lane must refuse to invent an upstream instead.
+	 */
+	gatewayEndpointless?: boolean;
+	/**
 	 * Run after the leftover objects have been released but before the outcomes are returned.
 	 * Reconciling orphans costs several engine commands per record in the real runner, so a
 	 * caller can start a preview for the same task in that window; this hook makes that
@@ -217,6 +223,11 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 			image: request.image,
 			internalPort: request.internalPort,
 			startedAt: Date.now(),
+			// ER-02: the fixture records the loopback endpoint its listener got, which
+			// is exactly the shape the gateway proxies to. The container runner has no
+			// such endpoint (its network is `--internal`), and reports that instead.
+			gatewayEndpoint:
+				!this.options.gatewayEndpointless && hostPort > 0 ? { host: "127.0.0.1", port: hostPort } : null,
 		};
 		this.generations.set(request.generationId, {
 			handle,

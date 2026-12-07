@@ -10,6 +10,7 @@ import { readProjectRuntimePreviewProfile } from "../config/runtime-config";
 import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { cleanupStalePreviewEnvFiles, createPreviewContainerRunner } from "./preview-container-runner";
+import { getPreviewGatewayBridge } from "./preview-gateway-contract";
 import { readPreviewTaskOverride, removePreviewTaskOverride } from "./preview-override-store";
 import {
 	buildPreviewOwnershipId,
@@ -167,6 +168,10 @@ export function getTaskPreviewService(scope: PreviewServiceScope): TaskPreviewSe
 		},
 		getTaskOverride: (taskId) => readPreviewTaskOverride(scope.workspaceId, taskId),
 		getSecretResolver,
+		// ER-02: the gateway bridge (null while the deployment has none). The
+		// lifecycle reserves a hostname only after readiness and retires it on every
+		// proven release, including the cleanup lanes below.
+		gateway: getPreviewGatewayBridge,
 		readBoard: async () => await loadWorkspaceBoardById(scope.workspaceId).catch(() => null),
 		inspectWorktree: (taskId) => inspectPreviewWorktree({ repoPath: scope.workspacePath, taskId }),
 		warn: (message) => {
@@ -213,6 +218,11 @@ export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: stri
 export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<PreviewWorkspaceDrainResult> {
 	const service = getTaskPreviewService(scope);
 	const result = await service.stopAll();
+	// ER-02: belt and braces — every proven release retires its own hostname, and
+	// workspace disposal additionally sweeps anything this workspace still holds
+	// on the gateway (a hostname whose release could not be proven stays, with
+	// its worktree, exactly like the drain's other blockers).
+	getPreviewGatewayBridge()?.onWorkspaceRetired(scope.workspaceId);
 	forgetPreviewWorkspace(scope.workspaceId);
 	return result;
 }

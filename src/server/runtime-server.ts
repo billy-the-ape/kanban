@@ -50,8 +50,23 @@ import { PrRecordStore } from "../pr-tracking/pr-record-store";
 import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking/pr-task-subscriptions";
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
 import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
-import { recoverPreviewOrphans, setPreviewWarnSink, stopPreviewsForTask } from "../preview/preview-registry";
-import { extractSessionTokenFromCookie, isPasscodeEnabled, validateSession } from "../security/passcode-manager";
+import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
+import { setPreviewGatewayBridge } from "../preview/preview-gateway-contract";
+import { type RunningPreviewGateway, startPreviewGateway } from "../preview/preview-gateway-service";
+import { loadPreviewGatewayTls, resolvePreviewGatewaySettings } from "../preview/preview-gateway-settings";
+import {
+	getTaskPreviewService,
+	recoverPreviewOrphans,
+	setPreviewWarnSink,
+	stopPreviewsForTask,
+} from "../preview/preview-registry";
+import {
+	extractBearerToken,
+	extractSessionTokenFromCookie,
+	isPasscodeEnabled,
+	validateInternalToken,
+	validateSession,
+} from "../security/passcode-manager";
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
@@ -73,7 +88,7 @@ import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-a
 import { createWorkspaceApi } from "../trpc/workspace-api";
 import { resolveTaskCwd } from "../workspace/task-worktree";
 import { getWebUiDir, normalizeRequestPath, readAsset } from "./assets";
-import { handleHttpRequest, handleSocketUpgrade } from "./middleware";
+import { boardFramePolicyHeader, handleHttpRequest, handleSocketUpgrade } from "./middleware";
 import {
 	handleRuntimeHttpAuthGate,
 	isRuntimeRequestAuthenticated,
@@ -429,6 +444,23 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// second registry could start a second generation for the same task.
 	setPreviewWarnSink((message) => deps.warn(message));
 	const previewApi = createPreviewApi(createPreviewApiDependencies((message) => deps.warn(`[preview] ${message}`)));
+	// ER-02: which access lane a request arrived through. A bootstrap grant is
+	// bound to this value, and the gateway re-resolves it at redeem time, so a
+	// grant minted on the local access bypass cannot be redeemed after the runtime
+	// starts enforcing passcodes (and vice versa) — the stale lane fails closed.
+	const gatewaySettings = resolvePreviewGatewaySettings();
+	const currentAccessPolicy = (): PreviewGatewayAccessPolicy =>
+		isRemoteModePasscodeActive() ? "board-session" : "local-bypass";
+	function isRemoteModePasscodeActive(): boolean {
+		return isKanbanRemoteHost() && isPasscodeEnabled();
+	}
+	const resolvePreviewAccessPolicy = (req: IncomingMessage): PreviewGatewayAccessPolicy => {
+		const bearer = extractBearerToken(req.headers.authorization);
+		if (bearer !== null && validateInternalToken(bearer)) {
+			return "internal";
+		}
+		return currentAccessPolicy();
+	};
 	const conflictRepairService = createConflictRepairService({
 		loadWorkspaceState: (workspacePath) => loadWorkspaceState(workspacePath),
 		getCoordinator: () => getPrTrackingState().coordinator,
@@ -1015,6 +1047,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				serverCwd: process.cwd(),
 			}),
 			previewApi,
+			previewAccessPolicy: resolvePreviewAccessPolicy(req),
 			hooksApi: createHooksApi({
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 				ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
@@ -1056,6 +1089,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	});
 
 	const isRemoteMode = isKanbanRemoteHost();
+	// ER-02: set once the gateway listener resolves. While the gateway is off,
+	// the board keeps its existing (unrestricted) framing, exactly like every
+	// deployment that never configured preview DNS/TLS.
+	let previewWildcardOrigin: string | null = null;
 
 	const tlsConfig = getKanbanRuntimeTls();
 	const requestHandler = async (req: IncomingMessage, res: import("node:http").ServerResponse) => {
@@ -1108,10 +1145,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			}
 
 			const asset = await readAsset(webUiDir, pathname);
-			res.writeHead(200, {
+			const assetHeaders: Record<string, string> = {
 				"Content-Type": asset.contentType,
 				"Cache-Control": "no-store",
-			});
+			};
+			// ER-02: with a preview gateway configured, the board's frame policy is
+			// scoped to its own origin plus the configured preview origins (and only
+			// documents; see `boardFramePolicyHeader`).
+			if (asset.contentType === "text/html; charset=utf-8") {
+				Object.assign(assetHeaders, boardFramePolicyHeader(previewWildcardOrigin));
+			}
+			res.writeHead(200, assetHeaders);
 			res.end(asset.content);
 		} catch {
 			res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -1138,7 +1182,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		// ── Passcode gate for WebSocket upgrades (remote mode only) ──────────
 		const passcodeActive = isRemoteMode && isPasscodeEnabled();
-		if (passcodeActive && !isRuntimeRequestAuthenticated(request)) {
+		if (passcodeActive && !isRuntimeRequestAuthenticated(request, tlsConfig !== null)) {
 			socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
 			socket.destroy();
 			return;
@@ -1156,7 +1200,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		validateUpgradeSession:
 			isRemoteMode && isPasscodeEnabled()
 				? (cookieHeader) => {
-						const token = extractSessionTokenFromCookie(cookieHeader);
+						const token = extractSessionTokenFromCookie(cookieHeader, tlsConfig !== null);
 						return token !== null && validateSession(token);
 					}
 				: undefined,
@@ -1180,6 +1224,42 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const address = server.address();
 	if (!address || typeof address === "string") {
 		throw new Error("Failed to start local server.");
+	}
+
+	// ER-02: the private preview gateway. A missing prerequisite (no opt-in, no
+	// DNS suffix, unreadable TLS material, a failed bind) resolves to `null` with
+	// a warning: the board keeps serving, previews simply have no origin to be
+	// loaded at, and nothing half-listens. It listens on its own TLS port because
+	// `__Host-` preview session cookies — the ones a sibling host cannot inject —
+	// only exist over HTTPS.
+	let previewGateway: RunningPreviewGateway | null = null;
+	if (gatewaySettings.enabled) {
+		const tlsLoad = await loadPreviewGatewayTls(gatewaySettings);
+		if ("reason" in tlsLoad) {
+			deps.warn(`[preview] gateway disabled: ${tlsLoad.reason}`);
+		} else {
+			const boardOrigin = gatewaySettings.boardOrigin ?? getKanbanRuntimeOrigin();
+			const started = await startPreviewGateway({
+				settings: gatewaySettings,
+				tls: tlsLoad.tls,
+				isGenerationLive: (target) =>
+					getTaskPreviewService({
+						workspaceId: target.workspaceId,
+						workspacePath: target.workspacePath,
+					}).isGenerationLive(target.taskId, target.generationId),
+				resolveCurrentPolicy: currentAccessPolicy,
+				boardOrigin,
+				warn: (message) => deps.warn(`[preview-gateway] ${message}`),
+			});
+			if (started) {
+				previewGateway = started;
+				setPreviewGatewayBridge(started.bridge);
+				previewWildcardOrigin = started.wildcardOrigin;
+				deps.warn(
+					`[preview] gateway listening for ${started.wildcardOrigin} (private ingress must forward TLS for these hosts to this machine).`,
+				);
+			}
+		}
 	}
 
 	// B-9.6: restart reconciliation — a runtime restart killed in-flight model
@@ -1271,6 +1351,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		url,
 		close: async () => {
 			await startupMaintenance;
+			// ER-02: retire every hostname, grant, session, and live upgrade before
+			// the process ends. The bridge must be cleared first so no lifecycle hook
+			// reached by later shutdown steps queues work on a closed gateway.
+			setPreviewGatewayBridge(null);
+			if (previewGateway) {
+				await previewGateway.close();
+				previewGateway = null;
+			}
 			await prCommentAutomationService.dispose();
 			await Promise.all(
 				Array.from(clineTaskSessionServiceByWorkspaceId.values()).map(async (service) => {

@@ -1,14 +1,18 @@
-# Task preview environments (ER-01)
+# Task preview environments (ER-01, ER-02)
 
 A task preview is a bounded dev server for one task worktree, started only by an
-operator through the runtime API. ER-01 ships the configuration, the lifecycle, and
-one Linux runner. **Nothing is enabled by default**: no engine is probed, no port is
-opened, and the UI (ER-03) and gateway (ER-02) do not exist yet.
+operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
+one Linux runner. ER-02 adds the **private preview gateway**: an authenticated operator
+can load a ready task's preview at a dedicated HTTPS origin, and every route, asset,
+API call, and dev-server WebSocket of that preview stays inside it. **Nothing is enabled
+by default**: no engine is probed, no port is opened, and no gateway listener exists
+until an operator provisions DNS and a certificate (below).
 
 - Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
 - Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
 - Lifecycle: `src/preview/preview-service.ts` (one live preview per task)
 - Runner: `src/preview/preview-container-runner.ts` + `preview-container-argv.ts`
+- Gateway: `src/preview/preview-gateway-*.ts` (settings, registry, grants, sessions, proxy, server)
 
 ## Enabling it
 
@@ -329,6 +333,163 @@ unconditionally would leave the new container and network ownerless, which every
 reads as "nothing owned". Recovery re-reads and compares `generationId` and token before
 removing, and otherwise reports the record as blocked with the race named.
 
+## Private preview gateway (ER-02)
+
+A ready generation is reachable at **one dedicated HTTPS origin per generation**:
+`https://<opaque-token>.<suffix>[:port]`, where `<opaque-token>` is random per
+generation — never derived from a task, workspace, or project name — and `<suffix>`
+is a DNS suffix the operator owns. A restart mints a new hostname; Stop, restart,
+task cleanup, project removal, and shutdown retire it, revoke its grants and
+sessions, and close its live WebSockets. Nothing about the dev server is
+addressable any other way: the gateway never derives an upstream from a request,
+so caller-supplied upstream URLs and global port forwarding have no seam.
+
+### Enabling the gateway
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_GATEWAY_ENABLED` | opt in; without it there is **no listener at all** |
+| `KANBAN_PREVIEW_GATEWAY_SUFFIX` | DNS suffix to mint `<token>.<suffix>` hostnames under |
+| `KANBAN_PREVIEW_GATEWAY_TLS_CERT` / `..._TLS_KEY` | PEM certificate/key covering `*.<suffix>` |
+| `KANBAN_PREVIEW_GATEWAY_PORT` | listener port (default `3485`; it never shares the board port) |
+| `KANBAN_PREVIEW_GATEWAY_HOST` | bind address (default `127.0.0.1`; the private ingress forwards here) |
+| `KANBAN_PREVIEW_BOARD_ORIGIN` | exact `https:` origin allowed to frame the preview (default: the runtime's own origin) |
+
+Any missing prerequisite resolves to *disabled with a reason* — the runtime starts,
+the board keeps serving, and previews simply have no origin to load. The listener is
+TLS-only because the preview session cookie is `__Host-`-prefixed, and that prefix —
+which is what makes a sibling host unable to inject or read it — requires `Secure`.
+
+**DNS/TLS prerequisite.** Provision a wildcard (or per-generation, via an ACME DNS-01
+hook) certificate for `*.<suffix>`, and point `*. <suffix>` at the private ingress
+that forwards TCP/443 to the gateway bind address. Keep the whole path private-network
+or access-controlled for the pilot; never publish the gateway port to the public
+internet. For a laptop/tailnet pilot, the board runs on a sibling HTTPS host (for
+example `https://board.example.ts.net` from the same reverse proxy) so the board and
+preview are **same-site** siblings — the property the preview frame needs — while
+remaining distinct *origins*, which is what keeps the board's storage invisible to
+the task's code. A client reaches both hosts by having the tailnet's MagicDNS (or an
+hosts entry per wildcard label — DNS wildcards do not extend to `/etc/hosts`) resolve
+`board.example.ts.net` and `*.preview.example.ts.net`, and by trusting the CA that
+signed the certificate (for a self-signed pilot CA: add it to the system trust store,
+or to the proxy client's CA list; do not run the runtime with warnings disabled).
+
+### How a preview gets loaded
+
+1. An authenticated board request calls `preview.openGatewayEnvironment` (a mutation,
+   so no read, shortcut, or agent start can reach it). With no live generation it
+   refuses with a reason; with one it issues a **single-use, 60-second** bootstrap
+   grant bound to `(hostname, generation, access policy)`.
+2. The browser POSTs the grant exactly once to `https://<host>/__kanban/bootstrap`
+   — a form POST to the exact preview host, so the grant never appears in the URL,
+   a link preview, a history entry, or a normal access log.
+3. The gateway consumes the grant *before* validating it (replay, wrong-host, expiry,
+   and policy drift all burn it), establishes a **generation-scoped session** —
+   `__Host-kanban_preview_session`, `Secure; HttpOnly; SameSite=Lax; Path=/`, no
+   `Domain` — and `303`-redirects to the profile's entry path. The session is bound
+   to that exact hostname *and* that generation id: it cannot read or mutate a
+   neighbouring preview, and it dies with Stop/restart even if a cookie outlives it.
+   Reopening the preview **replaces** the browser's previous session (the redemption
+   carries its own cookie), and the per-generation session bound evicts the stalest
+   record — repeated "Open Preview" clicks can never price an operator out of the
+   bootstrap lane with a 429 after their one-time grant was already spent.
+4. Every subsequent HTTP request **and WebSocket upgrade** re-checks the session and
+   asks the lifecycle whether this is still the live generation. A generation that
+   stopped keeps no door: the hostname answers `403 host not allowed`.
+
+### What the proxy does and does not forward
+
+- Dropped toward the dev server: `Authorization`/`Proxy-Authorization` (board
+  credentials never reach task code), `Referer` (the board URL carries workspace/task
+  ids), every `X-Forwarded-*`/`Forwarded`/`Via`/`X-Real-IP` family header (caller-
+  controlled proxy hints are stripped, never appended to), and the gateway-owned
+  cookie names — in both directions, since the reserved `Set-Cookie` names are
+  filtered out of upstream responses too. The app's own cookies pass through,
+  and every forwarded `Set-Cookie` has its `Domain` attribute stripped, so app
+  cookies are host-only on the preview host *enforced*, not by browser default:
+  untrusted task code that answered `Set-Cookie: kanban_session=junk;
+  Domain=<parent>` would otherwise ride on board requests too and lock the
+  operator out (the legacy board session cookie then reads as ambiguous on
+  every request, and re-login reissues only the `__Host-` name).
+- `Host` is rewritten to the runner's loopback authority and the request `Origin`
+  is rewritten to the upstream origin on an exact match. That is how Vite's host
+  and origin validation pass **through** the gateway with no wildcard
+  `server.allowedHosts`/`allowedOrigins` anywhere: the dev server sees a plain
+  same-origin HTTP request. HMR WebSockets connect to the page's own host/port,
+  so they arrive at the gateway and are streamed to the generation; upgrades are
+  bounded per generation (as are concurrent requests), and retire closes them.
+- Responses keep status, path, query, and headers except hop-by-hop ones.
+  Same-app redirects (`Location` relative, or absolute to the runner's own
+  host:port) are rewritten onto the registered preview origin; an absolute
+  redirect to any other host is **surfaced as a gateway error**, never forwarded.
+- The frame policy is exact: previews send `frame-ancestors <board origin>`, the
+  app's other CSP directives are preserved, and an app whose own `frame-ancestors`
+  cannot admit the board is reported as a configuration error rather than silently
+  overridden (`X-Frame-Options` from the app is replaced by the exact policy).
+  With a gateway configured, the board's own documents send
+  `frame-ancestors 'self' https://*.<suffix>` — scoped to the configured preview
+  origins instead of frameable-by-anyone.
+- The route prefix `/__kanban` is the gateway's own and is never proxied, so a dev
+  server cannot host that path (the collision is refused, not guessed). The
+  preview session cookie names are reserved the same way.
+
+### Sibling-origin boundaries (board side)
+
+Because board and preview are same-site by design, `SameSite` is *not* the control —
+exact origins are:
+
+- `evaluateCors` in `src/server/middleware.ts` rejects every request that carries an
+  `Origin` other than the board's own (this already refuses a preview origin; the
+  board never lists preview origins as CORS-allowed, so credentialed reads of board
+  state from a preview are impossible even though the browser considers them
+  same-site), and `Sec-Fetch-Site: cross-site` requests without an `Origin` cannot
+  carry board mutations (`evaluateCrossSiteBrowserMutation`). CLI clients — which
+  send neither marker, only the bearer token — are untouched.
+- Upgrades (`/api/runtime/ws`, terminal I/O) keep the same exact-origin rule, which
+  is what refuses a preview attempting to upgrade a Kanban socket; browsers always
+  send `Origin` on a WebSocket handshake.
+- Over HTTPS the board session cookie is issued as `__Host-kanban_session`, which
+  a sibling preview domain cannot set or overwrite — and over TLS it is the only
+  session name the board *reads*. A sibling's JavaScript can still append a plain
+  `kanban_session` for the parent domain client-side (`document.cookie =
+  "kanban_session=x; Domain=<parent>"`, no response header involved, so the
+  gateway's `Set-Cookie` `Domain`-stripping cannot intercept it); trusting that
+  stray name would let any preview page 401-lock the operator out. A TLS upgrade
+  costs one re-login, and the login response also expires the stale unprefixed
+  cookie. Over plain HTTP both historical names are read and a request carrying
+  two different values (cookie tossing) is answered as unauthenticated rather
+  than picking a winner. See `extractSessionTokenFromCookie`.
+- On the preview side, any *state-changing* request whose `Origin` is not that
+  preview's own exact origin is refused even with a valid session — the case a
+  same-site sibling would otherwise walk straight through with a form POST.
+  WebSocket upgrades run the same check before the session is even consulted:
+  `SameSite` is not evaluated for handshakes at all, so without it a sibling
+  page could open a tunnel into its neighbour's dev server with the neighbour's
+  session cookie attached by the browser. A non-empty `Origin` must equal that
+  preview's own origin; an absent one identifies a non-browser client (browsers
+  always send `Origin`), which stays allowed.
+- Grant redemption also re-checks the **access policy lane** (board session vs local
+  bypass vs internal bearer) it was issued under, so revoking or changing the
+  runtime's access mode invalidates outstanding grants, and the local access bypass
+  never becomes a side door into a preview of a passcode-enforcing board.
+
+### What each runner records for the gateway
+
+`PreviewStartedHandle.gatewayEndpoint` is the only way an upstream enters the
+registry, and runners record it honestly:
+
+- the in-process fixture records its loopback listener, so the whole gateway lane
+  is testable (and tested) without an engine;
+- the container runner records `null`: the generation's `--internal` network is the
+  whole point, and nothing about ER-01 opens a host port for it. A ready container
+  generation therefore reports a `gatewayError` on its status ("no gateway-reachable
+  endpoint") instead of the gateway inventing an upstream. For the pilot the
+  supported deployment options are documented per-operator: a sidecar ingress that
+  Kanban's deployment (not Kanban itself) places inside the generation network, or
+  a runner that records a loopback endpoint. `test/integration/preview-container.integration.test.ts`
+  keeps asserting `ss -ltnp` proves nothing was published.
+
+
 ## Verification
 
 | Suite | Covers |
@@ -342,6 +503,12 @@ removing, and otherwise reports the record as blocked with the race named.
 | `test/runtime/config/runtime-config-preview.test.ts` | project config storage, preservation, absent profiles, per-project separation of the same task id |
 | `test/integration/preview-engine-argv.integration.test.ts` | the generated docker argv actually parses (client-side flag/template validation, no daemon), with a control that a rejected flag is detected |
 | `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
+| `test/runtime/preview/preview-gateway-settings.test.ts` | gateway disabled-with-reason for every missing/malformed prerequisite, wildcard-cert SAN matching, suffix/host/origin bounds |
+| `test/runtime/preview/preview-gateway-registry.test.ts` | opaque hostnames, exact-Host resolution, retire/cleanup sweeps, and that no caller-supplied upstream shape can register |
+| `test/runtime/preview/preview-gateway-grants.test.ts` | consume-before-validate single use, expiry, wrong-host redemption, access-policy drift, table bounds |
+| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence |
+| `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
+| `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
 
 **Test isolation, which is easy to get wrong three times.** Note first that this repository already
 runs every test file under a custom vitest environment (`test/environment.ts` →
@@ -401,3 +568,10 @@ Delete the environment variables (or set `KANBAN_PREVIEW_RUNNER=none`) and resta
 launch access disappears, existing ownership records are left untouched for the next
 operator, and the project profiles are inert extra keys in `.cline/kanban/config.json`
 that older builds ignore.
+
+For the gateway specifically: unset `KANBAN_PREVIEW_GATEWAY_ENABLED` (or just the
+suffix/cert) and restart — the TLS listener is never created, previews keep running
+but report no origin, board framing stays unrestricted (the pre-ER-02 posture), the
+session cookie returns to the unprefixed `kanban_session` name over plain HTTP
+boards, and DNS/cert cleanup is the operator's to schedule. Nothing persisted depends
+on the gateway: its registry, grants, and sessions are in-memory only.

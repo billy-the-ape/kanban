@@ -91,6 +91,20 @@ export interface PreviewStartedHandle {
 	image: string;
 	internalPort: number;
 	startedAt: number;
+	/**
+	 * ER-02: the endpoint a gateway can proxy to for this generation, recorded by
+	 * the runner — never supplied by a caller. Loopback only, and null/absent when
+	 * the runner keeps the dev server inside a network the host cannot reach
+	 * (the container runner's `--internal` network): the gateway then reports the
+	 * preview as unreachable-by-design rather than opening a host port or guessing.
+	 */
+	gatewayEndpoint?: PreviewGatewayEndpoint | null;
+}
+
+/** A host:port pair the preview gateway may proxy HTTP/WebSockets to. */
+export interface PreviewGatewayEndpoint {
+	host: string;
+	port: number;
 }
 
 export interface PreviewExitEvent {

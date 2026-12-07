@@ -246,6 +246,8 @@ import {
 	runtimePreviewActionResponseSchema,
 	runtimePreviewEffectiveProfileRequestSchema,
 	runtimePreviewEffectiveProfileResponseSchema,
+	runtimePreviewGatewayOpenRequestSchema,
+	runtimePreviewGatewayOpenResponseSchema,
 	runtimePreviewLogsRequestSchema,
 	runtimePreviewLogsResponseSchema,
 	runtimePreviewProfileGetResponseSchema,
@@ -366,6 +368,7 @@ import {
 	runtimeWorktreeEnsureResponseSchema,
 } from "../core/api-contract";
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
+import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import type { PreviewApi } from "./preview-api";
 
 export interface RuntimeTrpcWorkspaceScope {
@@ -709,6 +712,12 @@ export interface RuntimeTrpcContext {
 	// ER-01: task preview environments. Named type (not an inline block) because
 	// every procedure is the same three-scoped-argument shape.
 	previewApi: PreviewApi;
+	/**
+	 * ER-02: how this request authenticated (board session / local bypass /
+	 * internal bearer). A bootstrap grant is bound to it, so a grant minted under
+	 * one access lane cannot be redeemed after the runtime's lane changed.
+	 */
+	previewAccessPolicy: PreviewGatewayAccessPolicy;
 	prTrackingApi: {
 		setTaskPrSettings: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -1473,6 +1482,15 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewActionResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.previewApi.restart(ctx.workspaceScope, input);
+			}),
+		// ER-02: the only way a browser gets a preview session: a mutation from an
+		// already-authenticated board request, bound to that access lane. It never
+		// starts or stops a generation — with none live it refuses with a reason.
+		openGatewayEnvironment: workspaceProcedure
+			.input(runtimePreviewGatewayOpenRequestSchema)
+			.output(runtimePreviewGatewayOpenResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.openGateway(ctx.workspaceScope, input, ctx.previewAccessPolicy);
 			}),
 	}),
 	projects: t.router({

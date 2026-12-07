@@ -430,3 +430,141 @@ describe("resolveWorkspaceScopeFromRequest", () => {
 		});
 	});
 });
+
+// ---------------------------------------------------------------------------
+// ER-02: sibling-domain cookie hardening.
+//
+// The board and its previews share one registrable domain on purpose (so the
+// board session survives in the preview's frame context), which means a preview
+// host sits inside the board's *site*. Over HTTPS the session cookie carries
+// the `__Host-` prefix (a sibling cannot set or overwrite it) and is the only
+// name trusted; over plain HTTP both historical names are read and a request
+// smuggling two different values is answered as unauthenticated instead of
+// picking a winner. A TLS upgrade costs exactly one re-login, and the login
+// expires the stale unprefixed cookie so the jar holds one session value.
+// ---------------------------------------------------------------------------
+
+describe("session cookie hardening (ER-02)", () => {
+	let close: (() => Promise<void>) | null = null;
+
+	afterEach(async () => {
+		await close?.();
+		close = null;
+		revokeAndRegeneratePasscode();
+	});
+
+	it("issues the __Host- prefixed cookie over TLS, with Secure and no Domain", async () => {
+		const passcode = generatePasscode();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/passcode/verify`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ passcode }),
+		});
+		expect(response.status).toBe(200);
+		const setCookie = response.headers.get("set-cookie");
+		expect(setCookie).toContain("__Host-kanban_session=");
+		expect(setCookie).toContain("Secure");
+		expect(setCookie).toContain("Path=/");
+		expect(setCookie).not.toContain("Domain");
+	});
+
+	it("authenticates the __Host- session through the same gate", async () => {
+		generatePasscode();
+		const token = issueSession();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `__Host-kanban_session=${token}` },
+		});
+		expect(response.status).toBe(200);
+	});
+
+	it("trusts the __Host- value over TLS even beside a differing stale unprefixed cookie", async () => {
+		// The exact post-upgrade state a real browser lands in: the pre-PR TLS build
+		// issued a Secure 24h `kanban_session`, the new one issues `__Host-` on
+		// login, and the jar holds both values. Reading both (and disambiguating by
+		// refusing on mismatch) made every board request a permanent 401; TLS now
+		// trusts only the prefixed name, and login also expires the old cookie.
+		generatePasscode();
+		const token = issueSession();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const both = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=stale-pre-upgrade-value; __Host-kanban_session=${token}` },
+		});
+		expect(both.status).toBe(200);
+		const status = await fetch(`${server.baseUrl}/api/passcode/status`, {
+			headers: { cookie: `kanban_session=stale-pre-upgrade-value; __Host-kanban_session=${token}` },
+		});
+		expect((await status.json()) as { authenticated: boolean }).toEqual({ required: true, authenticated: true });
+		// A *stale-only* unprefixed cookie no longer authenticates over TLS — that is
+		// the one-time re-login the upgrade costs, and it is bounded because the
+		// login response expires the stale value (asserted in the verify test).
+		const staleOnly = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: "kanban_session=stale-pre-upgrade-value" },
+		});
+		expect(staleOnly.status).toBe(401);
+	});
+
+	it("TLS verify issues the prefixed cookie and expires the unprefixed leftover", async () => {
+		const passcode = generatePasscode();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/passcode/verify`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ passcode }),
+		});
+		expect(response.status).toBe(200);
+		const cookies = response.headers.getSetCookie();
+		expect(cookies).toHaveLength(2);
+		expect(cookies.find((entry) => entry.startsWith("__Host-kanban_session="))).toContain("Max-Age=86400");
+		const expired = cookies.find((entry) => entry.startsWith("kanban_session="));
+		expect(expired).toContain("kanban_session=;");
+		expect(expired).toContain("Max-Age=0");
+		expect(expired).toContain("Path=/");
+		expect(expired).toContain("Secure");
+		expect(expired).not.toContain("Domain");
+	});
+
+	it("plain-HTTP verify keeps issuing exactly one cookie (no expiring side effect on local boards)", async () => {
+		const passcode = generatePasscode();
+		const server = await startGateServer({ isRemoteMode: true, isTls: false });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/passcode/verify`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ passcode }),
+		});
+		const cookies = response.headers.getSetCookie();
+		expect(cookies).toHaveLength(1);
+		expect(cookies[0]).toContain("kanban_session=");
+		expect(cookies[0]).not.toContain("Max-Age=0");
+	});
+
+	it("treats a cookie-tossed pair of differing session values as unauthenticated", async () => {
+		generatePasscode();
+		const token = issueSession();
+		const server = await startGateServer({ isRemoteMode: true, isTls: false });
+		close = server.close;
+		// A sibling domain sharing the registrable domain cannot read the real
+		// token — it can only append a second cookie of its own choosing. Whichever
+		// value a naive server would pick, the ambiguity itself refuses.
+		const tossed = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=${token}; kanban_session=attacker-value` },
+		});
+		expect(tossed.status).toBe(401);
+		const tossedOtherOrder = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=attacker-value; __Host-kanban_session=${token}` },
+		});
+		expect(tossedOtherOrder.status).toBe(401);
+		// A single valid value (even alongside the other name repeated identically)
+		// is not ambiguity, and keeps working while a browser migrates names.
+		const sameValueTwice = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=${token}; __Host-kanban_session=${token}` },
+		});
+		expect(sameValueTwice.status).toBe(200);
+	});
+});
