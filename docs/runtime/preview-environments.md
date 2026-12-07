@@ -112,11 +112,17 @@ flag parser, because they are about *what a command means*:
   socket says, and reading that as "nothing to release" deletes the ownership record over a
   live container and network. Not-found wording is trusted only for `stop`, `rm` and
   `network remove` of a named object.
-- **`create` runs the image pull.** When the image is not cached, both engines pull it
-  inside `create`, so that one command needs a pull-sized budget (10 minutes here) while
-  every other command keeps the short one — a SIGKILLed pull looks exactly like a broken
-  profile, and reports as `timed out` rather than `exit code null`. Asserted as a per-call
-  budget, with exactly one command holding the long budget.
+- **`create` runs the image pull, and the pull has to be cancellable.** When the image is not
+  cached, both engines pull it inside `create`, so that one command needs a pull-sized budget
+  (10 minutes here) while every other command keeps the short one — a SIGKILLed pull looks exactly
+  like a broken profile, and reports as `timed out` rather than `exit code null`. Asserted as a
+  per-call budget, with exactly one command holding the long budget. The long budget is only
+  tolerable because every engine command in a launch also takes the launch's **abort signal**
+  (`PreviewCommandInput.signal`): `start()` holds the task's lifecycle chain until the launch
+  returns, so an uncancellable pull would make Stop, a worktree delete, project removal and
+  shutdown each wait up to 10 minutes for something the operator already cancelled. A command
+  killed by the abort is reported as a cancellation, never as a profile failure, and the label
+  based release cleans up whatever half-created network or container it left.
 - **Logs arrive on two streams.** The container has no TTY, so `docker logs` and
   `podman logs` put the process's own stderr on the *CLI's* stderr. Build errors, stack
   traces, and the read-only-filesystem failures this document tells operators to look for
@@ -216,6 +222,21 @@ GENERATION_ID,ROOT}`. Kanban's own environment is never inherited: the launch
 environment contains exactly the declared entries plus these.
 
 ## Lifecycle, cleanup, and ownership
+
+
+**The ownership record names the engine that created the objects** (`engine`, optional because
+records from an earlier build have none). Cleanup must ask *that* engine: docker asked about a
+podman container answers an empty `ps --filter label=...` with exit 0, and an empty listing on exit
+0 is precisely the proof of absence `release` and `reconcileOrphans` are allowed to act on. So
+`release` uses `handle.engine`, and if that engine cannot be driven now the release is blocked with
+a reason naming it — which is better than blocking merely because this process would have chosen
+differently, since podman objects can be released from a process whose `auto` now prefers docker.
+Reconciliation narrows to the recorded engine when there is one, and otherwise scans **every**
+engine the host offers; if any of them cannot be probed, the outcome is `blocked` ("no engine found
+this generation's objects, but podman could not be asked"), never `absent`. The engine is also
+written as the `io.kanban.preview.engine` label for operators reading `ps`/`network ls`, but nothing
+filters on it: an engine cannot list the other engine's objects, so a label cannot tell you what a
+missing engine is holding.
 
 States: `absent`, `stopped`, `starting`, `ready`, `stopping`, `failed`, with launch
 stages (`validated` → `worktree_ready` → `mounts_planned` → `secrets_resolved` →

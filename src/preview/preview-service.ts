@@ -792,6 +792,9 @@ export class TaskPreviewService {
 			generationId: record.generationId,
 			ownershipToken: record.ownershipToken,
 			backendId: record.backendId ?? record.containerName,
+			// The engine that created these objects, not the one this process would choose. Asking
+			// the wrong engine returns an empty listing, and an empty listing is a proof of absence.
+			engine: record.engine ?? null,
 			containerName: record.containerName,
 			networkName: record.networkName,
 			image: record.image,
@@ -853,31 +856,42 @@ export class TaskPreviewService {
 			networkName,
 			operatorEnv,
 		});
-		const handle = await runner.launch(request, {
-			signal: runtime.abort.signal,
-			onLog: (line) => {
-				this.appendLogLine(runtime, line);
-			},
-			onExit: (event) => {
-				if (this.runtimes.get(taskId)?.generationId !== event.generationId) {
-					// A late event from an older generation must not end this one.
-					return;
-				}
-				runtime.exitReason = event.reason;
-				this.appendLogLine(runtime, `the dev server ${event.reason}`);
-				if (runtime.state === "starting" || runtime.state === "ready") {
-					runtime.state = "failed";
-					runtime.stage = "failed";
-					runtime.failure = buildFailure(
-						"exit",
-						runtime.stage,
-						`The preview process ${event.reason}.`,
-						this.now(),
-					);
-					this.snapshots.delete(taskId);
-				}
-			},
-		});
+		// `launch` is where the long engine work happens (the image pull is part of `create`), and
+		// cancellation reaches it by killing the child, so a cancelled launch must read as a
+		// cancellation rather than as whatever error the killed command reports.
+		let handle: PreviewStartedHandle;
+		try {
+			handle = await runner.launch(request, {
+				signal: runtime.abort.signal,
+				onLog: (line) => {
+					this.appendLogLine(runtime, line);
+				},
+				onExit: (event) => {
+					if (this.runtimes.get(taskId)?.generationId !== event.generationId) {
+						// A late event from an older generation must not end this one.
+						return;
+					}
+					runtime.exitReason = event.reason;
+					this.appendLogLine(runtime, `the dev server ${event.reason}`);
+					if (runtime.state === "starting" || runtime.state === "ready") {
+						runtime.state = "failed";
+						runtime.stage = "failed";
+						runtime.failure = buildFailure(
+							"exit",
+							runtime.stage,
+							`The preview process ${event.reason}.`,
+							this.now(),
+						);
+						this.snapshots.delete(taskId);
+					}
+				},
+			});
+		} catch (error) {
+			if (runtime.abort.signal.aborted) {
+				throw new PreviewLaunchError("cancelled", "The preview launch was cancelled while it started.");
+			}
+			throw error;
+		}
 		runtime.handle = handle;
 		if (runtime.abort.signal.aborted) {
 			// Stopped while the engine was creating the container.
@@ -885,6 +899,7 @@ export class TaskPreviewService {
 		}
 		await this.writeOwnershipRecord(ownershipId, runtime, runner, profile, {
 			backendId: handle.backendId,
+			engine: handle.engine ?? runner.engineName ?? null,
 			phase: "live",
 			containerName,
 			networkName,
@@ -984,6 +999,8 @@ export class TaskPreviewService {
 		profile: RuntimePreviewEffectiveProfile,
 		state: {
 			backendId: string | null;
+			/** Which engine owns the objects; see `PreviewOwnershipRecord["engine"]`. */
+			engine?: string | null;
 			phase: PreviewOwnershipRecord["phase"];
 			containerName: string;
 			networkName: string;
@@ -998,6 +1015,7 @@ export class TaskPreviewService {
 			generationId: runtime.generationId,
 			ownershipToken: runtime.ownershipToken,
 			runnerId: runner.id,
+			engine: state.engine ?? runner.engineName ?? null,
 			backendId: state.backendId,
 			containerName: state.containerName,
 			networkName: state.networkName,

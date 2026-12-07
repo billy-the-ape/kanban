@@ -41,6 +41,17 @@ export interface FakePreviewOptions {
 	/** Delay before the launch resolves, so a Stop can race it. */
 	launchDelayMs?: number;
 	/**
+	 * Park the launch until the caller aborts, the way a cold image pull does: the engine command
+	 * is still running when Stop arrives, and only a child killed by the abort lets the task's
+	 * lifecycle chain move on. Ends by throwing, as a killed `create` would.
+	 */
+	launchBlocksUntilAborted?: boolean;
+	/**
+	 * Run when a launch is asked to block until abort, so a test can assert the launch really
+	 * reached the engine-work stage instead of returning before it.
+	 */
+	onLaunchBlocked?: () => void;
+	/**
 	 * Run after the leftover objects have been released but before the outcomes are returned.
 	 * Reconciling orphans costs several engine commands per record in the real runner, so a
 	 * caller can start a preview for the same task in that window; this hook makes that
@@ -63,6 +74,8 @@ interface FakeGeneration {
 export class LoopbackFixturePreviewRunner implements PreviewRunner {
 	readonly id = "loopback-fixture";
 	readonly displayName = "In-process fixture preview runner";
+	/** Stands in for `podman`/`docker`: recorded in the ownership record like a real engine. */
+	readonly engineName = "loopback";
 
 	private readonly generations = new Map<string, FakeGeneration>();
 	private readonly launches: PreviewLaunchRequest[] = [];
@@ -170,6 +183,18 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 				timer.unref?.();
 			});
 		}
+		if (this.options.launchBlocksUntilAborted) {
+			this.options.onLaunchBlocked?.();
+			await new Promise<void>((resolve) => {
+				if (events.signal.aborted) {
+					resolve();
+					return;
+				}
+				events.signal.addEventListener("abort", () => resolve(), { once: true });
+			});
+			// What an engine command that the abort killed looks like from the caller's side.
+			throw new Error("The engine command was cancelled by Kanban.");
+		}
 		if (events.signal.aborted) {
 			throw new Error("fixture launch aborted before it started");
 		}
@@ -186,6 +211,7 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 			generationId: request.generationId,
 			ownershipToken: request.ownershipToken,
 			backendId: `fixture-${request.generationId.slice(0, 8)}`,
+			engine: this.engineName,
 			containerName: request.containerName,
 			networkName: request.networkName,
 			image: request.image,
@@ -271,6 +297,8 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 				generationId: record.generationId,
 				ownershipToken: record.ownershipToken,
 				backendId: record.backendId ?? record.containerName,
+				// Released on the engine the record names, exactly as the container runner does.
+				engine: record.engine ?? null,
 				containerName: record.containerName,
 				networkName: record.networkName,
 				image: record.image,

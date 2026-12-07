@@ -4,7 +4,7 @@ import { chmod, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimePreviewEffectiveProfile } from "../../../src/core/api-contract";
 import {
@@ -26,6 +26,7 @@ import {
 	type PreviewContainerRunnerOptions,
 	writePreviewEnvFile,
 } from "../../../src/preview/preview-container-runner";
+import type { PreviewOwnershipRecord } from "../../../src/preview/preview-ownership";
 import {
 	PREVIEW_LABEL_TOKEN,
 	type PreviewCommandInput,
@@ -1009,5 +1010,214 @@ describe("readiness probe script", () => {
 		const refused = await probeWithWget("wget: can't connect to remote host: Connection refused\n", 1);
 		expect(refused?.status).toBe("");
 		expect(refused?.code).not.toBe(0);
+	});
+});
+
+function orphanRecord(engine?: string | null): PreviewOwnershipRecord {
+	return {
+		ownershipId: `${WORKSPACE_ID}:${TASK_ID}`,
+		workspaceId: WORKSPACE_ID,
+		workspacePath: "/repo/alpha",
+		taskId: TASK_ID,
+		generationId: GENERATION_ID,
+		ownershipToken: OWNERSHIP_TOKEN,
+		runnerId: "container",
+		...(engine === undefined ? {} : { engine }),
+		backendId: "c9",
+		containerName: "kanban-preview-a1b2c3d4e5f6-aaaaa11111-deadbeefdead",
+		networkName: createInput.networkName,
+		image: "node:22-slim",
+		internalPort: 5174,
+		worktreePath: WORKTREE_PATH,
+		phase: "live",
+		startedAt: 1,
+		updatedAt: 1,
+	};
+}
+
+/** A stub that can answer per-engine, which `createEngineStub` cannot. */
+function engineAwareStub(answer: (engine: string, args: readonly string[]) => PreviewCommandResult) {
+	const commands: string[] = [];
+	const runCommand = vi.fn(async (input: PreviewCommandInput) => {
+		const key = [input.command, ...input.args].join(" ");
+		commands.push(key);
+		return answer(input.command, input.args);
+	});
+	return { runCommand: runCommand as unknown as NonNullable<PreviewContainerRunnerOptions["runCommand"]>, commands };
+}
+
+describe("launch cancellation and recorded engines", () => {
+	// `launch` writes a resolved-secret env file under the preview state directory, so these tests
+	// need the same redirect every other suite in this file applies - without it the writes land
+	// in the developer's real ~/.cline/kanban/preview/env.
+	let stateDir = "";
+
+	beforeEach(async () => {
+		stateDir = await mkdtemp(join(tmpdir(), "kanban-preview-runner-cancel-"));
+		process.env.KANBAN_PREVIEW_STATE_DIR = stateDir;
+	});
+
+	afterEach(async () => {
+		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		await rm(stateDir, { recursive: true, force: true });
+	});
+
+	it("kills an engine command that is still running when the launch is cancelled", async () => {
+		// `create` is where the image pull happens, and it is the one engine command budgeted in
+		// minutes. `start()` holds the task's lifecycle chain until the launch returns, so without
+		// the signal Stop, a worktree delete, project removal and shutdown each queued behind a
+		// cold pull - and a killed pull looked like a broken profile.
+		let enteredCreate: () => void = () => undefined;
+		const createStarted = new Promise<void>((resolve) => {
+			enteredCreate = resolve;
+		});
+		const signals: (AbortSignal | undefined)[] = [];
+		const commands: string[] = [];
+		const runCommand = vi.fn(async (input: PreviewCommandInput) => {
+			const key = [input.command, ...input.args].join(" ");
+			commands.push(key);
+			signals.push(input.signal);
+			if (input.args[0] === "create") {
+				await new Promise<void>((resolve) => {
+					enteredCreate();
+					input.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return input.signal?.aborted
+					? {
+							exitCode: null,
+							stdout: "",
+							stderr: "",
+							error: "The engine command was cancelled by Kanban.",
+							timedOut: false,
+						}
+					: ok("containerid123");
+			}
+			return ok(input.args[0] === "version" || input.args[0] === "info" ? "" : "");
+		});
+		const controller = new AbortController();
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: runCommand as unknown as NonNullable<PreviewContainerRunnerOptions["runCommand"]>,
+		});
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+		const launching = runner.launch(launchRequest(), {
+			onLog: () => undefined,
+			onExit: () => undefined,
+			signal: controller.signal,
+		});
+		await createStarted;
+		controller.abort();
+		await expect(launching).rejects.toThrow("cancelled");
+		// Every long-lived step was cancellable, and nothing was started after the abort.
+		expect(commands.some((entry) => entry.includes(" network create "))).toBe(true);
+		expect(signals.filter((signal) => signal !== undefined).length).toBeGreaterThanOrEqual(2);
+		expect(commands.some((entry) => entry.includes(" start "))).toBe(false);
+		expect(commands.some((entry) => entry.includes(" wait "))).toBe(false);
+	});
+
+	it("creates nothing once the launch has been cancelled", async () => {
+		const stub = createEngineStub();
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+		const controller = new AbortController();
+		controller.abort();
+		await expect(
+			runner.launch(launchRequest(), { onLog: () => undefined, onExit: () => undefined, signal: controller.signal }),
+		).rejects.toThrow("cancelled");
+		// A cancellation that arrived before the first engine command must not create a network,
+		// let alone pull an image nobody is waiting for. (Only the availability probe ran.)
+		expect(stub.commands.filter((entry) => entry.includes("create") || entry.includes(" start "))).toEqual([]);
+	});
+
+	it("records which engine wrote the labels it puts on every object", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "create" ? ok("containerid123") : null),
+		});
+		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
+		await runner.inspectAvailability();
+		await runner.launch(launchRequest(), NO_EVENTS);
+		// An operator looking at `ps`/`network ls` on a two-engine host can tell which engine a
+		// leftover belongs to. Nothing filters on it, since an engine cannot list the other's.
+		expect(stub.commands.some((entry) => entry.includes("--label io.kanban.preview.engine=podman"))).toBe(true);
+	});
+
+	it("releases through the engine the record names, not the one this process resolved", async () => {
+		const stub = engineAwareStub(() => ok());
+		const runner = createPreviewContainerRunner({ engine: "docker", runCommand: stub.runCommand });
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+		const outcome = await runner.release({ ...releaseHandle(), engine: "podman" });
+		expect(outcome.released).toBe(true);
+		const asked = stub.commands.filter(
+			(entry) =>
+				entry.includes(" ps ") ||
+				entry.includes(" network ls ") ||
+				entry.includes(" rm ") ||
+				entry.includes(" stop "),
+		);
+		expect(asked.length).toBeGreaterThan(0);
+		expect(asked.every((entry) => entry.startsWith("podman "))).toBe(true);
+		expect(stub.commands.some((entry) => entry.startsWith("docker ps"))).toBe(false);
+	});
+
+	it("blocks a release when the recorded engine has gone, rather than trust the current engine's empty listing", async () => {
+		// podman held this preview; the host now drives docker, which dutifully reports no such
+		// labelled object. Reading that as proven absence deletes the ownership record - and the
+		// caller then deletes the task's worktree - under a running podman container.
+		const stub = engineAwareStub((engine, args) => {
+			if (engine === "podman" && (args[0] === "version" || args[0] === "info")) {
+				return fail("podman: command not found", 127);
+			}
+			return ok();
+		});
+		const runner = createPreviewContainerRunner({ engine: "docker", runCommand: stub.runCommand });
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+		const outcome = await runner.release({ ...releaseHandle(), engine: "podman" });
+		expect(outcome.released).toBe(false);
+		expect(outcome.reason).toContain("podman");
+	});
+
+	it("releases an orphan on the engine its record names, not the one auto would prefer", async () => {
+		// `auto` prefers podman, and podman truthfully reports no such labelled object. The record
+		// says docker wrote it, and docker is where the leftover actually is - asking the preferred
+		// engine instead would report "absent", drop the record, and let the worktree be deleted
+		// under a running container.
+		const stub = engineAwareStub((engine, args) => {
+			if (args[0] === "ps") {
+				// The listing format is `id|name|state`.
+				return ok(engine === "docker" ? "c9|kanban-preview-a1b2c3d4e5f6-aaaaa11111-deadbeefdead|running" : "");
+			}
+			return ok();
+		});
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		const [outcome] = await runner.reconcileOrphans([orphanRecord("docker")]);
+		expect(outcome?.action).toBe("released");
+		expect(stub.commands.some((entry) => entry.includes("docker rm --force c9"))).toBe(true);
+		// Narrowed to the recorded engine: no scan of the preferred one.
+		expect(stub.commands.some((entry) => entry.startsWith("podman ps"))).toBe(false);
+	});
+
+	it("blocks an orphan whose record names no engine when one engine on the host cannot answer", async () => {
+		// podman is installed but broken and docker lists nothing, so the container podman may
+		// still hold has not been looked for. That is unknown ownership, not absence: the record
+		// must survive so a later startup asks again.
+		const stub = engineAwareStub((engine, args) => {
+			if (engine === "podman" && (args[0] === "version" || args[0] === "info")) {
+				return fail("podman: cannot connect", 125);
+			}
+			return ok();
+		});
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		const [outcome] = await runner.reconcileOrphans([orphanRecord()]);
+		expect(outcome?.action).toBe("blocked");
+		expect(outcome?.detail).toContain("podman");
+	});
+
+	it("proves an engine-less orphan absent only when every engine the host offers was asked", async () => {
+		const stub = engineAwareStub(() => ok(""));
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		const [outcome] = await runner.reconcileOrphans([orphanRecord()]);
+		expect(outcome?.action).toBe("absent");
+		expect(stub.commands.some((entry) => entry.startsWith("podman ps"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.startsWith("docker ps"))).toBe(true);
 	});
 });

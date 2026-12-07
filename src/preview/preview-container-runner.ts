@@ -57,6 +57,7 @@ import {
 	PREVIEW_CONTAINER_PREFIX,
 	PREVIEW_NETWORK_PREFIX,
 	type PreviewAvailability,
+	type PreviewCommandInput,
 	type PreviewCommandResult,
 	type PreviewLaunchEvents,
 	type PreviewLaunchRequest,
@@ -107,12 +108,7 @@ export type PreviewEnvFileWriter = (env: Record<string, string>, generationId: s
 export interface PreviewContainerRunnerOptions {
 	/** `auto` prefers rootless podman and falls back to docker. */
 	engine?: PreviewContainerEngine | "auto";
-	runCommand?: (input: {
-		command: string;
-		args: string[];
-		env: Record<string, string>;
-		timeoutMs: number;
-	}) => Promise<PreviewCommandResult>;
+	runCommand?: (input: PreviewCommandInput) => Promise<PreviewCommandResult>;
 	openAttached?: PreviewAttachedRunner;
 	writeEnvFile?: PreviewEnvFileWriter;
 	now?: () => number;
@@ -149,8 +145,21 @@ export async function runEngineCommand(input: {
 	args: string[];
 	env: Record<string, string>;
 	timeoutMs: number;
+	signal?: AbortSignal;
 }): Promise<PreviewCommandResult> {
 	return await new Promise((resolve) => {
+		// An already-cancelled launch must not touch the engine at all: `create` would start an
+		// image pull whose result nobody is waiting for.
+		if (input.signal?.aborted) {
+			resolve({
+				exitCode: null,
+				stdout: "",
+				stderr: "",
+				error: "The engine command was cancelled before it started.",
+				timedOut: false,
+			});
+			return;
+		}
 		let child: ReturnType<typeof spawn>;
 		try {
 			child = spawn(input.command, input.args, {
@@ -172,10 +181,18 @@ export async function runEngineCommand(input: {
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
+		let cancelled = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			child.kill("SIGKILL");
 		}, input.timeoutMs);
+		const cancel = (): void => {
+			cancelled = true;
+			child.kill("SIGKILL");
+		};
+		if (input.signal) {
+			input.signal.addEventListener("abort", cancel, { once: true });
+		}
 		child.stdout?.setEncoding("utf8");
 		child.stderr?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => {
@@ -194,7 +211,20 @@ export async function runEngineCommand(input: {
 		});
 		child.on("close", (code) => {
 			clearTimeout(timer);
-			resolve({ exitCode: code, stdout, stderr, error: null, timedOut });
+			input.signal?.removeEventListener("abort", cancel);
+			// A cancelled child is neither a timeout nor an engine failure; the caller owns the
+			// signal and turns it into a cancellation.
+			resolve(
+				cancelled
+					? {
+							exitCode: null,
+							stdout,
+							stderr,
+							error: "The engine command was cancelled by Kanban.",
+							timedOut: false,
+						}
+					: { exitCode: code, stdout, stderr, error: null, timedOut },
+			);
 		});
 	});
 }
@@ -315,6 +345,23 @@ function isNotFoundFailure(result: PreviewCommandResult): boolean {
 	return text.includes("no such") || text.includes("not found") || text.includes("does not exist");
 }
 
+/**
+ * The engine command was killed because the caller cancelled the launch. Reported as a plain
+ * error: the caller owns the abort signal, so it — not the runner — decides whether an aborted
+ * launch is a cancellation or a failure (`runLaunch` in the service).
+ */
+function launchCancelled(): Error {
+	return new Error("The preview launch was cancelled while the engine was preparing the container.");
+}
+
+/**
+ * The engine a record names, when this build recognises it. Anything else — an older record with
+ * no engine, or a runner id that is not an engine — is `null`, meaning "unknown", never "absent".
+ */
+function recordedEngine(value: string | null | undefined): PreviewContainerEngine | null {
+	return value === "podman" || value === "docker" ? value : null;
+}
+
 export class PreviewContainerRunner implements PreviewRunner {
 	readonly id = "container";
 	readonly displayName = "Linux rootless container runner";
@@ -345,6 +392,80 @@ export class PreviewContainerRunner implements PreviewRunner {
 
 	get engine(): PreviewContainerEngine | null {
 		return this.resolvedEngine;
+	}
+
+	/** Written into every ownership record, so cleanup can ask this engine again later. */
+	get engineName(): string | null {
+		return this.resolvedEngine;
+	}
+
+	/**
+	 * Which engine to ask for a generation's objects.
+	 *
+	 * A record that names an engine is asked for *that* engine even when this process would have
+	 * chosen the other one: an empty `ps --filter label=...` from docker says nothing about a
+	 * container podman still holds, and an empty listing is exactly what `release` reads as
+	 * "proven absent" — which then lets the caller delete the ownership record and the task's
+	 * worktree underneath a live container. An engine that cannot be driven now is a blocker, not
+	 * silence. Only a record that names no engine (written before this existed) falls back to this
+	 * process's choice.
+	 */
+	private async engineForOwnership(
+		recorded: string | null | undefined,
+	): Promise<{ ok: true; engine: PreviewContainerEngine } | { ok: false; reason: string }> {
+		const named = recordedEngine(recorded);
+		if (named === null) {
+			if (this.resolvedEngine) {
+				return { ok: true, engine: this.resolvedEngine };
+			}
+			return {
+				ok: false,
+				reason:
+					"The ownership record names no engine and this process has not probed one, so no engine can be asked whether the objects are gone.",
+			};
+		}
+		if (named === this.resolvedEngine) {
+			return { ok: true, engine: named };
+		}
+		// Probing does not change this process's choice for the next launch: the objects this
+		// record describes belong to `named`, whoever `auto` would pick tomorrow.
+		const availability = await this.probeEngine(named);
+		if (!availability.ok) {
+			return {
+				ok: false,
+				reason: `The record was written by ${named}, which this host cannot drive now (${availability.reason ?? "unavailable"}); asking ${this.resolvedEngine ?? "the engine chosen now"} cannot prove those objects absent.`,
+			};
+		}
+		return { ok: true, engine: named };
+	}
+
+	/**
+	 * Engines to consult for one orphan record. A record that names an engine narrows the scan to
+	 * that engine; a record that names none must be looked for on every engine this host offers,
+	 * and an engine that cannot be probed is reported as unasked — an object it might be holding
+	 * has not been proven absent.
+	 */
+	private async enginesForOrphanScan(recorded: string | null | undefined): Promise<{
+		usable: PreviewContainerEngine[];
+		unusable: string[];
+	}> {
+		const named = recordedEngine(recorded);
+		const candidates: PreviewContainerEngine[] = named
+			? [named]
+			: this.engineChoice === "auto"
+				? ["podman", "docker"]
+				: [this.engineChoice];
+		const usable: PreviewContainerEngine[] = [];
+		const unusable: string[] = [];
+		for (const candidate of candidates) {
+			const availability = await this.probeEngine(candidate);
+			if (availability.ok) {
+				usable.push(candidate);
+			} else {
+				unusable.push(`${candidate}: ${availability.reason ?? "unavailable"}`);
+			}
+		}
+		return { usable, unusable };
 	}
 
 	private get env(): Record<string, string> {
@@ -418,6 +539,9 @@ export class PreviewContainerRunner implements PreviewRunner {
 			taskId: request.scope.taskId,
 			generationId: request.generationId,
 			ownershipToken: request.ownershipToken,
+			// Forensic only (see `PREVIEW_LABEL_ENGINE`): the record, not the label, is what tells
+			// a later cleanup which engine to ask.
+			engine,
 		};
 		const directory =
 			request.profile.directory === "."
@@ -425,11 +549,22 @@ export class PreviewContainerRunner implements PreviewRunner {
 				: `${request.containerWorktreeRoot}/${request.profile.directory}`;
 		const containerHome = "/home/preview";
 
+		if (events.signal.aborted) {
+			// Stop, a worktree delete, project removal and shutdown all wait behind this call, so
+			// a cancellation that arrives before the first engine command must not create anything.
+			throw launchCancelled();
+		}
 		const network = await this.runCommand({
 			...buildNetworkCreateCommand(engine, request.networkName, labels),
 			env: this.env,
 			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			signal: events.signal,
 		});
+		if (events.signal.aborted) {
+			// A cancelled `network create` leaves at most the network, which the caller's label-based
+			// release removes. Reading its output as a failure would blame the profile instead.
+			throw launchCancelled();
+		}
 		if (network.error !== null || network.exitCode !== 0) {
 			throw new Error(commandFailure(network, `creating private network ${request.networkName}`));
 		}
@@ -444,6 +579,9 @@ export class PreviewContainerRunner implements PreviewRunner {
 				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
 			});
 			throw error;
+		}
+		if (events.signal.aborted) {
+			throw launchCancelled();
 		}
 
 		let containerId = "";
@@ -468,7 +606,15 @@ export class PreviewContainerRunner implements PreviewRunner {
 				}),
 				env: this.env,
 				timeoutMs: ENGINE_CREATE_TIMEOUT_MS,
+				// `create` is where the image pull happens, and it is the one engine command whose
+				// budget is measured in minutes. Without the signal it would run to completion (or be
+				// SIGKILLed at 10 minutes) while Stop, a worktree delete, project removal and
+				// shutdown waited behind the task's lifecycle chain.
+				signal: events.signal,
 			});
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
 			if (created.error !== null || created.exitCode !== 0) {
 				throw new Error(commandFailure(created, "creating the preview container"));
 			}
@@ -484,11 +630,18 @@ export class PreviewContainerRunner implements PreviewRunner {
 		// stream tolerates a container that has not run yet; the exit waiter must not.
 		this.attachLogs(engine, containerId, events);
 
+		if (events.signal.aborted) {
+			throw launchCancelled();
+		}
 		const started = await this.runCommand({
 			...buildContainerStartCommand(engine, containerId),
 			env: this.env,
 			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			signal: events.signal,
 		});
+		if (events.signal.aborted) {
+			throw launchCancelled();
+		}
 		const handle: PreviewStartedHandle = {
 			generationId: request.generationId,
 			ownershipToken: request.ownershipToken,
@@ -626,7 +779,12 @@ export class PreviewContainerRunner implements PreviewRunner {
 	 * only removed when this feature named it.
 	 */
 	async release(handle: PreviewStartedHandle): Promise<PreviewReleaseResult> {
-		const engine = this.requireEngine();
+		// The engine recorded when the objects were created, not the one this process resolved.
+		const chosen = await this.engineForOwnership(handle.engine);
+		if (!chosen.ok) {
+			return { released: false, reason: chosen.reason };
+		}
+		const engine = chosen.engine;
 		const containers = await this.runCommand({
 			...buildContainerListByTokenCommand(engine, handle.ownershipToken),
 			env: this.env,
@@ -719,82 +877,112 @@ export class PreviewContainerRunner implements PreviewRunner {
 				});
 				continue;
 			}
-			const availability = await this.inspectAvailability();
-			if (!availability.ok) {
+			const engines = await this.enginesForOrphanScan(record.engine);
+			if (engines.usable.length === 0) {
 				outcomes.push({
 					ownershipId: record.ownershipId,
 					action: "blocked",
-					detail: availability.reason ?? "the container engine is unavailable",
+					detail: engines.unusable.join("; ") || "no container engine is usable on this host",
 				});
 				continue;
 			}
-			const engine = this.requireEngine();
-			const listed = await this.runCommand({
-				...buildContainerListByTokenCommand(engine, record.ownershipToken),
-				env: this.env,
-				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
-			});
-			if (listed.error !== null || listed.exitCode !== 0) {
-				outcomes.push({
-					ownershipId: record.ownershipId,
-					action: "blocked",
-					detail: commandFailure(listed, "listing orphan preview containers"),
-				});
-				continue;
-			}
-			const found = this.filterOwnedContainers(parseIdNameStateLines(listed.stdout));
+			// One record may have to be released on the engine it names while a second record from
+			// an older build is searched across both; absence is only proven where a scan was run.
 			let blocked: string | null = null;
-			for (const entry of found) {
-				const removed = await this.runCommand({
-					...buildContainerRemoveCommand(engine, entry.id),
-					env: this.env,
-					timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
-				});
-				if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
-					blocked = commandFailure(removed, `removing orphan preview container ${entry.name || entry.id}`);
+			let releasedContainers = 0;
+			for (const engine of engines.usable) {
+				const scan = await this.releaseOrphanGeneration(engine, record);
+				releasedContainers += scan.containers;
+				if (scan.blocked !== null) {
+					blocked = scan.blocked;
 					break;
-				}
-			}
-			const networks = await this.runCommand({
-				...buildNetworkListCommand(engine, record.ownershipToken),
-				env: this.env,
-				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
-			});
-			// A listing is only conclusive on exit 0; see `releaseNetworks`.
-			if (networks.error !== null || networks.exitCode !== 0) {
-				// A listing that failed is not a listing that came back empty: reporting
-				// "released"/"absent" here would drop the ownership record over a private
-				// network that is still attached.
-				blocked = blocked ?? commandFailure(networks, "listing orphan preview networks");
-			} else if (networks.error === null && networks.exitCode === 0) {
-				for (const name of parseNetworkNames(networks.stdout)) {
-					if (!name.startsWith(PREVIEW_NETWORK_PREFIX)) {
-						continue;
-					}
-					const removed = await this.runCommand({
-						...buildNetworkRemoveCommand(engine, name),
-						env: this.env,
-						timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
-					});
-					if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
-						blocked = blocked ?? commandFailure(removed, `removing orphan preview network ${name}`);
-					}
 				}
 			}
 			if (blocked) {
 				outcomes.push({ ownershipId: record.ownershipId, action: "blocked", detail: blocked });
 				continue;
 			}
+			if (releasedContainers === 0 && engines.unusable.length > 0) {
+				// Nothing was found on the engines that answered, but an engine that could not be
+				// driven may well be the one holding this generation, so this is unknown ownership
+				// and the record must survive.
+				outcomes.push({
+					ownershipId: record.ownershipId,
+					action: "blocked",
+					detail: `no engine found this generation's objects, but ${engines.unusable.join(", ")} could not be asked, so their absence is not proven.`,
+				});
+				continue;
+			}
 			outcomes.push({
 				ownershipId: record.ownershipId,
-				action: found.length > 0 ? "released" : "absent",
+				action: releasedContainers > 0 ? "released" : "absent",
 				detail:
-					found.length > 0
-						? `released ${found.length} leftover container(s) and their private network`
+					releasedContainers > 0
+						? `released ${releasedContainers} leftover container(s) and their private network`
 						: "no leftover engine object carries this generation's ownership label",
 			});
 		}
 		return outcomes;
+	}
+
+	/**
+	 * Release one orphan record's objects on one engine. A listing is only conclusive on exit 0
+	 * (see `release`), and a network is only removed once nothing of ours is attached to it.
+	 */
+	private async releaseOrphanGeneration(
+		engine: PreviewContainerEngine,
+		record: PreviewOwnershipRecord,
+	): Promise<{ blocked: string | null; containers: number }> {
+		const listed = await this.runCommand({
+			...buildContainerListByTokenCommand(engine, record.ownershipToken),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		if (listed.error !== null || listed.exitCode !== 0) {
+			return { blocked: commandFailure(listed, "listing orphan preview containers"), containers: 0 };
+		}
+		const found = this.filterOwnedContainers(parseIdNameStateLines(listed.stdout));
+		for (const entry of found) {
+			const removed = await this.runCommand({
+				...buildContainerRemoveCommand(engine, entry.id),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+				return {
+					blocked: commandFailure(removed, `removing orphan preview container ${entry.name || entry.id}`),
+					containers: 0,
+				};
+			}
+		}
+		const networks = await this.runCommand({
+			...buildNetworkListCommand(engine, record.ownershipToken),
+			env: this.env,
+			timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+		});
+		// A listing that failed is not a listing that came back empty: reporting
+		// "released"/"absent" here would drop the ownership record over a private network
+		// that is still attached.
+		if (networks.error !== null || networks.exitCode !== 0) {
+			return { blocked: commandFailure(networks, "listing orphan preview networks"), containers: found.length };
+		}
+		for (const name of parseNetworkNames(networks.stdout)) {
+			if (!name.startsWith(PREVIEW_NETWORK_PREFIX)) {
+				continue;
+			}
+			const removed = await this.runCommand({
+				...buildNetworkRemoveCommand(engine, name),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+				return {
+					blocked: commandFailure(removed, `removing orphan preview network ${name}`),
+					containers: found.length,
+				};
+			}
+		}
+		return { blocked: null, containers: found.length };
 	}
 }
 

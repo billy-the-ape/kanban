@@ -766,4 +766,108 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(stopped.stopped).toEqual(["t1"]);
 		expect(stopped.blocked).toEqual([]);
 	});
+
+	it("cancels a launch that is still inside the engine work and releases it promptly", async () => {
+		// ER-01 promises Stop cancels a launch in progress. That promise used to break exactly
+		// here, in the engine work: `create` is where the image pull happens, it is budgeted in
+		// minutes, and the task's lifecycle chain is held until the launch returns - so Stop, a
+		// worktree delete, project removal and shutdown each queued behind a cold pull. What has
+		// to unblock them is the abort killing the child, not the engine finishing.
+		let blockedLaunch = false;
+		const runner = new LoopbackFixturePreviewRunner({
+			launchBlocksUntilAborted: true,
+			onLaunchBlocked: () => {
+				blockedLaunch = true;
+			},
+		});
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => runner,
+			getProjectProfile: async () => harness.profile,
+			getTaskOverride: async () => null,
+			getSecretResolver: () => null,
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: await harness.ensureWorktree("t1"), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+			warn: () => undefined,
+		});
+		const started = service.start("t1");
+		await vi.waitFor(() => expect(blockedLaunch).toBe(true));
+		// The launch is parked at the engine, exactly as a pull would, with a `launching` ownership
+		// record already written for it.
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record?.phase).toBe("launching");
+
+		const beganAt = Date.now();
+		const stopped = await service.stop("t1");
+		expect(Date.now() - beganAt).toBeLessThan(5_000);
+		expect(stopped.ok).toBe(true);
+		// A cancelled launch is a cancellation, not a broken profile: the start response carries no
+		// failure, so the card does not keep an error for a pull the operator stopped on purpose.
+		const startResponse = await started;
+		expect(startResponse.failure ?? null).toBeNull();
+		// Released through the stored record (the launch never returned a handle), and nothing is
+		// left live or recorded for the task.
+		expect(runner.releasedHandles.length).toBeGreaterThanOrEqual(1);
+		expect(runner.liveGenerationIds).toEqual([]);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+		await runner.dispose();
+	});
+
+	it("records the engine that created a generation and still reads one that names none", async () => {
+		// Cleanup must ask the engine that owns the objects. docker asked about a podman container
+		// answers "no such labelled object", and an empty listing is what a release reads as
+		// proven absence - so the engine has to outlive the process that picked it.
+		await writePreviewOwnership({
+			ownershipId: `${WORKSPACE_ID}:engine-a`,
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			taskId: "engine-a",
+			generationId: "gen-engine-a",
+			ownershipToken: "0123456789abcdef0123456789abcdef01234567",
+			runnerId: "container",
+			engine: "podman",
+			backendId: "c1",
+			containerName: "kanban-preview-engine-a",
+			networkName: "kanban-preview-engine-a",
+			image: "node:22-slim",
+			internalPort: 5174,
+			worktreePath: "/repo/alpha",
+			phase: "live",
+			startedAt: 1,
+			updatedAt: 1,
+		});
+		const written = await readPreviewOwnershipState(`${WORKSPACE_ID}:engine-a`);
+		expect(written.unreadable).toBe(false);
+		expect(written.record?.engine).toBe("podman");
+
+		// A record from a build that recorded no engine is *unknown* ownership, so it has to keep
+		// parsing - dropping it here would read as "no record" and clear the way for a worktree
+		// delete under a container whose engine is still running.
+		const legacy = {
+			ownershipId: `${WORKSPACE_ID}:engine-b`,
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			taskId: "engine-b",
+			generationId: "gen-engine-b",
+			ownershipToken: "0123456789abcdef0123456789abcdef01234567",
+			runnerId: "container",
+			backendId: "c2",
+			containerName: "kanban-preview-engine-b",
+			networkName: "kanban-preview-engine-b",
+			image: "node:22-slim",
+			internalPort: 5174,
+			worktreePath: "/repo/alpha",
+			phase: "live",
+			startedAt: 1,
+			updatedAt: 1,
+		};
+		await writeFile(getPreviewOwnershipPath(`${WORKSPACE_ID}:engine-b`), JSON.stringify(legacy), "utf8");
+		const legacyState = await readPreviewOwnershipState(`${WORKSPACE_ID}:engine-b`);
+		expect(legacyState.unreadable).toBe(false);
+		// Parsed, not discarded: `null` here means "nobody knows which engine", which every
+		// cleanup lane must treat as a blocker rather than as absence.
+		expect(legacyState.record?.taskId).toBe("engine-b");
+		expect(legacyState.record?.engine ?? null).toBeNull();
+	});
 });

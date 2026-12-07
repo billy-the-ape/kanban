@@ -34,6 +34,14 @@ export interface PreviewCommandInput {
 	timeoutMs: number;
 	/** Runner-owned environment only; never `process.env`. */
 	env: Record<string, string>;
+	/**
+	 * Cancel the command while it runs. Every engine command except `create` finishes in
+	 * seconds, but `create` also pulls the image, and an uncancellable pull holds the task's
+	 * lifecycle chain - so Stop, Restart, a worktree delete, project removal and shutdown would
+	 * each queue behind it for minutes. A runner that sees an abort must kill the child and
+	 * resolve; the caller reads its own signal and reports a cancellation, not a failure.
+	 */
+	signal?: AbortSignal;
 }
 
 /** Injectable engine-invocation seam so argv is testable without an engine. */
@@ -71,6 +79,13 @@ export interface PreviewStartedHandle {
 	ownershipToken: string;
 	/** Engine object id (container id) — the ownership anchor, not a PID. */
 	backendId: string;
+	/**
+	 * The concrete backend that created these objects (`podman`, `docker`, ...). Cleanup has to
+	 * ask the *same* backend: an empty listing from a different engine proves nothing about
+	 * objects the first one still holds, and an empty listing is read as "released". Null for a
+	 * runner with no notion of one, and for records written before this existed.
+	 */
+	engine?: string | null;
 	containerName: string;
 	networkName: string;
 	image: string;
@@ -120,6 +135,12 @@ export interface PreviewAvailability {
 export interface PreviewRunner {
 	readonly id: string;
 	readonly displayName: string;
+	/**
+	 * The concrete backend currently resolved, if any. Recorded in the ownership record at launch
+	 * so a later cleanup — possibly in a process whose engine choice differs — can ask the engine
+	 * that actually owns the objects instead of guessing.
+	 */
+	readonly engineName?: string | null;
 	inspectAvailability(): Promise<PreviewAvailability>;
 	/** Resolves once the process exists; readiness is the caller's probe loop. */
 	launch(request: PreviewLaunchRequest, events: PreviewLaunchEvents): Promise<PreviewStartedHandle>;
@@ -137,6 +158,12 @@ export const PREVIEW_LABEL_TASK_ID = `${PREVIEW_LABEL_NAMESPACE}.task-id`;
 export const PREVIEW_LABEL_GENERATION_ID = `${PREVIEW_LABEL_NAMESPACE}.generation-id`;
 export const PREVIEW_LABEL_TOKEN = `${PREVIEW_LABEL_NAMESPACE}.token`;
 export const PREVIEW_LABEL_MANAGED_BY = `${PREVIEW_LABEL_NAMESPACE}.managed-by`;
+/**
+ * Which engine created the object. Absence proofs never rely on it (a listing taken from the
+ * other engine cannot see it), but it lets an operator tell, from `ps`/`network ls`, which engine
+ * a leftover belongs to when two engines share one host.
+ */
+export const PREVIEW_LABEL_ENGINE = `${PREVIEW_LABEL_NAMESPACE}.engine`;
 export const PREVIEW_MANAGED_BY_VALUE = "kanban" as const;
 /** Prefix for the private networks this feature owns. */
 export const PREVIEW_NETWORK_PREFIX = "kanban-preview-" as const;

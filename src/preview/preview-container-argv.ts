@@ -18,6 +18,7 @@
 // * bounded engine-side logs — the engine's own log rotation is capped, since
 //   an unbounded dev-server log is a disk-full bug on the host.
 import {
+	PREVIEW_LABEL_ENGINE,
 	PREVIEW_LABEL_GENERATION_ID,
 	PREVIEW_LABEL_MANAGED_BY,
 	PREVIEW_LABEL_TASK_ID,
@@ -39,6 +40,8 @@ interface PreviewLabelInput {
 	taskId: string;
 	generationId: string;
 	ownershipToken: string;
+	/** The engine writing the label. See `PREVIEW_LABEL_ENGINE`. */
+	engine?: string;
 }
 
 export function buildPreviewLabels(input: PreviewLabelInput): string[] {
@@ -48,6 +51,9 @@ export function buildPreviewLabels(input: PreviewLabelInput): string[] {
 		`${PREVIEW_LABEL_TASK_ID}=${input.taskId}`,
 		`${PREVIEW_LABEL_GENERATION_ID}=${input.generationId}`,
 		`${PREVIEW_LABEL_TOKEN}=${input.ownershipToken}`,
+		// Written last and never filtered on: an engine cannot list another engine's objects, so
+		// this label is forensic detail for the operator, not part of any absence proof.
+		...(input.engine ? [`${PREVIEW_LABEL_ENGINE}=${input.engine}`] : []),
 	];
 }
 

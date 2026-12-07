@@ -29,6 +29,13 @@ const previewOwnershipRecordSchema = z.object({
 	generationId: z.string().min(1),
 	ownershipToken: z.string().min(8),
 	runnerId: z.string().min(1),
+	/**
+	 * The engine that created the objects, so release and orphan reconciliation can ask *it*
+	 * rather than whichever engine this process happened to resolve. Optional and nullable: a
+	 * record written by an earlier build has no engine to name, and that is "unknown", never
+	 * "both engines answered that nothing exists".
+	 */
+	engine: z.string().min(1).nullable().optional(),
 	/** Engine object id; null until the runner has created it. */
 	backendId: z.string().nullable(),
 	containerName: z.string(),
