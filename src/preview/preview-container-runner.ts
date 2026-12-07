@@ -580,12 +580,16 @@ export class PreviewContainerRunner implements PreviewRunner {
 			});
 			throw error;
 		}
-		if (events.signal.aborted) {
-			throw launchCancelled();
-		}
-
+		// From here the resolved secrets are on disk, and every exit path - including a
+		// cancellation - must dispose the file. This `try` deliberately covers the abort check
+		// below it as well as `create`: an earlier version of this code checked the signal between
+		// the write and the `try`, so a Stop landing in that window threw past the `finally` and
+		// left the secrets file in the state directory until the next startup's cleanup.
 		let containerId = "";
 		try {
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
 			const created = await this.runCommand({
 				...buildContainerCreateCommand(engine, {
 					containerName: request.containerName,

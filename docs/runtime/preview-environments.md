@@ -207,8 +207,12 @@ that it stays in the main checkout, and never mounts it.
 
 `env` entries are `plain` or `secret_ref`. A secret is stored as a **reference only**;
 the resolved value is written to a `0600` env file that the engine reads during
-`create` and Kanban unlinks as soon as the container exists (startup removes anything
-older than a launch, which is crash residue holding a secret). Resolved values never
+`create` and Kanban unlinks as soon as the container exists — **on every exit path, including a
+cancellation**: the abort check that can fire between the write and `create` sits inside the same
+`try`/`finally` as the create itself, because a Stop landing in that window used to throw past the
+`finally` and leave plaintext secrets in the state directory (startup's cleanup, which only removes
+files older than a launch, is the backstop for a crash — not for a cancelled launch that never
+starts another preview). Resolved values never
 appear in a response, in argv, or in stored logs (`[redacted]`). Browser-exposed names are rejected as secret references, because those variables ship
 inside the bundle: `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `SVELTE_PUBLIC_`,
 `NUXT_PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `PUBLIC_`, `PREACT_APP_`, `ANGULAR_ENV`. A profile with a

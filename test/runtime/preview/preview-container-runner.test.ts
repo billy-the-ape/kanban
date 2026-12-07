@@ -1115,6 +1115,41 @@ describe("launch cancellation and recorded engines", () => {
 		expect(commands.some((entry) => entry.includes(" wait "))).toBe(false);
 	});
 
+	it("removes the resolved-secrets env file when the launch is cancelled right after it is written", async () => {
+		// `writeEnvFile` puts the *resolved* operator secrets on disk, and they are only meant to
+		// live between the write and `create`, which is when the engine reads them. A Stop landing
+		// exactly there must still dispose the file: release works from engine labels only, so
+		// nothing else would remove it, and the state directory would hold plaintext secrets until
+		// the next startup's stale-file cleanup - or forever, if no launch ever ran again.
+		const controller = new AbortController();
+		const written: string[] = [];
+		const stub = createEngineStub();
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			writeEnvFile: async (env, generationId) => {
+				const handle = await writePreviewEnvFile(env, generationId);
+				written.push(handle.path);
+				// The cancellation arrives in the window between the write and the container.
+				controller.abort();
+				return handle;
+			},
+		});
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+		await expect(
+			runner.launch(launchRequest(), {
+				onLog: () => undefined,
+				onExit: () => undefined,
+				signal: controller.signal,
+			}),
+		).rejects.toThrow("cancelled");
+		expect(written.length).toBe(1);
+		expect(written[0]).toContain(join("env", GENERATION_ID));
+		// The exact file that held the secrets is gone, and nothing was created to read it.
+		expect(existsSync(written[0] ?? "")).toBe(false);
+		expect(stub.commands.some((entry) => entry.includes(" create --name"))).toBe(false);
+	});
+
 	it("creates nothing once the launch has been cancelled", async () => {
 		const stub = createEngineStub();
 		const runner = createPreviewContainerRunner({ engine: "podman", runCommand: stub.runCommand });
