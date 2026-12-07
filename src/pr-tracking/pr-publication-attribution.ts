@@ -337,8 +337,16 @@ function detectPublicationOperationsInternal(
 	};
 	const visitScript = (script: string, depth: number): void => {
 		let literalFile: LiteralBodyFile | undefined;
-		for (const fragment of splitShellFragments(script, (file) => {
-			literalFile = file;
+		for (const fragment of splitShellFragments(script, (body) => {
+			if (body.kind === "literal-file") {
+				literalFile = body;
+				return;
+			}
+			// The body of `bash <<'EOF'` really runs, so its writes count exactly
+			// like the inline script of `bash -c '<script>'`.
+			if (depth < MAX_SHELL_WRAP_DEPTH) {
+				visitScript(body.body, depth + 1);
+			}
 		})) {
 			visit(fragment, depth, literalFile);
 			literalFile = undefined;
@@ -350,20 +358,43 @@ function detectPublicationOperationsInternal(
 
 const LINE_CONTINUATION_PATTERN = /\\\r?\n/g;
 
+/** The literal text of a `cat > path <<EOF` heredoc, consumed by a later `--body-file`. */
+interface LiteralBodyFile {
+	kind: "literal-file";
+	path: string;
+	body: string;
+}
+
+/** The script of a `bash <<EOF` heredoc, whose own `gh` writes really run. */
+interface ShellScriptBody {
+	kind: "shell-script";
+	body: string;
+}
+
+/** What a skipped heredoc body is still worth to detection. */
+type HereDocBody = LiteralBodyFile | ShellScriptBody;
+
+interface HereDoc {
+	delimiter: string;
+	stripTabs: boolean;
+	literalFilePath?: string;
+	shellScript: boolean;
+}
+
 /**
  * Splits a shell command line into fragments at `&&`, `||`, `;`, `|` and
  * newlines, but never inside quotes or at a backslash-escaped character, so
  * a multi-line command (`\` continuations, a quoted multi-line GraphQL
  * query or body) stays one fragment. Fragments keep their original text so
  * they can be matched against per-fragment command results.
+ *
+ * A heredoc body is never treated as command text: an agent's Markdown comment
+ * body is data, and its unmatched apostrophes would otherwise open a quote that
+ * swallows the real write after the terminator. Each body is still reported
+ * through `onHereDoc` when it carries meaning (see `HereDocBody`).
  */
-interface LiteralBodyFile {
-	path: string;
-	body: string;
-}
-
-function* splitShellFragments(command: string, onLiteralFile: (file: LiteralBodyFile) => void): Generator<string> {
-	const hereDocs: Array<{ delimiter: string; stripTabs: boolean; literalFilePath?: string }> = [];
+function* splitShellFragments(command: string, onHereDoc: (body: HereDocBody) => void): Generator<string> {
+	const hereDocs: HereDoc[] = [];
 	let start = 0;
 	let quote: "'" | '"' | null = null;
 	let index = 0;
@@ -396,7 +427,15 @@ function* splitShellFragments(command: string, onLiteralFile: (file: LiteralBody
 			if (header) {
 				const prefix = command.slice(start, index).trim();
 				const literalFilePath = header[2] ? /^cat[ \t]+>[ \t]*([/\w.-]+)$/.exec(prefix)?.[1] : undefined;
-				hereDocs.push({ delimiter: header[3] ?? header[4], stripTabs: header[1] === "-", literalFilePath });
+				const headerEnd = index + header[0].length;
+				const headerLineEnd = command.indexOf("\n", headerEnd);
+				const headerTail = command.slice(headerEnd, headerLineEnd === -1 ? command.length : headerLineEnd);
+				hereDocs.push({
+					delimiter: header[3] ?? header[4],
+					stripTabs: header[1] === "-",
+					literalFilePath,
+					shellScript: feedsShell(prefix) || pipesIntoShell(headerTail),
+				});
 				index += header[0].length;
 				continue;
 			}
@@ -416,24 +455,7 @@ function* splitShellFragments(command: string, onLiteralFile: (file: LiteralBody
 			if (fragment) yield fragment;
 			index += operatorLength;
 			if ((char === "\n" || char === "\r") && hereDocs.length > 0) {
-				for (const { delimiter, stripTabs, literalFilePath } of hereDocs) {
-					const bodyStart = index;
-					while (index < command.length) {
-						const newline = command.indexOf("\n", index);
-						const lineEnd = newline === -1 ? command.length : newline;
-						const line = command.slice(index, lineEnd).replace(/\r$/, "");
-						const nextLine = Math.min(lineEnd + 1, command.length);
-						if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) {
-							if (literalFilePath && hereDocs.length === 1) {
-								const body = command.slice(bodyStart, index);
-								onLiteralFile({ path: literalFilePath, body: stripTabs ? body.replace(/^\t+/gm, "") : body });
-							}
-							index = nextLine;
-							break;
-						}
-						index = nextLine;
-					}
-				}
+				index = consumeHereDocBodies(command, index, hereDocs, onHereDoc);
 				hereDocs.length = 0;
 			}
 			start = index;
@@ -443,6 +465,75 @@ function* splitShellFragments(command: string, onLiteralFile: (file: LiteralBody
 	}
 	const tail = command.slice(start).trim();
 	if (tail) yield tail;
+}
+
+/**
+ * Skips the bodies of the heredocs opened on the line that just ended and
+ * reports every body that still carries meaning for detection (see
+ * `HereDocBody`). When no delimiter is found the command was cut off mid-heredoc,
+ * so the body runs to the end of the text.
+ */
+function consumeHereDocBodies(
+	command: string,
+	from: number,
+	hereDocs: readonly HereDoc[],
+	onHereDoc: (body: HereDocBody) => void,
+): number {
+	let index = from;
+	for (const hereDoc of hereDocs) {
+		const bodyStart = index;
+		let bodyEnd = command.length;
+		let terminated = false;
+		while (index < command.length) {
+			const newline = command.indexOf("\n", index);
+			const lineEnd = newline === -1 ? command.length : newline;
+			const line = command.slice(index, lineEnd).replace(/\r$/, "");
+			const nextLine = Math.min(lineEnd + 1, command.length);
+			if ((hereDoc.stripTabs ? line.replace(/^\t+/, "") : line) === hereDoc.delimiter) {
+				bodyEnd = index;
+				index = nextLine;
+				terminated = true;
+				break;
+			}
+			index = nextLine;
+		}
+		const rawBody = command.slice(bodyStart, bodyEnd);
+		const body = hereDoc.stripTabs ? rawBody.replace(/^\t+/gm, "") : rawBody;
+		// A `cat > path` body only identifies one file when it ended where expected
+		// and is the sole pending heredoc: otherwise the text could be a truncated
+		// capture or belong to another body, and a wrong digest would silently
+		// reject a real match. A shell runs whatever it is handed, so a cut-off
+		// script body is still worth reading for the writes it contains.
+		if (terminated && hereDoc.literalFilePath !== undefined && hereDocs.length === 1) {
+			onHereDoc({ kind: "literal-file", path: hereDoc.literalFilePath, body });
+		} else if (hereDoc.shellScript) {
+			onHereDoc({ kind: "shell-script", body });
+		}
+	}
+	return index;
+}
+
+/**
+ * True when a heredoc is a shell's own script rather than data: `bash <<'EOF'`,
+ * `sh -s << EOF`, `env zsh <<EOF`. Such a body really executes, so its writes
+ * must be detected even though the body is skipped as command text. A `bash -c
+ * '<script>' <<EOF` is excluded: there the heredoc is only stdin, and the script
+ * that runs is the inline one, which `shellInlineScript` already reports.
+ */
+function feedsShell(prefix: string): boolean {
+	const tokens = tokenizeCommandFragment(prefix);
+	if (shellInlineScript(tokens) !== null) {
+		return false;
+	}
+	return tokens.some((token) => SHELL_COMMANDS.has(commandBasename(token)));
+}
+
+/**
+ * True when the rest of the heredoc header line pipes the body into a shell
+ * (`cat <<'SH' | bash`), which runs it the same way `bash <<'SH'` does.
+ */
+function pipesIntoShell(headerTail: string): boolean {
+	return /\|[ \t]*(?:(?:env|sudo)[ \t]+)?(?:[\w.-]+\/)*(?:bash|sh|zsh|dash)(?=[ \t;&|]|$)/.test(headerTail);
 }
 
 /** A digest is evidence only when the body was literal or supplied by a preceding literal heredoc. */
