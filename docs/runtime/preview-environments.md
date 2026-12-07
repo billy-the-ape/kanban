@@ -590,7 +590,10 @@ socket, and anything typed into a form. A visible **Collapse** control stays on 
 (both the diff and the preview can claim full width, but never at the same time), Escape
 collapses the preview before anything else claims the key, and focus returns to the toggle
 on collapse because the frame — not the board — may own focus after expanding. On mobile
-the tab bar steps aside while the preview is expanded and the collapse control stays put.
+the tab bar steps aside while the preview is expanded and the collapse control stays put. On a
+phone the preview lane is also the only pane allowed to be a sibling: the chat/diff/files stack is
+hidden along with it, because a `flex-1` box whose three children are hidden still claims half the
+column and the preview would render under an empty panel.
 
 ### Defaults, overrides, and what takes effect when
 
@@ -611,6 +614,17 @@ what keeps "inherited" honest later. Two rules carried over from ER-01 are visib
   reconfigured underneath itself. When the stored profile no longer matches what a running
   generation started with, the pane says so (`profile changed`) instead of implying the
   running app has the new values.
+
+Two more things the pane has to keep honest about, both about **not inventing a failure**:
+
+- a project that never configured a preview is **absence, not an error**. `preview.getTaskProfile`
+  answers `ok: true` with `profile: null`, no issues and no error (`ok` describes *the read*), and
+  the pane says "No preview profile applies to this task". Reporting absence as a failed read put a
+  red "The effective profile could not be read." notice on every task of every existing project,
+  which is how an operator learns to ignore red;
+- a refusal names what it refused. Validation refusals come back with `issues` and frequently **no**
+  `error`, so both the override editor and **Settings → Preview** render `field: message`
+  (`applicationPort: must be between 1024 and 65535.`) instead of "the request was refused".
 
 `preview.getTaskOverride` exists because the pane needs the *stored* override on its own:
 the effective profile is a merge, and a UI that inferred "overridden" by diffing a merge
@@ -665,10 +679,17 @@ launch per click, Stop/Restart/Retry, the sandbox and Permissions Policy on the 
 authorize-then-mount ordering, no frame on a gateway error, the frame dropped with the
 generation, the same frame across the expand toggle, override save/reset),
 `web-ui/src/components/shared/preview-profile-settings.test.tsx` (project defaults surface,
-and it offers no field for gateway addressing or trust), and
+refusals naming their field, and **no** field for gateway addressing or trust),
+`web-ui/src/components/shared/preview-environment-primitives.test.tsx` (the environment-entry
+editor driven by **typing one character at a time** and by a real select change — the two ways an
+operator actually fills it in, and the only way to catch a row keyed on the value being typed or a
+`<select>` wired to `onSelect`),
+`web-ui/src/components/detail-panels/preview-frame.test.tsx` (the grant POSTed into the frame's own
+name with the ER-02 capabilities, a load counted per grant, and re-authorizing the same element
+reaching the loaded state), and
 `web-ui/src/components/card-detail-view-preview.test.tsx` (the tab sits directly after PRs,
-the pane mounts once and is only told to read when it is the view on screen, the mobile tab,
-Escape and the expand/collapse toggle).
+the pane mounts once and is only told to read when it is the view on screen, the mobile tab and the
+phone's full height, Escape and the expand/collapse toggle).
 
 **Test isolation, which is easy to get wrong three times.** Note first that this repository already
 runs every test file under a custom vitest environment (`test/environment.ts` →

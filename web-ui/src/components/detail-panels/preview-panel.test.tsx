@@ -520,6 +520,32 @@ describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
 		expect(api.saveTaskOverride).toHaveBeenCalledWith({ taskId: "task-1", override: { command: "pnpm" } });
 	});
 
+	it("reports a project that never configured a preview as absence, not as a failure", async () => {
+		// The ordinary state of an existing project: no project profile, no task override. The
+		// read succeeds and answers `profile: null` with nothing to fix, so the pane must not
+		// put a red notice on every task of every project — which is what it did while the
+		// endpoint reported absence as `ok: false`.
+		api.getTaskProfile.mockResolvedValue(makePreviewEffective({ ok: true, profile: null, issues: [] }));
+		await renderPanel();
+		await openEnvironmentSection();
+
+		expect(byTestId("preview-profile-error")).toBeNull();
+		expect(byTestId("preview-profile-absent")).not.toBeNull();
+		expect(byTestId("preview-profile-absent")?.textContent).toContain("No preview profile applies");
+		expect(container.querySelector('[data-preview-notice="danger"]')).toBeNull();
+	});
+
+	it("still calls out a profile read that genuinely failed", async () => {
+		api.getTaskProfile.mockResolvedValue(
+			makePreviewEffective({ ok: false, profile: null, issues: [], error: "the workspace index is unavailable" }),
+		);
+		await renderPanel();
+		await openEnvironmentSection();
+
+		expect(byTestId("preview-profile-error")?.textContent).toContain("the workspace index is unavailable");
+		expect(byTestId("preview-profile-absent")).toBeNull();
+	});
+
 	it("lets an operator type a multi-value list by hand", async () => {
 		await renderPanel();
 		await openEnvironmentSection();

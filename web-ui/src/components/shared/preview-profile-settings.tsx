@@ -31,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { usePreviewListField } from "@/hooks/use-preview-list-field";
-import { previewProfileFieldNote } from "@/preview/preview-view-model";
+import { previewIssueLines, previewProfileFieldNote } from "@/preview/preview-view-model";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
 	RuntimePreviewProfile,
@@ -63,6 +63,16 @@ function draftFromProfile(
 		env: source.env.map((entry) => ({ ...entry })),
 		limits: { ...source.limits },
 	};
+}
+
+/**
+ * Why the save was refused, in the runtime's own words. A refused save arrives with `issues`
+ * and frequently **no** `error` (that is how validation failures are reported), so a notice
+ * that reads only `error` says something was refused without ever naming what to fix.
+ */
+function previewRefusalDetail(result: RuntimePreviewProfileSaveResponse): string {
+	const parts = [result.error ?? "", ...previewIssueLines(result.issues)].filter((line) => line.trim().length > 0);
+	return parts.length > 0 ? parts.join(" — ") : "The profile was refused; nothing was stored.";
 }
 
 export function PreviewProfileSettings({
@@ -425,11 +435,7 @@ export function PreviewProfileSettings({
 			</PreviewFieldRow>
 
 			{saveResult && !saveResult.ok ? (
-				<PreviewNotice
-					tone="danger"
-					text={saveResult.error ?? "The profile was refused; nothing was stored."}
-					testId="preview-profile-save-error"
-				/>
+				<PreviewNotice tone="danger" text={previewRefusalDetail(saveResult)} testId="preview-profile-save-error" />
 			) : null}
 			{saveResult?.ok ? (
 				<PreviewNotice text="Saved. Live generations keep running with what they started; they pick the new values up on Restart." />

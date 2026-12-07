@@ -131,20 +131,42 @@ describe("PreviewProfileSettings (ER-03 project defaults)", () => {
 		expect(container.textContent).toContain("pick the new values up on Restart");
 	});
 
-	it("refuses to imply a save that the runtime rejected", async () => {
+	it("names the field a refused save objected to", async () => {
+		// Every validation refusal from the runtime answers `ok: false` with `issues` and **no**
+		// `error` (`saveProfile` in src/trpc/preview-api.ts), so a notice built from `error` alone
+		// showed only "The profile was refused" — the operator could not tell what to fix. The
+		// earlier version of this test hand-supplied an `error` the server never sends here,
+		// which is how it stayed green.
 		api.getProjectProfile.mockResolvedValue(makePreviewProjectGet({ profile: makePreviewProfile() }));
 		api.saveProjectProfile.mockResolvedValue({
 			ok: false,
 			profile: null,
 			issues: [{ field: "command", message: "is not a safe executable name." }],
-			error: "The submitted profile is not readable.",
 		});
 		await renderSettings();
 
 		await press("Save profile");
 
 		expect(container.querySelector('[data-testid="preview-profile-save-error"]')?.textContent).toContain(
-			"The submitted profile is not readable.",
+			"command: is not a safe executable name.",
+		);
+		expect(container.textContent).not.toContain("pick the new values up on Restart");
+	});
+
+	it("still shows the runtime's own message when a refusal carries one instead of issues", async () => {
+		api.getProjectProfile.mockResolvedValue(makePreviewProjectGet({ profile: makePreviewProfile() }));
+		api.saveProjectProfile.mockResolvedValue({
+			ok: false,
+			profile: null,
+			issues: [],
+			error: "the profile could not be written (EACCES).",
+		});
+		await renderSettings();
+
+		await press("Save profile");
+
+		expect(container.querySelector('[data-testid="preview-profile-save-error"]')?.textContent).toContain(
+			"the profile could not be written (EACCES).",
 		);
 		expect(container.textContent).not.toContain("pick the new values up on Restart");
 	});

@@ -195,7 +195,13 @@ export function PreviewEnvEntryEditor({
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5" data-preview-env-editor>
 			{entries.map((entry, index) => (
-				<div key={`${index}:${entry.name}`} className="flex min-w-0 items-center gap-1.5">
+				// The row is keyed on its position only. Keying it on `entry.name` (or on the
+				// whole entry) would change the key on the first keystroke, and React answers a
+				// changed key by destroying the focused input and building a new one — a name
+				// could then only be entered by pasting. These rows carry no local state of their
+				// own (every value lives in the parent's list), so a positional key costs nothing
+				// when an entry is removed.
+				<div key={index} className="flex min-w-0 items-center gap-1.5">
 					<input
 						value={entry.name}
 						onChange={(event) => {
@@ -216,7 +222,11 @@ export function PreviewEnvEntryEditor({
 						value={entry.kind}
 						aria-label={`Environment variable ${index + 1} kind`}
 						className="min-w-32"
-						onSelect={(event) => {
+						// `onChange`, not `onSelect`: React's onSelect is the text-selection
+						// event and never fires for a <select>, so an onSelect handler here is
+						// dead code — and the select is controlled, so a wrong choice would
+						// snap straight back.
+						onChange={(event) => {
 							const kind = event.currentTarget.value === "secret_ref" ? "secret_ref" : "plain";
 							const previous = entries[index];
 							if (previous === undefined) {

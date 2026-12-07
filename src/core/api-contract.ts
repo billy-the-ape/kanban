@@ -5144,9 +5144,14 @@ export const runtimePreviewGatewayOpenResponseSchema = z.object({
 export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
 
 export const runtimePreviewEffectiveProfileResponseSchema = z.object({
+	/**
+	 * True when the **read** succeeded. Nothing configured (no project profile, no task
+	 * override) is absence, reported as `profile: null` with no issues and no error — not a
+	 * failed read — because that is the state of every project that never enabled previews.
+	 */
 	ok: z.boolean(),
 	taskId: z.string(),
-	/** Null when the effective profile is unusable; read `issues` for why. */
+	/** Null when nothing is configured (absent) or the merge is unusable; read `issues` for the latter. */
 	profile: runtimePreviewEffectiveProfileSchema.nullable(),
 	issues: z.array(runtimePreviewIssueSchema),
 	/** True when a secret reference exists but no resolver is configured. */
@@ -5188,6 +5193,7 @@ export const runtimePreviewTaskOverrideSaveRequestSchema = z.object({
 export type RuntimePreviewTaskOverrideSaveRequest = z.infer<typeof runtimePreviewTaskOverrideSaveRequestSchema>;
 
 export const runtimePreviewTaskOverrideSaveResponseSchema = z.object({
+	/** False only when nothing was written. A written override whose merged profile is unusable reports `issues` with `ok: true`. */
 	ok: z.boolean(),
 	taskId: z.string(),
 	override: runtimePreviewTaskOverrideSchema.nullable(),

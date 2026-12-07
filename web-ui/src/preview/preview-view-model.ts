@@ -10,6 +10,7 @@
 
 import type {
 	RuntimePreviewEffectiveProfile,
+	RuntimePreviewIssue,
 	RuntimePreviewProfile,
 	RuntimePreviewState,
 	RuntimePreviewStatusResponse,
@@ -228,6 +229,17 @@ export interface PreviewEffectiveEnvEntry {
  * display, and an entry the runtime could not resolve says so instead of
  * rendering as an empty value.
  */
+/**
+ * A validation issue as the operator can act on it: `field: message`.
+ *
+ * Refused saves answer `ok: false` with `issues` and frequently **no** `error` (that is how
+ * `saveTaskOverride` and `saveProjectProfile` report validation), so a notice built from
+ * `error` alone announces a refusal without ever naming what to fix.
+ */
+export function previewIssueLines(issues: RuntimePreviewIssue[]): string[] {
+	return issues.map((issue) => `${issue.field}: ${issue.message}`);
+}
+
 export function describePreviewEnvEntry(entry: PreviewEffectiveEnvEntry): {
 	text: string;
 	secret: boolean;

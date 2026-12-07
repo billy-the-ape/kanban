@@ -1108,7 +1108,15 @@ export function CardDetailView({
 					/>
 				) : null}
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-					<div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+					{/* The chat/diff/files stack. It is a `flex-1` sibling of the Preview lane
+							below, so it has to be hidden *as a whole* on the Preview tab: hiding
+							its three children leaves this box in the flex column taking half the
+							height, and the preview would render under an empty panel. Hidden, not
+							unmounted — the same reason the live frame stays mounted. */}
+					<div
+						className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+						style={{ display: mobileTab === "preview" ? "none" : "flex" }}
+					>
 						{/* Chat panel */}
 						<div
 							className="min-h-0 min-w-0 flex-1 flex-col"

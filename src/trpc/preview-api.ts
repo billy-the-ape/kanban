@@ -208,15 +208,33 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 		},
 
 		async getTaskProfile(scope, input) {
-			const service = deps.getService(scope);
-			const effective = await service.getEffectiveProfile(input.taskId);
-			return {
-				ok: effective.profile !== null,
-				taskId: input.taskId,
-				profile: effective.profile,
-				issues: effective.issues,
-				secretResolverConfigured: effective.secretResolverConfigured,
-			};
+			// `ok` describes **the read**, not whether a profile exists. A project that never
+			// configured a preview and a task with no override is *absent* — `profile: null`
+			// with no issues — which is the ordinary state of every old project, so reporting it
+			// as a failed read put a red "could not be read" notice on every task in them.
+			// `ok: false` is reserved for a read that genuinely did not happen.
+			try {
+				// Resolving the service is part of the read: a scope whose service cannot be
+				// built is a failed read, not a project with nothing configured.
+				const service = deps.getService(scope);
+				const effective = await service.getEffectiveProfile(input.taskId);
+				return {
+					ok: true,
+					taskId: input.taskId,
+					profile: effective.profile,
+					issues: effective.issues,
+					secretResolverConfigured: effective.secretResolverConfigured,
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					taskId: input.taskId,
+					profile: null,
+					issues: [],
+					secretResolverConfigured: false,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
 		},
 
 		async getTaskOverride(scope, input) {
@@ -267,8 +285,12 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 			const service = deps.getService(scope);
 			const effective = await service.getEffectiveProfile(taskId);
 			const status = await service.getStatus(taskId, { refresh: true });
+			// The write landed, so this is not a refusal even when the merged profile is not
+			// usable (which needs the project side to have moved since the pre-write check):
+			// answering `ok: false` here would tell the operator that nothing was stored when
+			// something was, and the issues below already say what to fix.
 			return {
-				ok: effective.profile !== null,
+				ok: true,
 				taskId,
 				override,
 				effective: effective.profile,

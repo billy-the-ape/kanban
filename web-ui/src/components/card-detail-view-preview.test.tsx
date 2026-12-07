@@ -121,13 +121,14 @@ function createSelection(): CardSelection {
 		createdAt: 1,
 		updatedAt: 1,
 	};
+	const backlog: BoardColumn = { id: "backlog", title: "Backlog", cards: [card] };
 	const columns: BoardColumn[] = [
-		{ id: "backlog", title: "Backlog", cards: [card] },
+		backlog,
 		{ id: "in_progress", title: "In Progress", cards: [] },
 		{ id: "review", title: "Review", cards: [] },
 		{ id: "trash", title: "Done", cards: [] },
 	];
-	return { card, column: columns[0]!, allColumns: columns };
+	return { card, column: backlog, allColumns: columns };
 }
 
 let container: HTMLDivElement;
@@ -176,6 +177,14 @@ async function pressText(text: string): Promise<void> {
 
 function previewPane(): Element | null {
 	return container.querySelector('[data-testid="preview-panel"]');
+}
+
+/** The layout toggle this suite cares about is inline, so it can be read without a cast. */
+function displayOf(element: Element | null): string {
+	if (!(element instanceof HTMLElement)) {
+		return "missing";
+	}
+	return element.style.display.length > 0 ? element.style.display : "default";
 }
 
 beforeEach(() => {
@@ -250,6 +259,27 @@ describe("CardDetailView: the Preview tab (ER-03)", () => {
 		expect(previewPane()?.getAttribute("data-visible")).toBe("true");
 		// The mobile tab bar drops out only while the preview holds the viewport.
 		expect(container.textContent).toContain("Preview");
+	});
+
+	it("gives a phone's whole height to the preview tab", async () => {
+		mockIsMobile.value = true;
+		await renderView();
+
+		// The chat/diff/files stack is a `flex-1` sibling of the preview lane. Hiding only its
+		// three children left the box itself in the flex column, so the preview got about half
+		// the screen with an empty panel above it.
+		const stack = container.querySelector('[data-testid="preview-panel"]')?.parentElement?.previousElementSibling;
+		expect(displayOf(stack ?? null)).toBe("flex");
+
+		await pressText("Preview");
+
+		expect(displayOf(previewPane()?.parentElement ?? null)).toBe("flex");
+		expect(displayOf(stack ?? null)).toBe("none");
+
+		await pressText("Chat");
+
+		expect(displayOf(stack ?? null)).toBe("flex");
+		expect(displayOf(previewPane()?.parentElement ?? null)).toBe("none");
 	});
 
 	it("expands to the full viewport and back without remounting the pane", async () => {

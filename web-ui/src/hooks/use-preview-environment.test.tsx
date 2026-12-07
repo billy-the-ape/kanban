@@ -244,4 +244,47 @@ describe("usePreviewEnvironment (ER-03)", () => {
 		expect(outcomes[0]?.ok).toBe(false);
 		expect(outcomes[0]?.message).toContain("workspace");
 	});
+
+	it("quotes the field a refused override save objected to", async () => {
+		// A refused save answers with `issues` and no `error` — that is how `saveTaskOverride`
+		// reports validation — so reading only `error` produced "The override request was
+		// refused." and threw the reason away.
+		api.saveTaskOverride.mockResolvedValue({
+			ok: false,
+			taskId: "task-1",
+			override: null,
+			effective: null,
+			issues: [{ field: "applicationPort", message: "must be between 1024 and 65535." }],
+			staleProfile: false,
+		});
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		let message: string | null | undefined;
+		await act(async () => {
+			message = await latest?.saveOverride({ applicationPort: 80 }).then((outcome) => outcome?.message);
+		});
+
+		expect(message).toContain("applicationPort: must be between 1024 and 65535.");
+		expect(message ?? "").not.toContain("was refused");
+	});
+
+	it("keeps every reason a refusal carries instead of the first one it finds", async () => {
+		api.startTaskEnvironment.mockResolvedValue({
+			ok: false,
+			taskId: "task-1",
+			state: "absent",
+			generationId: null,
+			changed: false,
+			failure: null,
+			blockers: ["the task worktree is missing"],
+			error: "preview launch failed",
+		});
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		let message: string | null | undefined;
+		await act(async () => {
+			message = await latest?.start().then((outcome) => outcome?.message);
+		});
+
+		expect(message).toContain("preview launch failed");
+		expect(message).toContain("the task worktree is missing");
+	});
 });

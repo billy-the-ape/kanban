@@ -230,6 +230,42 @@ describe("preview runtime api", () => {
 		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
 	});
 
+	it("reports a task with nothing configured as absent, not as a failed read", async () => {
+		// The ordinary state of every project that never enabled previews: no project profile,
+		// no task override. The handler used to mirror `profile !== null` into `ok`, so this
+		// arrived as `ok: false` with no issues and no error, and the pane drew a red "The
+		// effective profile could not be read." notice on every task in the project. Absence
+		// must be reported as absence (AGENTS.md), and `ok` describes the read.
+		const effective = await api.getTaskProfile(scope(), { taskId: "t1" });
+		expect(effective.ok).toBe(true);
+		expect(effective.profile).toBeNull();
+		expect(effective.issues).toEqual([]);
+		expect(effective.error).toBeUndefined();
+	});
+
+	it("reports a profile read that genuinely failed instead of inventing an answer", async () => {
+		const broken = createPreviewApi({
+			...createPreviewApiDependencies(() => undefined),
+			getService: () => {
+				throw new Error("the workspace index is unavailable");
+			},
+		});
+		const effective = await broken.getTaskProfile(scope(), { taskId: "t1" });
+		expect(effective.ok).toBe(false);
+		expect(effective.profile).toBeNull();
+		expect(effective.issues).toEqual([]);
+		expect(effective.error).toContain("the workspace index is unavailable");
+	});
+
+	it("says a removal landed even when the project has no profile to fall back to", async () => {
+		// Removing the only override of a task in an unconfigured project leaves no effective
+		// profile, which used to make this response claim the write had been refused.
+		const saved = await api.saveTaskOverride(scope(), { taskId: "t1", override: null });
+		expect(saved.ok).toBe(true);
+		expect(saved.override).toBeNull();
+		expect(saved.issues).toEqual([]);
+	});
+
 	it("reads never start, stop, or prepare anything", async () => {
 		await api.saveProjectProfile(scope(), { profile: storedProfile });
 		for (let index = 0; index < 5; index += 1) {

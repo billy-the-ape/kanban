@@ -19,7 +19,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { isTransientPreviewState, PREVIEW_ACTIVE_POLL_INTERVAL_MS } from "@/preview/preview-view-model";
+import {
+	isTransientPreviewState,
+	PREVIEW_ACTIVE_POLL_INTERVAL_MS,
+	previewIssueLines,
+} from "@/preview/preview-view-model";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
 	RuntimePreviewActionResponse,
@@ -70,13 +74,35 @@ function actionOutcome(
 	if (response.ok) {
 		return { ok: true, message: null, action: "state" in response ? response : null };
 	}
-	const detail =
-		"error" in response && typeof response.error === "string" && response.error.length > 0
-			? response.error
-			: "blockers" in response && response.blockers.length > 0
-				? response.blockers.join("; ")
-				: `The ${kind} request was refused.`;
+	const detail = refusalDetail(kind, response);
 	return { ok: false, message: detail, action: "state" in response ? response : null };
+}
+
+/**
+ * The refusal in the runtime's own words, from every field that carries one.
+ *
+ * A refused save answers `ok: false` with **`issues`** and no `error` (that is how
+ * `saveTaskOverride` reports validation), while a refused lifecycle action answers with
+ * `blockers`. Reading only `error` therefore turned "applicationPort: must be between 1024
+ * and 65535." into "The override request was refused." — the operator could not tell what to
+ * fix, which is the same information loss as a disabled button with no reason.
+ */
+function refusalDetail(
+	kind: PreviewActionName,
+	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse,
+): string {
+	const parts: string[] = [];
+	const error = "error" in response ? response.error : undefined;
+	if (typeof error === "string" && error.length > 0) {
+		parts.push(error);
+	}
+	if ("blockers" in response && response.blockers.length > 0) {
+		parts.push(response.blockers.join("; "));
+	}
+	if ("issues" in response && response.issues.length > 0) {
+		parts.push(previewIssueLines(response.issues).join("; "));
+	}
+	return parts.length > 0 ? parts.join(" — ") : `The ${kind} request was refused.`;
 }
 
 function failureMessage(error: unknown, fallback: string): string {

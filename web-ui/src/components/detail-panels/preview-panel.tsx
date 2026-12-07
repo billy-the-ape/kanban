@@ -483,10 +483,23 @@ export function PreviewPanel({
 							pending={pendingAction === "override"}
 							onSave={saveOverride}
 						/>
-						{effective && !effective.ok && effective.issues.length === 0 ? (
+						{/* A failed read and an absent profile are different answers, and the
+								pane has to keep them apart: a project that never configured a
+								preview has *no* effective profile, which is the ordinary state of
+								every existing project, and marking that red on every task trains
+								the operator to ignore a real failure. Absence is reported as
+								absence. */}
+						{effective && (!effective.ok || (effective.error ?? "").length > 0) ? (
 							<PreviewNotice
 								tone="danger"
+								testId="preview-profile-error"
 								text={effective.error ?? "The effective profile could not be read."}
+							/>
+						) : null}
+						{effective?.ok && effective.profile === null && effective.issues.length === 0 ? (
+							<PreviewNotice
+								testId="preview-profile-absent"
+								text="No preview profile applies to this task: the project has no defaults configured and this task sets no override. Start environment says what it would need."
 							/>
 						) : null}
 					</PreviewSection>
