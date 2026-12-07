@@ -1,18 +1,25 @@
-# Task preview environments (ER-01, ER-02)
+# Task preview environments (ER-01, ER-02, ER-03)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
 one Linux runner. ER-02 adds the **private preview gateway**: an authenticated operator
 can load a ready task's preview at a dedicated HTTPS origin, and every route, asset,
-API call, and dev-server WebSocket of that preview stays inside it. **Nothing is enabled
-by default**: no engine is probed, no port is opened, and no gateway listener exists
-until an operator provisions DNS and a certificate (below).
+API call, and dev-server WebSocket of that preview stays inside it. ER-03 adds the
+board-side half: the **Preview** tab in the task detail view, its environment controls,
+and **Settings → Preview** for project defaults (see "The Preview tab"). **Nothing is
+enabled by default**: no engine is probed, no port is opened, and no gateway listener
+exists until an operator provisions DNS and a certificate (below), and the tab is inert
+until then.
 
 - Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
 - Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
 - Lifecycle: `src/preview/preview-service.ts` (one live preview per task)
 - Runner: `src/preview/preview-container-runner.ts` + `preview-container-argv.ts`
 - Gateway: `src/preview/preview-gateway-*.ts` (settings, registry, grants, sessions, proxy, server)
+- Board UI: `web-ui/src/components/detail-panels/preview-panel.tsx` (+ `preview-frame.tsx`,
+  `preview-logs.tsx`, `preview-environment-editor.tsx`),
+  `web-ui/src/components/shared/preview-profile-settings.tsx`,
+  `web-ui/src/hooks/use-preview-environment.ts`, `web-ui/src/preview/`
 
 ## Enabling it
 
@@ -490,6 +497,118 @@ registry, and runners record it honestly:
   keeps asserting `ss -ltnp` proves nothing was published.
 
 
+## The Preview tab (ER-03)
+
+The board is where an operator actually uses a preview. **Preview** sits in the task
+detail toolbar immediately after **PRs** (`card-detail-view.tsx`); on a phone it is the
+matching entry in the detail tab list, so the whole lane is reachable by touch. Project
+defaults live in **Settings → Preview**, which is the only place a profile's image and
+resource limits exist.
+
+### Opening the tab starts nothing
+
+Mounting the pane issues five reads and no mutation: `preview.getTaskStatus`,
+`getTaskLogs`, `getTaskProfile`, `getTaskOverride`, and `getProjectProfile`. Nothing in
+that set can allocate a container, reserve a gateway hostname, open a port, or install a
+dependency, and the pane does not ask for a gateway grant either (that is a mutation).
+Two consequences worth knowing while debugging:
+
+- A pane that is not the view on screen reads nothing at all. The detail view keeps it
+  mounted (so an authorized frame survives a trip to the changes view) but CSS-hidden,
+  and the hook refuses to poll while hidden or while the document is backgrounded.
+- Polling is fast only while a generation is transitional (`starting`, `stopping`). An
+  idle or ready generation is re-checked when the operator comes back to the tab, not on
+  a timer, so a status that looks stale after a minute is the pane behaving correctly,
+  and **Re-check** is the manual version of the same read.
+
+**Start environment** is the first click that can allocate anything, and it is the
+primary action exactly when the environment is stopped. When a launch would be refused
+the button is disabled *and* names the reason in the runtime's own words (`blockers`,
+`profileIssues`, or "no preview runner is configured"), so an inert button is explainable
+rather than magical — which is the whole reason the feature is off by default and still
+legible. Pressing Start twice during a startup sends one launch: the pane tracks the
+in-flight action and answers the second click with "a preview action is still running".
+
+While a generation runs, the actions are **Stop** (labelled **Cancel startup** until the
+launch finishes), **Restart**, **Re-check**, and — when a stage failed — an error banner
+with the failing stage and an explicit **Retry**. The launch log tail under the
+environment section is the runtime's redacted, bounded window, with its own refresh.
+
+### The frame is authorized, not assumed
+
+The gateway answers a bare navigation with `401 session required`, so the pane asks for
+**one single-use grant per generation** and mounts the frame only once the gateway handed
+one over (`preview.openGatewayEnvironment`, then `web-ui/src/preview/preview-bootstrap.ts`):
+
+- the grant travels as a `POST` body into the frame's own **name**
+  (`kanban-preview-<generationId>`), never in a URL, so it cannot land in an address bar,
+  a history entry, or an upstream access log; the form is `no-referrer`;
+- the frame is `sandbox="allow-scripts allow-same-origin allow-forms allow-modals"` with
+  a Permissions-Policy allow list that denies camera, microphone, geolocation, Bluetooth,
+  serial, HID, and top-level navigation — app capabilities on the separate origin, no
+  device access, no frame-busting out of the pane;
+- the wrapper never touches the framed document, its URL, or its history. Everything the
+  pane knows about the frame it learns from load events and from the gateway.
+
+Who authorizes, and when, is deliberate: an explicit **Start** (or **Restart**) authorizes
+on the operator's behalf the moment that generation reports ready — they just asked for
+the environment. **Revisiting** an already-running generation does not: the pane shows
+**Open preview** and spends a grant only on that click, so a tab nobody is looking at
+neither burns a single-use grant nor loads task code unattended. Stop, a generation that
+ended, or switching task drops the frame rather than showing a dead origin, and the frame
+is keyed by generation so task A's page can never appear under task B.
+
+**Home** navigates the already-authorized frame to the profile's entry path (an anchor
+click into the frame's name, again no reload of the wrapper). **Reload** re-authorizes and
+lands on the entry path, which is the honest way to recover from a `401` after the session
+aged out. **Open in new tab** opens a real window at the *same* preview origin and posts
+the grant into it, so the app behaves the same as inside the frame.
+
+### Expand is layout, not reload
+
+The expand toggle changes only the surrounding layout: the pane keeps its place in the
+tree and its own key, so the framed app keeps its route, its scroll position, its HMR
+socket, and anything typed into a form. A visible **Collapse** control stays on screen
+(both the diff and the preview can claim full width, but never at the same time), Escape
+collapses the preview before anything else claims the key, and focus returns to the toggle
+on collapse because the frame — not the board — may own focus after expanding. On mobile
+the tab bar steps aside while the preview is expanded and the collapse control stays put.
+
+### Defaults, overrides, and what takes effect when
+
+The environment section shows the **effective** profile (project profile merged over the
+documented defaults) field by field, with each one labelled inherited or overridden, and
+lets the operator edit the per-task override for working directory, start command and
+arguments, application port, entry path, readiness path and timeout, writable paths, and
+development environment entries. Per-field **Use default** and a full **Reset to defaults**
+write the override away (`override: null`) rather than copying defaults into it, which is
+what keeps "inherited" honest later. Two rules carried over from ER-01 are visible here:
+
+- the runner image and the resource limits are **not** overridable by a task; the editor
+  shows them read-only, and the runtime refuses them in an override;
+- a saved override applies to the **next Start or Restart** — a live generation is never
+  reconfigured underneath itself. When the stored profile no longer matches what a running
+  generation started with, the pane says so (`profile changed`) instead of implying the
+  running app has the new values.
+
+`preview.getTaskOverride` exists because the pane needs the *stored* override on its own:
+the effective profile is a merge, and a UI that inferred "overridden" by diffing a merge
+would label a default as an override the moment the default changed.
+
+### Secrets, and what stays administrative
+
+Development environment entries are shown as the operator wrote them: plain values for
+ordinary names (they are validated as public values when browser-exposed), and
+`secret://`-style **references** for secrets — never a resolved value, because the runtime
+never sends one across the board API. Resolution happens at launch, inside the runner.
+
+The gateway's addressing and trust stay deployment-side environment variables: the preview
+DNS suffix, the listener host and port, the board origin that may frame a preview, and the
+TLS certificate. Neither the Preview pane nor **Settings → Preview** offers a field for
+them, and the settings section says so out loud. A project profile decides *which*
+environments Kanban may launch and how they are reached once the gateway exists; it cannot
+widen what a browser may load or which origin may frame it.
+
 ## Verification
 
 | Suite | Covers |
@@ -509,6 +628,26 @@ registry, and runners record it honestly:
 | `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence |
 | `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
 | `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
+| `test/runtime/preview/preview-api.test.ts` (ER-03 cases) | the fifth read (`getTaskOverride`) never mutates the lifecycle, returns the *stored* override rather than the merge, keeps tasks isolated, and reports an unreadable override instead of answering "no override" |
+
+**The board side is its own set of suites** (they run under `web-ui`, whose vitest
+environment is jsdom rather than the runtime environment above):
+`web-ui/src/preview/preview-view-model.test.ts` (state/stage wording, the disabled-Start
+reason, the frame URL and its capabilities, secret-reference display, override summaries),
+`web-ui/src/preview/preview-bootstrap.test.ts` (the grant never reaches a URL, the POST and
+the anchor carry the frame's name and `no-referrer`, a non-HTTPS target is refused, a blocked
+popup is reported), `web-ui/src/hooks/use-preview-environment.test.tsx` (reads and **no**
+mutation while the pane is merely open, nothing at all while hidden, a re-check on revisit,
+polling bound to transitional states, a duplicate Start refused client-side),
+`web-ui/src/components/detail-panels/preview-panel.test.tsx` (disabled Start reasons, one
+launch per click, Stop/Restart/Retry, the sandbox and Permissions Policy on the frame,
+authorize-then-mount ordering, no frame on a gateway error, the frame dropped with the
+generation, the same frame across the expand toggle, override save/reset),
+`web-ui/src/components/shared/preview-profile-settings.test.tsx` (project defaults surface,
+and it offers no field for gateway addressing or trust), and
+`web-ui/src/components/card-detail-view-preview.test.tsx` (the tab sits directly after PRs,
+the pane mounts once and is only told to read when it is the view on screen, the mobile tab,
+Escape and the expand/collapse toggle).
 
 **Test isolation, which is easy to get wrong three times.** Note first that this repository already
 runs every test file under a custom vitest environment (`test/environment.ts` →
@@ -562,6 +701,25 @@ ss -ltnp | grep 8099 || echo "nothing published to the host"     # the fixture p
 Kill the runtime with `kill -9` to exercise reconciliation instead: the next start
 reports the leftover generations, releases them, and starts nothing.
 
+### The tab on a real board
+
+The board-side behavior is automated (see the suites above), but three properties only a
+real browser on a real gateway can show, so they belong to the operator smoke test with
+`KANBAN_PREVIEW_ENABLED=1` and the gateway provisioned:
+
+1. Open **Preview** on a stopped task, then switch to the changes view, reload the board,
+   open the card again, and repeat on a phone. At no point does the engine see a container
+   (`podman ps --filter label=io.kanban.preview.managed-by=kanban` stays empty), and the pane
+   shows **Start environment** with a reason whenever a launch would be refused.
+2. Press **Start environment**, watch the stage line and the log tail, then type into a form
+   in the framed app and navigate to a deep route. Expand, then collapse: the route, the form
+   contents, and the dev-server socket survive (a reload would lose that state), Escape collapses,
+   and **Open in new tab** lands on the same origin with the app already signed in to its own
+   gateway session.
+3. With two tasks previewing at once, confirm each frame keeps its own origin and its own
+   generation (the hostnames are opaque and differ per generation), and that Stop on one
+   leaves the other's frame alone.
+
 ## Rollback
 
 Delete the environment variables (or set `KANBAN_PREVIEW_RUNNER=none`) and restart:
@@ -575,3 +733,9 @@ but report no origin, board framing stays unrestricted (the pre-ER-02 posture), 
 session cookie returns to the unprefixed `kanban_session` name over plain HTTP
 boards, and DNS/cert cleanup is the operator's to schedule. Nothing persisted depends
 on the gateway: its registry, grants, and sessions are in-memory only.
+
+The ER-03 tab has nothing to roll back: it introduces no setting of its own, so with the
+feature off it is a tab that reads status and explains why **Start environment** is
+disabled. Removing a project's preview profile (Settings → Preview → Remove profile) makes
+its tasks inherit the documented defaults again, and per-task overrides are inert once the
+runner is off.

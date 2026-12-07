@@ -1,10 +1,10 @@
 // ER-01: the typed runtime boundary for task preview environments.
 //
 // Every procedure here is scoped by workspace, and the task ones by task id.
-// Reads (`getProjectProfile`, `getTaskProfile`, `getStatus`, `getLogs`) never
-// start, stop, or prepare anything; the three mutations are the only way a
-// preview can begin or end, and they are separate procedures so a page read, a
-// keyboard shortcut, or an agent start can never reach them by accident.
+// Reads (`getProjectProfile`, `getTaskProfile`, `getTaskOverride`, `getStatus`,
+// `getLogs`) never start, stop, or prepare anything; the mutations are the only
+// way a preview can begin or end, and they are separate procedures so a page
+// read, a keyboard shortcut, or an agent start can never reach them by accident.
 //
 // The same profile validation runs on the settings save and at launch: a save
 // either stores a profile the launch would accept, or it fails with every problem
@@ -27,6 +27,7 @@ import type {
 	RuntimePreviewProfileSaveResponse,
 	RuntimePreviewStatusResponse,
 	RuntimePreviewTaskOverride,
+	RuntimePreviewTaskOverrideGetResponse,
 	RuntimePreviewTaskOverrideSaveRequest,
 	RuntimePreviewTaskOverrideSaveResponse,
 	RuntimePreviewTaskRequest,
@@ -87,6 +88,15 @@ export interface PreviewApi {
 		scope: PreviewServiceScope,
 		input: RuntimePreviewEffectiveProfileRequest,
 	): Promise<RuntimePreviewEffectiveProfileResponse>;
+	/**
+	 * ER-03: the stored override for one task, read on its own. A read: it never
+	 * writes, launches, or reconciles anything, and a task without an override is
+	 * an ordinary `override: null` answer rather than an error.
+	 */
+	getTaskOverride(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewTaskRequest,
+	): Promise<RuntimePreviewTaskOverrideGetResponse>;
 	saveTaskOverride(
 		scope: PreviewServiceScope,
 		input: RuntimePreviewTaskOverrideSaveRequest,
@@ -203,6 +213,23 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 				issues: effective.issues,
 				secretResolverConfigured: effective.secretResolverConfigured,
 			};
+		},
+
+		async getTaskOverride(scope, input) {
+			const taskId = input.taskId.trim();
+			try {
+				return { ok: true, taskId, override: await deps.readTaskOverride(scope, taskId) };
+			} catch (error) {
+				// Reported, not guessed: the pane must not draw the stored override as
+				// empty when the read is what failed, or a reset control would appear
+				// to have worked when nothing was read at all.
+				return {
+					ok: false,
+					taskId,
+					override: null,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
 		},
 
 		async saveTaskOverride(scope, input) {

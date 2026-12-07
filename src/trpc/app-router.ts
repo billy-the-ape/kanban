@@ -254,6 +254,7 @@ import {
 	runtimePreviewProfileSaveRequestSchema,
 	runtimePreviewProfileSaveResponseSchema,
 	runtimePreviewStatusResponseSchema,
+	runtimePreviewTaskOverrideGetResponseSchema,
 	runtimePreviewTaskOverrideSaveRequestSchema,
 	runtimePreviewTaskOverrideSaveResponseSchema,
 	runtimePreviewTaskRequestSchema,
@@ -1446,6 +1447,14 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewEffectiveProfileResponseSchema)
 			.query(async ({ ctx, input }) => {
 				return await ctx.previewApi.getTaskProfile(ctx.workspaceScope, input);
+			}),
+		// ER-03: the stored override is its own read so the pane can label each
+		// field inherited or overridden instead of guessing from the merged value.
+		getTaskOverride: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewTaskOverrideGetResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getTaskOverride(ctx.workspaceScope, input);
 			}),
 		saveTaskOverride: workspaceProcedure
 			.input(runtimePreviewTaskOverrideSaveRequestSchema)

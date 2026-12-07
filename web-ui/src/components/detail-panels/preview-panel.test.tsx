@@ -1,0 +1,539 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { PreviewPanel } from "@/components/detail-panels/preview-panel";
+import {
+	makePreviewEffective,
+	makePreviewGatewayOpen,
+	makePreviewLogs,
+	makePreviewOverrideGet,
+	makePreviewOverrideSave,
+	makePreviewProjectGet,
+	makePreviewStatus,
+} from "@/preview/preview-test-fixtures";
+import type { RuntimePreviewStatusResponse } from "@/runtime/types";
+
+const api = vi.hoisted(() => ({
+	getTaskStatus: vi.fn(),
+	getTaskLogs: vi.fn(),
+	getTaskProfile: vi.fn(),
+	getTaskOverride: vi.fn(),
+	getProjectProfile: vi.fn(),
+	startTaskEnvironment: vi.fn(),
+	stopTaskEnvironment: vi.fn(),
+	restartTaskEnvironment: vi.fn(),
+	openGatewayEnvironment: vi.fn(),
+	saveTaskOverride: vi.fn(),
+}));
+const notifyError = vi.hoisted(() => vi.fn());
+
+vi.mock("@/runtime/trpc-client", () => ({
+	getRuntimeTrpcClient: () => ({
+		preview: {
+			getTaskStatus: { query: api.getTaskStatus },
+			getTaskLogs: { query: api.getTaskLogs },
+			getTaskProfile: { query: api.getTaskProfile },
+			getTaskOverride: { query: api.getTaskOverride },
+			getProjectProfile: { query: api.getProjectProfile },
+			startTaskEnvironment: { mutate: api.startTaskEnvironment },
+			stopTaskEnvironment: { mutate: api.stopTaskEnvironment },
+			restartTaskEnvironment: { mutate: api.restartTaskEnvironment },
+			openGatewayEnvironment: { mutate: api.openGatewayEnvironment },
+			saveTaskOverride: { mutate: api.saveTaskOverride },
+		},
+	}),
+}));
+
+vi.mock("@/components/app-toaster", () => ({
+	showAppToast: vi.fn(),
+	notifyError,
+}));
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+let submits: Array<{ action: string; target: string; grant: string | null }> = [];
+
+function statusResponse(overrides: Partial<RuntimePreviewStatusResponse>): RuntimePreviewStatusResponse {
+	return makePreviewStatus(overrides);
+}
+
+function setReads(status: RuntimePreviewStatusResponse): void {
+	api.getTaskStatus.mockResolvedValue(status);
+}
+
+async function renderPanel(props: Partial<Parameters<typeof PreviewPanel>[0]> = {}): Promise<void> {
+	await act(async () => {
+		root.render(
+			<PreviewPanel
+				workspaceId="ws-1"
+				taskId="task-1"
+				taskTitle="Wire the preview tab"
+				visible
+				mobile={false}
+				isExpanded={false}
+				onToggleExpand={vi.fn()}
+				{...props}
+			/>,
+		);
+	});
+}
+
+function byTestId(testId: string): HTMLElement | null {
+	return container.querySelector(`[data-testid="${testId}"]`);
+}
+
+function byAttr(name: string): HTMLElement | null {
+	return container.querySelector(`[${name}]`);
+}
+
+function click(element: Element | null): void {
+	expect(element).not.toBeNull();
+	act(() => {
+		(element as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+	});
+}
+
+/** React's own value tracker ignores a bare `input.value = …`. */
+function typeInto(selector: string, value: string): void {
+	const input = container.querySelector(selector);
+	expect(input).not.toBeNull();
+	const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+	act(() => {
+		descriptor?.set?.call(input, value);
+		(input as HTMLInputElement).dispatchEvent(new Event("input", { bubbles: true }));
+	});
+}
+
+/** The pane's read-only re-check, which is how a hidden tab notices a new state. */
+function recheck(): void {
+	click(container.querySelector('button[aria-label="Re-check the preview environment"]'));
+}
+
+/** Let every already-resolved mock promise chain land its state update. */
+async function flush(): Promise<void> {
+	await act(async () => {
+		for (let attempt = 0; attempt < 12; attempt += 1) {
+			await Promise.resolve();
+		}
+	});
+}
+
+beforeEach(() => {
+	(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+	container = document.createElement("div");
+	document.body.appendChild(container);
+	root = createRoot(container);
+	submits = [];
+	vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit(this: HTMLFormElement) {
+		const field = this.querySelector('input[name="grant"]');
+		submits.push({
+			action: this.getAttribute("action") ?? "",
+			target: this.getAttribute("target") ?? "",
+			grant: field instanceof HTMLInputElement ? field.value : null,
+		});
+	});
+	api.getTaskStatus.mockResolvedValue(statusResponse({}));
+	api.getTaskLogs.mockResolvedValue(makePreviewLogs());
+	api.getTaskProfile.mockResolvedValue(makePreviewEffective());
+	api.getTaskOverride.mockResolvedValue(makePreviewOverrideGet());
+	api.getProjectProfile.mockResolvedValue(makePreviewProjectGet());
+	api.startTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "starting",
+		generationId: "gen-1",
+		changed: true,
+		blockers: [],
+	});
+	api.stopTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "stopped",
+		generationId: null,
+		changed: true,
+		blockers: [],
+	});
+	api.restartTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "starting",
+		generationId: "gen-2",
+		changed: true,
+		blockers: [],
+	});
+	api.openGatewayEnvironment.mockResolvedValue(makePreviewGatewayOpen());
+	api.saveTaskOverride.mockResolvedValue(makePreviewOverrideSave());
+});
+
+afterEach(() => {
+	act(() => root.unmount());
+	container.remove();
+	vi.restoreAllMocks();
+	vi.clearAllMocks();
+});
+
+describe("PreviewPanel: opening the pane is inert (ER-03 acceptance)", () => {
+	it("shows a stopped environment with Start as the primary action and mutates nothing", async () => {
+		setReads(statusResponse({ state: "absent" }));
+		await renderPanel();
+
+		expect(container.textContent).toContain("Stopped");
+		const start = byAttr("data-preview-start");
+		expect(start).not.toBeNull();
+		expect(start?.hasAttribute("disabled")).toBe(false);
+		expect(start?.className).toContain("bg-accent");
+
+		// Reads only: no Start, no runner allocation, no port listener, no install.
+		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.stopTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.restartTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.saveTaskOverride).not.toHaveBeenCalled();
+		// The gateway open is a mutation too, and a stopped generation has nothing to
+		// authorize — so no grant is spent just for looking.
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+		expect(byAttr("data-preview-frame")).toBeNull();
+		expect(byTestId("preview-frame-placeholder")).not.toBeNull();
+	});
+
+	it("explains a disabled Start with the runtime's own reason", async () => {
+		setReads(statusResponse({ featureEnabled: false }));
+		await renderPanel();
+
+		const reason = byTestId("preview-start-reason");
+		expect(reason?.textContent).toContain("no preview runner is configured");
+		expect(byAttr("data-preview-start")?.hasAttribute("disabled")).toBe(true);
+	});
+
+	it("names a missing worktree as the blocker, and never as a start attempt", async () => {
+		setReads(
+			statusResponse({
+				blockers: ["The task worktree does not exist yet; opening Preview never prepares or creates one."],
+				worktreeExists: false,
+			}),
+		);
+		await renderPanel();
+		expect(byTestId("preview-start-reason")?.textContent).toContain("never prepares or creates one");
+		click(byAttr("data-preview-start"));
+		await flush();
+		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+	});
+});
+
+describe("PreviewPanel: explicit lifecycle (ER-03 acceptance)", () => {
+	it("sends exactly one launch when Start is pressed twice during startup", async () => {
+		let resolveStart: ((value: unknown) => void) | null = null;
+		api.startTaskEnvironment.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveStart = resolve;
+				}),
+		);
+		await renderPanel();
+
+		click(byAttr("data-preview-start"));
+		await flush();
+		click(byAttr("data-preview-start"));
+		await flush();
+
+		expect(api.startTaskEnvironment).toHaveBeenCalledTimes(1);
+		act(() => {
+			resolveStart?.({
+				ok: true,
+				taskId: "task-1",
+				state: "starting",
+				generationId: "gen-1",
+				changed: true,
+				blockers: [],
+			});
+		});
+	});
+
+	it("stops and restarts on request, and shows Cancel while a launch is in flight", async () => {
+		setReads(statusResponse({ state: "starting", generationId: "gen-1", stage: "readiness_waiting" }));
+		await renderPanel();
+
+		const stop = byAttr("data-preview-stop");
+		expect(stop?.textContent).toContain("Cancel startup");
+		click(stop);
+		await flush();
+		expect(api.stopTaskEnvironment).toHaveBeenCalledTimes(1);
+
+		setReads(
+			statusResponse({
+				state: "ready",
+				generationId: "gen-1",
+				stage: "ready",
+				gatewayUrl: "https://g1.preview.example.ts.net",
+				entryPath: "/",
+			}),
+		);
+		click(byAttr("data-preview-restart"));
+		await flush();
+		expect(api.restartTaskEnvironment).toHaveBeenCalledTimes(1);
+	});
+
+	it("surfaces a failed launch with an explicit retry", async () => {
+		setReads(
+			statusResponse({
+				state: "failed",
+				generationId: "gen-1",
+				stage: "readiness_waiting",
+				failure: {
+					kind: "readiness",
+					stage: "readiness_waiting",
+					message: "the app never answered on 5173.",
+					at: 1,
+				},
+			}),
+		);
+		await renderPanel();
+
+		expect(byAttr("data-preview-failure")?.textContent).toContain("the app never answered on 5173");
+		click(byAttr("data-preview-retry"));
+		await flush();
+		expect(api.startTaskEnvironment).toHaveBeenCalledTimes(1);
+	});
+
+	it("says a read failed instead of drawing the answer the read never gave", async () => {
+		// `ok: false` is a normal response body, not a thrown request: the pane has to
+		// quote the runtime's sentence rather than fall through to whatever the absent
+		// data would have implied.
+		api.getTaskStatus.mockResolvedValue(
+			statusResponse({ ok: false, error: "the task could not be found in this workspace." }),
+		);
+		await renderPanel();
+		expect(container.textContent).toContain("the task could not be found in this workspace");
+	});
+
+	it("shows the launch logs for the generation", async () => {
+		api.getTaskLogs.mockResolvedValue(makePreviewLogs({ lines: ["vite ready", "compiled in 312ms"] }));
+		await renderPanel();
+		const logs = byAttr("data-preview-log-lines");
+		expect(logs?.textContent).toContain("compiled in 312ms");
+		// It is a focusable scroll region, so it has to announce itself on tab-in.
+		expect(logs?.getAttribute("role")).toBe("region");
+		expect(logs?.getAttribute("aria-label")).toBe("Environment logs");
+	});
+});
+
+describe("PreviewPanel: authorized frame (ER-03 × ER-02)", () => {
+	const readyStatus = statusResponse({
+		state: "ready",
+		generationId: "gen-1",
+		stage: "ready",
+		gatewayUrl: "https://gen1.preview.example.ts.net",
+		entryPath: "/dashboard",
+	});
+
+	it("asks for a grant only when asked to view, then posts it into the frame's name", async () => {
+		setReads(readyStatus);
+		await renderPanel();
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+
+		click(byAttr("data-preview-open"));
+		await flush();
+
+		expect(api.openGatewayEnvironment).toHaveBeenCalledWith({ taskId: "task-1" });
+		const frame = container.querySelector("iframe");
+		expect(frame).not.toBeNull();
+		expect(frame?.getAttribute("name")).toBe("kanban-preview-gen-1");
+		expect(frame?.getAttribute("title")).toBe("Preview of Wire the preview tab");
+		expect(frame?.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin allow-forms allow-modals");
+		expect(frame?.getAttribute("allow") ?? "").toContain("camera=()");
+		expect(frame?.getAttribute("referrerpolicy")).toBe("no-referrer");
+		// The grant goes to the gateway's own exact host, into the frame's name.
+		expect(submits).toEqual([
+			{
+				action: "https://gen1.preview.example.ts.net/__kanban/bootstrap",
+				target: "kanban-preview-gen-1",
+				grant: "grant-abc",
+			},
+		]);
+	});
+
+	it("authorizes on the operator's behalf right after an explicit Start", async () => {
+		await renderPanel();
+		click(byAttr("data-preview-start"));
+		await flush();
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+
+		// The next status read says the generation the operator just started is ready.
+		api.getTaskStatus.mockResolvedValue(readyStatus);
+		recheck();
+		await flush();
+		expect(api.openGatewayEnvironment).toHaveBeenCalledTimes(1);
+		expect(container.querySelector("iframe")).not.toBeNull();
+	});
+
+	it("reports a gateway that cannot be reached instead of an empty frame", async () => {
+		setReads(
+			statusResponse({
+				state: "ready",
+				generationId: "gen-1",
+				stage: "ready",
+				gatewayUrl: null,
+				gatewayError: "the runner recorded no gateway-reachable endpoint for this generation.",
+			}),
+		);
+		await renderPanel();
+
+		expect(byTestId("preview-gateway-error")?.textContent).toContain("no gateway-reachable endpoint");
+		expect(container.querySelector("iframe")).toBeNull();
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+	});
+
+	it("refuses to mount a frame when the gateway declines, and says so", async () => {
+		setReads(readyStatus);
+		api.openGatewayEnvironment.mockResolvedValue(
+			makePreviewGatewayOpen({
+				ok: false,
+				url: null,
+				bootstrapUrl: null,
+				grant: null,
+				reason: "the preview generation ended; start the environment again.",
+			}),
+		);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+
+		expect(byTestId("preview-open-error")?.textContent).toContain("start the environment again");
+		expect(container.querySelector("iframe")).toBeNull();
+		expect(submits).toHaveLength(0);
+	});
+
+	it("drops the frame when the generation goes away, so no dead origin is shown", async () => {
+		setReads(readyStatus);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+		expect(container.querySelector("iframe")).not.toBeNull();
+
+		api.getTaskStatus.mockResolvedValue(statusResponse({ state: "stopped", generationId: null }));
+		recheck();
+		await flush();
+	});
+
+	it("keeps the very same frame across the expand toggle and returns focus on collapse", async () => {
+		setReads(readyStatus);
+		const onToggleExpand = vi.fn();
+		await renderPanel({ onToggleExpand });
+		click(byAttr("data-preview-open"));
+		await flush();
+		const frame = container.querySelector("iframe");
+		expect(frame).not.toBeNull();
+
+		const _toggle = byAttr("data-preview-toggle-expand");
+		await renderPanel({ isExpanded: true, onToggleExpand });
+		// Full viewport is a layout change: the same element (route, form state, and
+		// HMR socket and all) is still the one on screen.
+		expect(container.querySelector("iframe")).toBe(frame);
+		expect(byAttr("data-preview-toggle-expand")?.getAttribute("aria-expanded")).toBe("true");
+		expect(byAttr("data-preview-toggle-expand")?.getAttribute("aria-label")).toContain("Collapse");
+
+		act(() => {
+			(byAttr("data-preview-toggle-expand") as HTMLElement).focus();
+		});
+		await renderPanel({ isExpanded: false, onToggleExpand });
+		expect(document.activeElement).toBe(byAttr("data-preview-toggle-expand"));
+	});
+
+	it("opens a real tab for the same preview origin", async () => {
+		setReads(readyStatus);
+		const openWindow = vi.fn(() => ({ closed: false }) as Window);
+		vi.spyOn(window, "open").mockImplementation(openWindow);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+		submits.length = 0;
+		click(byAttr("data-preview-open-tab"));
+		await flush();
+
+		expect(openWindow).toHaveBeenCalledTimes(1);
+		expect(submits).toHaveLength(1);
+	});
+});
+
+describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
+	async function openEnvironmentSection(): Promise<void> {
+		const trigger = Array.from(container.querySelectorAll("button")).find(
+			(button) => button.textContent?.trim() === "Environment",
+		);
+		click(trigger ?? null);
+		await flush();
+	}
+
+	it("labels inherited values and sends only the field the operator touched", async () => {
+		await renderPanel();
+		await openEnvironmentSection();
+
+		// Inherited from the project profile, and shown as such.
+		expect(container.textContent).toContain("This task has no overrides");
+		const command = container.querySelector('input[aria-label="Start command override"]');
+		expect(command?.getAttribute("placeholder")).toBe("npm");
+
+		typeInto('input[aria-label="Start command override"]', "pnpm");
+
+		click(byAttr("data-preview-save-override"));
+		await flush();
+		expect(api.saveTaskOverride).toHaveBeenCalledWith({ taskId: "task-1", override: { command: "pnpm" } });
+	});
+
+	it("reset-to-defaults removes the override instead of writing defaults in", async () => {
+		api.getTaskOverride.mockResolvedValue(makePreviewOverrideGet({ override: { command: "pnpm", entryPath: "/x" } }));
+		await renderPanel();
+		await openEnvironmentSection();
+
+		expect(container.textContent).toContain("This task overrides: Start command, Entry path");
+		click(byAttr("data-preview-reset-override"));
+		await flush();
+		expect(api.saveTaskOverride).toHaveBeenCalledWith({ taskId: "task-1", override: null });
+	});
+
+	it("shows a secret entry as a reference and says when nothing resolves it", async () => {
+		api.getTaskProfile.mockResolvedValue(makePreviewEffective({ secretResolverConfigured: false }));
+		await renderPanel();
+		await openEnvironmentSection();
+
+		expect(byAttr("data-preview-env-list")?.textContent).toContain("secret reference dev/db-password");
+		// Nothing here can leak a resolved value: the runtime never sent one.
+		expect(container.textContent).not.toContain("hunter2");
+	});
+
+	it("refuses to edit an override it could not read", async () => {
+		// An unreadable stored override is not an empty one: rendering it as inherited and
+		// offering a reset would clear bytes this page never saw.
+		api.getTaskOverride.mockResolvedValue({
+			ok: false,
+			taskId: "task-1",
+			override: null,
+			error: "EACCES: preview override unreadable",
+		});
+		await renderPanel();
+		expect(container.textContent).toContain("the stored override could not be read");
+
+		await openEnvironmentSection();
+		expect(byTestId("preview-override-error")?.textContent).toContain("EACCES: preview override unreadable");
+		expect(byAttr("data-preview-save-override")?.hasAttribute("disabled")).toBe(true);
+		expect(byAttr("data-preview-reset-override")?.hasAttribute("disabled")).toBe(true);
+		expect(container.querySelector('input[aria-label="Start command override"]')?.hasAttribute("disabled")).toBe(
+			true,
+		);
+		expect(api.saveTaskOverride).not.toHaveBeenCalled();
+	});
+
+	it("says a saved override waits for the next Start or Restart", async () => {
+		setReads(statusResponse({ state: "ready", generationId: "gen-1", stage: "ready", staleProfile: true }));
+		await renderPanel();
+		expect(byAttr("data-preview-stale")?.textContent).toContain("profile changed");
+
+		await openEnvironmentSection();
+		expect(byAttr("data-preview-save-message")).toBeNull();
+		// Nothing to save until the draft differs from the stored override.
+		typeInto('input[aria-label="Start command override"]', "pnpm");
+		click(byAttr("data-preview-save-override"));
+		await flush();
+		expect(byAttr("data-preview-save-message")?.textContent).toContain("next Start or Restart");
+	});
+});

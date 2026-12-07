@@ -17,6 +17,7 @@ import {
 	ExternalLink,
 	FolderOpen,
 	GitCommit,
+	Globe,
 	Palette,
 	Plus,
 	Settings,
@@ -26,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AccountOrganizationSection } from "@/components/shared/account-organization-section";
 import { ClineSetupSection } from "@/components/shared/cline-setup-section";
+import { PreviewProfileSettings } from "@/components/shared/preview-profile-settings";
 import {
 	getRuntimeShortcutIconComponent,
 	getRuntimeShortcutPickerOption,
@@ -148,7 +150,7 @@ export type RuntimeSettingsSection = "shortcuts";
 // picker; an agent missing here still appears, just after these.
 const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = ["cline", "claude", "codex", "opencode", "droid", "kiro", "pi"];
 
-type SettingsNavId = "general" | "cline" | "git-prompts" | "notifications" | "appearance" | "project";
+type SettingsNavId = "general" | "cline" | "git-prompts" | "notifications" | "appearance" | "project" | "preview";
 
 const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	id: SettingsNavId;
@@ -162,6 +164,9 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
 	{ id: "project", label: "Project", icon: <FolderOpen size={16} /> },
+	// ER-03: preview profile defaults live with the project settings surface, while
+	// per-task overrides and the running generation live in the Preview pane.
+	{ id: "preview", label: "Preview", icon: <Globe size={16} /> },
 ];
 
 function getShortcutIconOption(icon: string | undefined): RuntimeShortcutIconOption {
@@ -1380,6 +1385,22 @@ export function RuntimeSettingsDialog({
 						{shortcuts.length === 0 ? (
 							<p className="text-text-secondary text-[13px]">No shortcuts configured.</p>
 						) : null}
+					</div>
+
+					<div data-settings-section="preview" />
+					<div className="sticky top-0 -mx-5 px-5 pt-4 pb-2 bg-surface-1 z-10">
+						<h2 className="flex items-center gap-2 text-base font-semibold text-text-primary m-0">
+							<Globe size={16} className="text-text-secondary" />
+							Preview
+						</h2>
+					</div>
+					<p className="text-text-secondary text-[13px] mt-0 mb-3">
+						Project defaults for task preview environments. Nothing on this page starts anything: an environment
+						is allocated only when an operator presses Start environment in that task's Preview pane, and a task
+						may override every field here except the runner image and the resource limits.
+					</p>
+					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
+						<PreviewProfileSettings workspaceId={workspaceId} open={open} />
 					</div>
 
 					{saveError ? (

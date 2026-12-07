@@ -5198,3 +5198,18 @@ export const runtimePreviewTaskOverrideSaveResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewTaskOverrideSaveResponse = z.infer<typeof runtimePreviewTaskOverrideSaveResponseSchema>;
+
+/**
+ * ER-03: the *stored* per-task override, read on its own so the Preview pane can
+ * label each field inherited or overridden. The effective profile alone cannot
+ * answer that: an override that happens to equal the project default is
+ * indistinguishable from an unset field once merged.
+ */
+export const runtimePreviewTaskOverrideGetResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Null when the task has no override, so every field is inherited. */
+	override: runtimePreviewTaskOverrideSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewTaskOverrideGetResponse = z.infer<typeof runtimePreviewTaskOverrideGetResponseSchema>;

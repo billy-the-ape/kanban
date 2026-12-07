@@ -1,0 +1,320 @@
+// ER-03: the Preview pane's view of one task's preview environment.
+//
+// Four reads and five mutations, and the split is the whole point of the file:
+// `preview.getTaskStatus`/`getTaskLogs`/`getTaskProfile`/`getTaskOverride`/
+// `getProjectProfile` never start anything, and the pane reaches Start/Stop/
+// Restart/gateway-open/override-save only through a click. That is why:
+//
+// * every read is gated on `visible` — a CSS-hidden pane (mobile tab, the other
+//   detail view, a background document) must not keep polling, exactly like the
+//   PRs view;
+// * polling is fast only while the lifecycle is in a state it leaves on its own,
+//   and an idle or ready generation is re-checked when the pane is *revisited* or
+//   the document comes back to the foreground, which is what "read-only status
+//   checks when revisiting the pane or reconnecting" means in practice;
+// * a launch is fired once: the guard is a ref, not state, because a second click
+//   lands before React re-renders the now-disabled button. The runtime is
+//   idempotent too, but a UI that fires two Starts to prove it has to be fixed
+//   anyway.
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { isTransientPreviewState, PREVIEW_ACTIVE_POLL_INTERVAL_MS } from "@/preview/preview-view-model";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import type {
+	RuntimePreviewActionResponse,
+	RuntimePreviewEffectiveProfileResponse,
+	RuntimePreviewGatewayOpenResponse,
+	RuntimePreviewLogsResponse,
+	RuntimePreviewProfileGetResponse,
+	RuntimePreviewStatusResponse,
+	RuntimePreviewTaskOverride,
+	RuntimePreviewTaskOverrideGetResponse,
+	RuntimePreviewTaskOverrideSaveResponse,
+} from "@/runtime/types";
+import { useTrpcQuery } from "@/runtime/use-trpc-query";
+import { useInterval } from "@/utils/react-use";
+
+export type PreviewActionName = "start" | "stop" | "restart" | "override";
+
+export interface PreviewActionOutcome {
+	ok: boolean;
+	message: string | null;
+	action: RuntimePreviewActionResponse | null;
+}
+
+export interface UsePreviewEnvironmentResult {
+	status: RuntimePreviewStatusResponse | null;
+	logs: RuntimePreviewLogsResponse | null;
+	effective: RuntimePreviewEffectiveProfileResponse | null;
+	override: RuntimePreviewTaskOverride | null;
+	/** Non-null when the stored-override *read* failed, which is not the same as none. */
+	overrideError: string | null;
+	projectProfile: RuntimePreviewProfileGetResponse | null;
+	isLoading: boolean;
+	error: string | null;
+	pendingAction: PreviewActionName | null;
+	/** Read-only re-check: status, logs, and both profile views. */
+	refresh: () => void;
+	start: () => Promise<PreviewActionOutcome>;
+	stop: () => Promise<PreviewActionOutcome>;
+	restart: () => Promise<PreviewActionOutcome>;
+	openGateway: () => Promise<RuntimePreviewGatewayOpenResponse>;
+	saveOverride: (override: RuntimePreviewTaskOverride | null) => Promise<PreviewActionOutcome>;
+}
+
+function actionOutcome(
+	kind: PreviewActionName,
+	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse,
+): PreviewActionOutcome {
+	if (response.ok) {
+		return { ok: true, message: null, action: "state" in response ? response : null };
+	}
+	const detail =
+		"error" in response && typeof response.error === "string" && response.error.length > 0
+			? response.error
+			: "blockers" in response && response.blockers.length > 0
+				? response.blockers.join("; ")
+				: `The ${kind} request was refused.`;
+	return { ok: false, message: detail, action: "state" in response ? response : null };
+}
+
+function failureMessage(error: unknown, fallback: string): string {
+	return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+export function usePreviewEnvironment(input: {
+	workspaceId: string | null;
+	taskId: string;
+	/**
+	 * True only while the pane is actually on screen: the selected detail view,
+	 * the active mobile tab, and a visible document. Hidden panes never poll.
+	 */
+	visible: boolean;
+}): UsePreviewEnvironmentResult {
+	const { workspaceId, taskId, visible } = input;
+	const enabled = visible && workspaceId !== null;
+	const client = workspaceId !== null ? getRuntimeTrpcClient(workspaceId) : null;
+
+	const statusQueryFn = useCallback(
+		async () =>
+			(await getRuntimeTrpcClient(workspaceId).preview.getTaskStatus.query({
+				taskId,
+			})) satisfies RuntimePreviewStatusResponse,
+		[workspaceId, taskId],
+	);
+	const statusQuery = useTrpcQuery<RuntimePreviewStatusResponse>({ enabled, queryFn: statusQueryFn });
+
+	const logsQueryFn = useCallback(
+		async () =>
+			(await getRuntimeTrpcClient(workspaceId).preview.getTaskLogs.query({
+				taskId,
+			})) satisfies RuntimePreviewLogsResponse,
+		[workspaceId, taskId],
+	);
+	const logsQuery = useTrpcQuery<RuntimePreviewLogsResponse>({ enabled, queryFn: logsQueryFn, noLoading: true });
+
+	const effectiveQueryFn = useCallback(
+		async () =>
+			(await getRuntimeTrpcClient(workspaceId).preview.getTaskProfile.query({
+				taskId,
+			})) satisfies RuntimePreviewEffectiveProfileResponse,
+		[workspaceId, taskId],
+	);
+	const effectiveQuery = useTrpcQuery<RuntimePreviewEffectiveProfileResponse>({
+		enabled,
+		queryFn: effectiveQueryFn,
+		noLoading: true,
+	});
+
+	const overrideQueryFn = useCallback(
+		async () =>
+			(await getRuntimeTrpcClient(workspaceId).preview.getTaskOverride.query({
+				taskId,
+			})) satisfies RuntimePreviewTaskOverrideGetResponse,
+		[workspaceId, taskId],
+	);
+	const overrideQuery = useTrpcQuery<RuntimePreviewTaskOverrideGetResponse>({
+		enabled,
+		queryFn: overrideQueryFn,
+		noLoading: true,
+	});
+
+	const projectProfileQueryFn = useCallback(
+		async () => await getRuntimeTrpcClient(workspaceId).preview.getProjectProfile.query(),
+		[workspaceId],
+	);
+	const projectProfileQuery = useTrpcQuery<RuntimePreviewProfileGetResponse>({
+		enabled,
+		queryFn: projectProfileQueryFn,
+		noLoading: true,
+	});
+
+	const refetchAll = useCallback(async () => {
+		await Promise.all([
+			statusQuery.refetch(),
+			logsQuery.refetch(),
+			effectiveQuery.refetch(),
+			overrideQuery.refetch(),
+			projectProfileQuery.refetch(),
+		]);
+	}, [effectiveQuery, logsQuery, overrideQuery, projectProfileQuery, statusQuery]);
+
+	// Only a state the lifecycle leaves on its own deserves a timer; a stopped or
+	// ready environment is polled by revisiting the pane, not forever.
+	const pollMs = isTransientPreviewState(statusQuery.data?.state) ? PREVIEW_ACTIVE_POLL_INTERVAL_MS : null;
+	useInterval(
+		() => {
+			void statusQuery.refetch();
+			void logsQuery.refetch();
+		},
+		enabled ? pollMs : null,
+	);
+
+	// "Read-only status checks when revisiting the pane or reconnecting": the rising
+	// edge of `visible` is exactly that moment, and it must not look like the pane is
+	// showing a status from before the operator left. The first open is excluded: the
+	// queries above already load, so re-fetching there would double every read for no
+	// information.
+	const wasVisibleRef = useRef(false);
+	const hasOpenedRef = useRef(false);
+	useEffect(() => {
+		if (!enabled) {
+			wasVisibleRef.current = false;
+			return;
+		}
+		if (wasVisibleRef.current) {
+			return;
+		}
+		wasVisibleRef.current = true;
+		if (!hasOpenedRef.current) {
+			hasOpenedRef.current = true;
+			return;
+		}
+		void refetchAll();
+	}, [enabled, refetchAll]);
+
+	const [pendingAction, setPendingAction] = useState<PreviewActionName | null>(null);
+	const inFlightRef = useRef<PreviewActionName | null>(null);
+
+	const runAction = useCallback(
+		async (
+			kind: PreviewActionName,
+			mutate: () => Promise<RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse>,
+		): Promise<PreviewActionOutcome> => {
+			if (inFlightRef.current !== null) {
+				// A duplicate click is *not* a second mutation: the runtime serializes
+				// per task, so the queue would only delay the answer the operator needs.
+				return {
+					ok: false,
+					message: `The ${inFlightRef.current} request is still running.`,
+					action: null,
+				};
+			}
+			inFlightRef.current = kind;
+			setPendingAction(kind);
+			try {
+				const response = await mutate();
+				const outcome = actionOutcome(kind, response);
+				await refetchAll();
+				return outcome;
+			} catch (error) {
+				return { ok: false, message: failureMessage(error, `The ${kind} request failed.`), action: null };
+			} finally {
+				inFlightRef.current = null;
+				setPendingAction(null);
+			}
+		},
+		[refetchAll],
+	);
+
+	const start = useCallback(async () => {
+		if (client === null) {
+			return { ok: false, message: "Open the task in a workspace to start its preview environment.", action: null };
+		}
+		return await runAction("start", () => client.preview.startTaskEnvironment.mutate({ taskId }));
+	}, [client, runAction, taskId]);
+
+	const stop = useCallback(async () => {
+		if (client === null) {
+			return { ok: false, message: "Open the task in a workspace to stop its preview environment.", action: null };
+		}
+		return await runAction("stop", () => client.preview.stopTaskEnvironment.mutate({ taskId }));
+	}, [client, runAction, taskId]);
+
+	const restart = useCallback(async () => {
+		if (client === null) {
+			return {
+				ok: false,
+				message: "Open the task in a workspace to restart its preview environment.",
+				action: null,
+			};
+		}
+		return await runAction("restart", () => client.preview.restartTaskEnvironment.mutate({ taskId }));
+	}, [client, runAction, taskId]);
+
+	const saveOverride = useCallback(
+		async (override: RuntimePreviewTaskOverride | null): Promise<PreviewActionOutcome> => {
+			if (client === null) {
+				return {
+					ok: false,
+					message: "Open the task in a workspace to edit its preview environment.",
+					action: null,
+				};
+			}
+			return await runAction("override", () => client.preview.saveTaskOverride.mutate({ taskId, override }));
+		},
+		[client, runAction, taskId],
+	);
+
+	// The gateway open is deliberately outside `runAction`: it starts nothing, it
+	// owns its own single-use grant, and blocking it behind an unrelated pending
+	// action would make "Open preview" wait for a launch that has nothing to do
+	// with it.
+	const openGateway = useCallback(async (): Promise<RuntimePreviewGatewayOpenResponse> => {
+		if (client === null) {
+			return {
+				ok: false,
+				url: null,
+				bootstrapUrl: null,
+				grant: null,
+				expiresAt: null,
+				reason: "Open the task in a workspace to view its preview.",
+			};
+		}
+		return await client.preview.openGatewayEnvironment.mutate({ taskId });
+	}, [client, taskId]);
+
+	// Two lanes can report a failed read: the request threw, or the response answered
+	// `ok: false` with its reason in the body. The second is not an exception, so it has
+	// to be read out of the data — otherwise the pane would render "absent"/"no overrides"
+	// as though the runtime had said so.
+	const error =
+		statusQuery.error?.message ??
+		(statusQuery.data && !statusQuery.data.ok ? (statusQuery.data.error ?? null) : null);
+	const overrideError =
+		overrideQuery.error?.message ??
+		(overrideQuery.data && !overrideQuery.data.ok
+			? (overrideQuery.data.error ?? "The stored override could not be read.")
+			: null);
+
+	return {
+		status: statusQuery.data,
+		logs: logsQuery.data,
+		effective: effectiveQuery.data,
+		override: overrideQuery.data?.override ?? null,
+		overrideError,
+		projectProfile: projectProfileQuery.data,
+		isLoading: statusQuery.isLoading,
+		error,
+		pendingAction,
+		refresh: () => {
+			void refetchAll();
+		},
+		start,
+		stop,
+		restart,
+		openGateway,
+		saveOverride,
+	};
+}

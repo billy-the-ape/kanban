@@ -233,6 +233,9 @@ describe("preview runtime api", () => {
 			expect(profile.profile?.applicationPort).toBe(4173);
 			const logs = await api.getLogs(scope(), { taskId: "t1" });
 			expect(logs.lines).toEqual([]);
+			// ER-03: the pane's fifth read, and the same rule applies to it.
+			const stored = await api.getTaskOverride(scope(), { taskId: "t1" });
+			expect(stored).toEqual({ ok: true, taskId: "t1", override: null });
 		}
 		expect(runner.launchCount).toBe(0);
 		expect(runner.releaseCount).toBe(0);
@@ -317,6 +320,46 @@ describe("preview runtime api", () => {
 		expect(cleared.ok).toBe(true);
 		expect(cleared.override).toBeNull();
 		expect(cleared.effective?.applicationPort).toBe(4173);
+	});
+
+	it("reads the stored override on its own, without filling in defaults", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		await api.saveTaskOverride(scope(), { taskId: "t1", override: { command: "pnpm", entryPath: "/x" } });
+
+		// The pane labels each field inherited-or-overridden from exactly this answer,
+		// so it must be what the task stored and never the merged profile: a read that
+		// quietly filled in `applicationPort: 5173` would make an inherited value look
+		// overridden, and the reset control would appear to do nothing.
+		expect(await api.getTaskOverride(scope(), { taskId: "t1" })).toEqual({
+			ok: true,
+			taskId: "t1",
+			override: { command: "pnpm", entryPath: "/x" },
+		});
+		// Override isolation between tasks, seen from the read side.
+		expect((await api.getTaskOverride(scope(), { taskId: "t2" })).override).toBeNull();
+
+		await api.saveTaskOverride(scope(), { taskId: "t1", override: null });
+		expect((await api.getTaskOverride(scope(), { taskId: "t1" })).override).toBeNull();
+		// None of the four reads above reached the runner.
+		expect(runner.launchCount).toBe(0);
+		expect((await service.getStatus("t1")).state).toBe("absent");
+	});
+
+	it("reports an unreadable override instead of drawing it as empty", async () => {
+		// The default store treats a missing file as "no override", which is right. What
+		// this covers is the other direction: when the read itself fails, the pane must
+		// not render every field as inherited (or accept a reset as proof of a write).
+		const failing = createPreviewApi({
+			...createPreviewApiDependencies(() => undefined),
+			getService: getTaskPreviewService,
+			readTaskOverride: async () => {
+				throw new Error("EACCES: preview override unreadable");
+			},
+		});
+
+		const read = await failing.getTaskOverride(scope(), { taskId: "t1" });
+		expect(read).toEqual({ ok: false, taskId: "t1", override: null, error: "EACCES: preview override unreadable" });
+		expect(runner.launchCount).toBe(0);
 	});
 
 	it("returns a bounded log window", async () => {

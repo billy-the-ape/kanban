@@ -1,0 +1,247 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { usePreviewEnvironment } from "@/hooks/use-preview-environment";
+import { makePreviewStatus } from "@/preview/preview-test-fixtures";
+
+const api = vi.hoisted(() => ({
+	getTaskStatus: vi.fn(),
+	getTaskLogs: vi.fn(),
+	getTaskProfile: vi.fn(),
+	getTaskOverride: vi.fn(),
+	getProjectProfile: vi.fn(),
+	startTaskEnvironment: vi.fn(),
+	stopTaskEnvironment: vi.fn(),
+	restartTaskEnvironment: vi.fn(),
+	openGatewayEnvironment: vi.fn(),
+	saveTaskOverride: vi.fn(),
+}));
+
+vi.mock("@/runtime/trpc-client", () => ({
+	getRuntimeTrpcClient: () => ({
+		preview: {
+			getTaskStatus: { query: api.getTaskStatus },
+			getTaskLogs: { query: api.getTaskLogs },
+			getTaskProfile: { query: api.getTaskProfile },
+			getTaskOverride: { query: api.getTaskOverride },
+			getProjectProfile: { query: api.getProjectProfile },
+			startTaskEnvironment: { mutate: api.startTaskEnvironment },
+			stopTaskEnvironment: { mutate: api.stopTaskEnvironment },
+			restartTaskEnvironment: { mutate: api.restartTaskEnvironment },
+			openGatewayEnvironment: { mutate: api.openGatewayEnvironment },
+			saveTaskOverride: { mutate: api.saveTaskOverride },
+		},
+	}),
+}));
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((nextResolve) => {
+		resolve = nextResolve;
+	});
+	return { promise, resolve };
+}
+
+type HookResult = ReturnType<typeof usePreviewEnvironment>;
+
+let latest: HookResult | null = null;
+
+function Harness({
+	workspaceId,
+	taskId,
+	visible,
+}: {
+	workspaceId: string | null;
+	taskId: string;
+	visible: boolean;
+}): React.ReactElement {
+	const result = usePreviewEnvironment({ workspaceId, taskId, visible });
+	latest = result;
+	return <div data-testid="hook-state">{result.status?.state ?? "none"}</div>;
+}
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+async function renderHarness(props: Parameters<typeof Harness>[0]): Promise<void> {
+	await act(async () => {
+		root.render(<Harness {...props} />);
+	});
+}
+
+beforeEach(() => {
+	(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+	container = document.createElement("div");
+	document.body.appendChild(container);
+	root = createRoot(container);
+	vi.useFakeTimers();
+	api.getTaskStatus.mockResolvedValue(makePreviewStatus());
+	api.getTaskLogs.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "absent",
+		generationId: null,
+		lines: [],
+		truncated: false,
+	});
+	api.getTaskProfile.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		profile: null,
+		issues: [],
+		secretResolverConfigured: false,
+	});
+	api.getTaskOverride.mockResolvedValue({ ok: true, taskId: "task-1", override: null });
+	api.getProjectProfile.mockResolvedValue({ ok: true, profile: null, defaults: {}, issues: [] });
+	api.startTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "starting",
+		generationId: "g1",
+		changed: true,
+		blockers: [],
+	});
+	api.stopTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "stopped",
+		generationId: null,
+		changed: true,
+		blockers: [],
+	});
+	api.restartTaskEnvironment.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		state: "starting",
+		generationId: "g2",
+		changed: true,
+		blockers: [],
+	});
+	api.saveTaskOverride.mockResolvedValue({
+		ok: true,
+		taskId: "task-1",
+		override: null,
+		effective: null,
+		issues: [],
+		staleProfile: false,
+	});
+});
+
+afterEach(() => {
+	act(() => root.unmount());
+	container.remove();
+	vi.useRealTimers();
+	vi.clearAllMocks();
+	latest = null;
+});
+
+describe("usePreviewEnvironment (ER-03)", () => {
+	it("issues reads and no mutation while the pane is merely open", async () => {
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+
+		expect(api.getTaskStatus).toHaveBeenCalledTimes(1);
+		expect(api.getTaskLogs).toHaveBeenCalledTimes(1);
+		expect(api.getTaskProfile).toHaveBeenCalledTimes(1);
+		expect(api.getTaskOverride).toHaveBeenCalledTimes(1);
+		expect(api.getProjectProfile).toHaveBeenCalledTimes(1);
+		// The whole point of the acceptance criterion: viewing the tab is inert.
+		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.stopTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.restartTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+		expect(api.saveTaskOverride).not.toHaveBeenCalled();
+	});
+
+	it("stays silent for a hidden pane, and re-checks when it is revisited", async () => {
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: false });
+		expect(api.getTaskStatus).not.toHaveBeenCalled();
+
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		const afterVisit = api.getTaskStatus.mock.calls.length;
+		expect(afterVisit).toBeGreaterThan(0);
+
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: false });
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		expect(api.getTaskStatus.mock.calls.length).toBeGreaterThan(afterVisit);
+	});
+
+	it("follows a transitional state with a timer and leaves an idle one alone", async () => {
+		api.getTaskStatus.mockResolvedValue(makePreviewStatus({ state: "starting", generationId: "g1" }));
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		const startedWith = api.getTaskStatus.mock.calls.length;
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(4_000);
+		});
+		expect(api.getTaskStatus.mock.calls.length).toBeGreaterThan(startedWith);
+
+		vi.clearAllMocks();
+		api.getTaskStatus.mockResolvedValue(makePreviewStatus({ state: "ready", generationId: "g1" }));
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-2", visible: true });
+		const readyWith = api.getTaskStatus.mock.calls.length;
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(10_000);
+		});
+		// A ready generation is re-checked when the operator comes back, not every 1.5s.
+		expect(api.getTaskStatus.mock.calls.length).toBe(readyWith);
+	});
+
+	it("never fires a second launch while the first is in flight", async () => {
+		const pending = deferred<{
+			ok: boolean;
+			taskId: string;
+			state: "starting";
+			generationId: string;
+			changed: boolean;
+			blockers: string[];
+		}>();
+		api.startTaskEnvironment.mockReturnValue(pending.promise);
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+
+		const outcomes: Array<{ ok: boolean; message: string | null }> = [];
+		await act(async () => {
+			const first = latest?.start();
+			const second = await latest?.start();
+			if (second !== undefined) {
+				outcomes.push(second);
+			}
+			pending.resolve({
+				ok: true,
+				taskId: "task-1",
+				state: "starting",
+				generationId: "g1",
+				changed: true,
+				blockers: [],
+			});
+			await first;
+		});
+
+		expect(api.startTaskEnvironment).toHaveBeenCalledTimes(1);
+		// The duplicate click is refused *without* reaching the runtime twice.
+		expect(outcomes[0]?.ok).toBe(false);
+		expect(outcomes[0]?.message).toContain("still running");
+	});
+
+	it("refreshes its reads after a mutation so the pane shows the new state", async () => {
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		const before = api.getTaskStatus.mock.calls.length;
+		await act(async () => {
+			await latest?.stop();
+		});
+		expect(api.stopTaskEnvironment).toHaveBeenCalledTimes(1);
+		expect(api.getTaskStatus.mock.calls.length).toBeGreaterThan(before);
+	});
+
+	it("refuses to mutate without a workspace instead of guessing a scope", async () => {
+		await renderHarness({ workspaceId: null, taskId: "task-1", visible: true });
+		const outcomes: Array<{ ok: boolean; message: string | null }> = [];
+		await act(async () => {
+			const outcome = await latest?.start();
+			if (outcome !== undefined) {
+				outcomes.push(outcome);
+			}
+		});
+		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+		expect(outcomes[0]?.ok).toBe(false);
+		expect(outcomes[0]?.message).toContain("workspace");
+	});
+});
