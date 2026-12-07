@@ -403,6 +403,13 @@ export const runtimePrPublicationPendingSchema = z.object({
 		})
 		.nullable(),
 	startedAt: z.number().int().nonnegative(),
+	/** Correlates a missing result with the provider's exact body and reply parent. */
+	evidence: z
+		.object({
+			bodyDigest: z.string().regex(/^[0-9a-f]{64}$/),
+			replyToId: z.number().int().positive().nullable(),
+		})
+		.optional(),
 	/** True when the exact identity is unknowable from existing evidence. */
 	uncertain: z.boolean(),
 	uncertainReason: z.string().nullable(),

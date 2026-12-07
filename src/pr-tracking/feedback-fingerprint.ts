@@ -23,6 +23,9 @@ export interface PrFeedbackEvent {
 	kind: PrFeedbackKind;
 	url?: string;
 	author?: string;
+	/** Provider creation time, independent of later edits. */
+	createdAt?: number;
+	replyToId?: number | null;
 	path?: string;
 	line?: number;
 	diffHunk?: string;

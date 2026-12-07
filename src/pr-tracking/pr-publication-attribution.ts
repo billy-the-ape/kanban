@@ -13,6 +13,7 @@
 // preserving unrestricted terminal access. Those cases surface as an
 // explicit capture uncertainty instead of silently registering (or missing)
 // identities.
+import { createHash } from "node:crypto";
 import { tokenizeCommandFragment } from "../core/pull-request-providers/creation-command-gate";
 
 export type PrPublishedIdentityKind = "conversation" | "inline" | "review";
@@ -62,9 +63,15 @@ export interface PrPublicationOperation {
 /** A detected write, including edits that never surface as publications. */
 type RawPublicationOperation = PrPublicationOperation & { edit: boolean };
 
+interface PublicationEvidence {
+	bodyDigest: string;
+	replyToId: number | null;
+}
+
 export type PrPublicationStatus = "none" | "pending" | "published" | "failed" | "uncertain";
 
 export interface PrPublicationObservation {
+	evidence?: PublicationEvidence;
 	/**
 	 * none: no recognized write operation; pending: recognized write before
 	 * execution (started phase, output not yet available); published:
@@ -294,7 +301,10 @@ export function isEditOnlyPublicationActivity(commands: string[]): boolean {
 	return operations.length > 0 && operations.every((operation) => operation.edit);
 }
 
-function detectPublicationOperationsInternal(commands: string[]): RawPublicationOperation[] {
+function detectPublicationOperationsInternal(
+	commands: string[],
+	onPublication?: (operation: RawPublicationOperation, evidence: PublicationEvidence | undefined) => void,
+): RawPublicationOperation[] {
 	const operations: RawPublicationOperation[] = [];
 	const seen = new Set<string>();
 	const push = (operation: RawPublicationOperation): void => {
@@ -305,32 +315,71 @@ function detectPublicationOperationsInternal(commands: string[]): RawPublication
 		seen.add(shape);
 		operations.push(operation);
 	};
-	const visit = (fragment: string, depth: number): void => {
+	const visit = (fragment: string, depth: number, literalFile?: LiteralBodyFile): void => {
 		// Backslash-newline continuations join physical lines into one command.
 		const fragmentTokens = tokenizeCommandFragment(fragment.replace(LINE_CONTINUATION_PATTERN, " "));
 		// `bash -c '<script>'` (possibly itself wrapped): detect inside the
 		// inline script rather than silently ignoring it.
 		const script = depth < MAX_SHELL_WRAP_DEPTH ? shellInlineScript(fragmentTokens) : null;
 		if (script !== null) {
-			for (const inner of splitShellFragments(script)) {
-				visit(inner, depth + 1);
-			}
+			visitScript(script, depth + 1);
 			return;
 		}
 		const tokens = ghInvocation(fragmentTokens);
 		if (tokens !== null) {
-			detectGhOperation(tokens, fragment, push);
+			detectGhOperation(tokens, fragment, (operation) => {
+				push(operation);
+				if (!operation.edit && onPublication) {
+					onPublication(operation, publicationEvidence(operation, tokens, literalFile));
+				}
+			});
 		}
 	};
-	for (const command of commands) {
-		for (const fragment of splitShellFragments(command)) {
-			visit(fragment, 0);
+	const visitScript = (script: string, depth: number): void => {
+		let literalFile: LiteralBodyFile | undefined;
+		for (const fragment of splitShellFragments(script, (body) => {
+			if (body.kind === "literal-file") {
+				literalFile = body;
+				return;
+			}
+			// The body of `bash <<'EOF'` really runs, so its writes count exactly
+			// like the inline script of `bash -c '<script>'`.
+			if (depth < MAX_SHELL_WRAP_DEPTH) {
+				visitScript(body.body, depth + 1);
+			}
+		})) {
+			visit(fragment, depth, literalFile);
+			literalFile = undefined;
 		}
-	}
+	};
+	for (const command of commands) visitScript(command, 0);
 	return operations;
 }
 
 const LINE_CONTINUATION_PATTERN = /\\\r?\n/g;
+
+/** The literal text of a `cat > path <<EOF` heredoc, consumed by a later `--body-file`. */
+interface LiteralBodyFile {
+	kind: "literal-file";
+	path: string;
+	body: string;
+}
+
+/** The script of a `bash <<EOF` heredoc, whose own `gh` writes really run. */
+interface ShellScriptBody {
+	kind: "shell-script";
+	body: string;
+}
+
+/** What a skipped heredoc body is still worth to detection. */
+type HereDocBody = LiteralBodyFile | ShellScriptBody;
+
+interface HereDoc {
+	delimiter: string;
+	stripTabs: boolean;
+	literalFilePath?: string;
+	shellScript: boolean;
+}
 
 /**
  * Splits a shell command line into fragments at `&&`, `||`, `;`, `|` and
@@ -338,9 +387,14 @@ const LINE_CONTINUATION_PATTERN = /\\\r?\n/g;
  * a multi-line command (`\` continuations, a quoted multi-line GraphQL
  * query or body) stays one fragment. Fragments keep their original text so
  * they can be matched against per-fragment command results.
+ *
+ * A heredoc body is never treated as command text: an agent's Markdown comment
+ * body is data, and its unmatched apostrophes would otherwise open a quote that
+ * swallows the real write after the terminator. Each body is still reported
+ * through `onHereDoc` when it carries meaning (see `HereDocBody`).
  */
-function splitShellFragments(command: string): string[] {
-	const fragments: string[] = [];
+function* splitShellFragments(command: string, onHereDoc: (body: HereDocBody) => void): Generator<string> {
+	const hereDocs: HereDoc[] = [];
 	let start = 0;
 	let quote: "'" | '"' | null = null;
 	let index = 0;
@@ -368,6 +422,24 @@ function splitShellFragments(command: string): string[] {
 			index += 1;
 			continue;
 		}
+		if (char === "<" && next === "<" && command[index + 2] !== "<" && command[index - 1] !== "<") {
+			const header = /^<<(-?)[ \t]*(?:(['"])([\w.-]+)\2|([\w.-]+))(?=[ \t\r\n;|&]|$)/.exec(command.slice(index));
+			if (header) {
+				const prefix = command.slice(start, index).trim();
+				const literalFilePath = header[2] ? /^cat[ \t]+>[ \t]*([/\w.-]+)$/.exec(prefix)?.[1] : undefined;
+				const headerEnd = index + header[0].length;
+				const headerLineEnd = command.indexOf("\n", headerEnd);
+				const headerTail = command.slice(headerEnd, headerLineEnd === -1 ? command.length : headerLineEnd);
+				hereDocs.push({
+					delimiter: header[3] ?? header[4],
+					stripTabs: header[1] === "-",
+					literalFilePath,
+					shellScript: feedsShell(prefix) || pipesIntoShell(headerTail),
+				});
+				index += header[0].length;
+				continue;
+			}
+		}
 		let operatorLength = 0;
 		if (char === "\n" || char === ";") {
 			operatorLength = 1;
@@ -379,15 +451,135 @@ function splitShellFragments(command: string): string[] {
 			operatorLength = next === "|" ? 2 : 1;
 		}
 		if (operatorLength > 0) {
-			fragments.push(command.slice(start, index));
+			const fragment = command.slice(start, index).trim();
+			if (fragment) yield fragment;
 			index += operatorLength;
+			if ((char === "\n" || char === "\r") && hereDocs.length > 0) {
+				index = consumeHereDocBodies(command, index, hereDocs, onHereDoc);
+				hereDocs.length = 0;
+			}
 			start = index;
 			continue;
 		}
 		index += 1;
 	}
-	fragments.push(command.slice(start));
-	return fragments.map((fragment) => fragment.trim()).filter(Boolean);
+	const tail = command.slice(start).trim();
+	if (tail) yield tail;
+}
+
+/**
+ * Skips the bodies of the heredocs opened on the line that just ended and
+ * reports every body that still carries meaning for detection (see
+ * `HereDocBody`). When no delimiter is found the command was cut off mid-heredoc,
+ * so the body runs to the end of the text.
+ */
+function consumeHereDocBodies(
+	command: string,
+	from: number,
+	hereDocs: readonly HereDoc[],
+	onHereDoc: (body: HereDocBody) => void,
+): number {
+	let index = from;
+	for (const hereDoc of hereDocs) {
+		const bodyStart = index;
+		let bodyEnd = command.length;
+		let terminated = false;
+		while (index < command.length) {
+			const newline = command.indexOf("\n", index);
+			const lineEnd = newline === -1 ? command.length : newline;
+			const line = command.slice(index, lineEnd).replace(/\r$/, "");
+			const nextLine = Math.min(lineEnd + 1, command.length);
+			if ((hereDoc.stripTabs ? line.replace(/^\t+/, "") : line) === hereDoc.delimiter) {
+				bodyEnd = index;
+				index = nextLine;
+				terminated = true;
+				break;
+			}
+			index = nextLine;
+		}
+		const rawBody = command.slice(bodyStart, bodyEnd);
+		const body = hereDoc.stripTabs ? rawBody.replace(/^\t+/gm, "") : rawBody;
+		// A `cat > path` body only identifies one file when it ended where expected
+		// and is the sole pending heredoc: otherwise the text could be a truncated
+		// capture or belong to another body, and a wrong digest would silently
+		// reject a real match. A shell runs whatever it is handed, so a cut-off
+		// script body is still worth reading for the writes it contains.
+		if (terminated && hereDoc.literalFilePath !== undefined && hereDocs.length === 1) {
+			onHereDoc({ kind: "literal-file", path: hereDoc.literalFilePath, body });
+		} else if (hereDoc.shellScript) {
+			onHereDoc({ kind: "shell-script", body });
+		}
+	}
+	return index;
+}
+
+/**
+ * True when a heredoc is a shell's own script rather than data: `bash <<'EOF'`,
+ * `sh -s << EOF`, `env zsh <<EOF`. Such a body really executes, so its writes
+ * must be detected even though the body is skipped as command text. A `bash -c
+ * '<script>' <<EOF` is excluded: there the heredoc is only stdin, and the script
+ * that runs is the inline one, which `shellInlineScript` already reports.
+ */
+function feedsShell(prefix: string): boolean {
+	const tokens = tokenizeCommandFragment(prefix);
+	if (shellInlineScript(tokens) !== null) {
+		return false;
+	}
+	return tokens.some((token) => SHELL_COMMANDS.has(commandBasename(token)));
+}
+
+/**
+ * True when the rest of the heredoc header line pipes the body into a shell
+ * (`cat <<'SH' | bash`), which runs it the same way `bash <<'SH'` does.
+ */
+function pipesIntoShell(headerTail: string): boolean {
+	return /\|[ \t]*(?:(?:env|sudo)[ \t]+)?(?:[\w.-]+\/)*(?:bash|sh|zsh|dash)(?=[ \t;&|]|$)/.test(headerTail);
+}
+
+/** A digest is evidence only when the body was literal or supplied by a preceding literal heredoc. */
+function publicationEvidence(
+	operation: RawPublicationOperation,
+	tokens: string[],
+	file?: LiteralBodyFile,
+): PublicationEvidence | undefined {
+	if (operation.kind === null || operation.explicitRepository === null || operation.explicitNumber === null) return;
+	const api = operation.operation === "gh api";
+	const bodyFlag = api ? /^(?:-f|-F|--raw-field|--field)$/ : /^(?:-b|--body|-F|--body-file)$/;
+	const fields = tokens.flatMap((token, index) => (bodyFlag.test(token) ? [{ token, value: tokens[index + 1] }] : []));
+	const bodies = fields.filter(({ value }) => !api || value?.startsWith("body="));
+	if (bodies.length !== 1 || (api && tokens.some((arg) => arg === "--input" || arg.startsWith("--input=")))) return;
+
+	const { token, value } = bodies[0];
+	const bodyValue = api ? value?.slice("body=".length) : value;
+	if (bodyValue === undefined) return;
+	const readsFile = api
+		? (token === "-F" || token === "--field") && bodyValue.startsWith("@")
+		: token === "-F" || token === "--body-file";
+	let body: string;
+	if (readsFile) {
+		const path = api ? bodyValue.slice(1) : bodyValue;
+		if (file?.path !== path) return;
+		body = file.body;
+	} else {
+		// Reject substitutions and escapes rather than guessing what the shell sent.
+		if (/[$`\\]/.test(operation.fragment)) return;
+		body = bodyValue;
+	}
+	if (!body.trim()) return;
+
+	let replyToId: number | null = null;
+	if (operation.kind === "inline") {
+		const endpointParent = tokens.map((arg) => /\/comments\/(\d+)\/replies$/.exec(arg)?.[1]).find(Boolean);
+		const fieldParents = fields.flatMap(({ value }) => {
+			const match = /^in_reply_to=(\d+)$/.exec(value ?? "");
+			return match ? [match[1]] : [];
+		});
+		const parents = new Set([...(endpointParent ? [endpointParent] : []), ...fieldParents]);
+		if (parents.size !== 1) return;
+		replyToId = Number([...parents][0]);
+		if (!Number.isSafeInteger(replyToId) || replyToId <= 0) return;
+	}
+	return { bodyDigest: createHash("sha256").update(body.trim(), "utf8").digest("hex"), replyToId };
 }
 
 /**
@@ -1318,7 +1510,11 @@ export function analyzePrPublication(input: {
 	linkedPullRequests: PrPublicationTarget[];
 }): PrPublicationObservation {
 	void input.toolName; // detection is command-based, like the PRLINK-0 gate
-	const operations = detectPublicationOperations(input.commands);
+	const evidenceByWrite: Array<PublicationEvidence | undefined> = [];
+	const operations = detectPublicationOperationsInternal(input.commands, (_operation, evidence) => {
+		evidenceByWrite.push(evidence);
+	}).filter((operation) => !operation.edit);
+	const evidence = evidenceByWrite.length === 1 && operations.length === 1 ? evidenceByWrite[0] : undefined;
 	if (operations.length === 0) {
 		return {
 			status: "none",
@@ -1366,6 +1562,7 @@ export function analyzePrPublication(input: {
 	if (input.phase === "started" || (input.phase === undefined && input.output === null)) {
 		return {
 			status: "pending",
+			...(evidence ? { evidence } : {}),
 			target,
 			explicitUnlinked: false,
 			operation: primary.operation,
@@ -1382,6 +1579,7 @@ export function analyzePrPublication(input: {
 	});
 	return {
 		status: resolved.status,
+		...(evidence ? { evidence } : {}),
 		target,
 		explicitUnlinked: false,
 		operation: primary.operation,
