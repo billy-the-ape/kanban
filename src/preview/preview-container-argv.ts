@@ -1,0 +1,486 @@
+// ER-01: container engine argv for the Linux preview runner.
+//
+// Every flag here exists for the deployment contract, so the flags are built in
+// one pure module and asserted directly by tests:
+//
+// * private networking — each generation gets its own `--internal` network, so
+//   two previews can bind the *same* internal port with separate contents, and
+//   neither can reach the host, the Kanban control plane, or each other;
+// * no published ports — nothing is added to a host listener, and no host port
+//   is ever allocated or read;
+// * least privilege — all capabilities dropped, no new privileges, a read-only
+//   root filesystem with tmpfs only where a dev server must write, a pid cap so
+//   a fork bomb cannot exhaust the host, a memory cap (swap pinned to the same
+//   value so it cannot be traded for disk), and a cpu share;
+// * ownership proof — the per-generation token is written as an engine label on
+//   both the container and the network, which is how cleanup and startup
+//   reconciliation prove an object is Kanban's without a PID or a port;
+// * bounded engine-side logs — the engine's own log rotation is capped, since
+//   an unbounded dev-server log is a disk-full bug on the host.
+import {
+	PREVIEW_LABEL_ENGINE,
+	PREVIEW_LABEL_GENERATION_ID,
+	PREVIEW_LABEL_MANAGED_BY,
+	PREVIEW_LABEL_TASK_ID,
+	PREVIEW_LABEL_TOKEN,
+	PREVIEW_LABEL_WORKSPACE_ID,
+	PREVIEW_MANAGED_BY_VALUE,
+	type PreviewResourceLimits,
+} from "./preview-runner";
+
+export type PreviewContainerEngine = "podman" | "docker";
+
+export interface PreviewEngineCommand {
+	command: string;
+	args: string[];
+}
+
+interface PreviewLabelInput {
+	workspaceId: string;
+	taskId: string;
+	generationId: string;
+	ownershipToken: string;
+	/** The engine writing the label. See `PREVIEW_LABEL_ENGINE`. */
+	engine?: string;
+}
+
+export function buildPreviewLabels(input: PreviewLabelInput): string[] {
+	return [
+		`${PREVIEW_LABEL_MANAGED_BY}=${PREVIEW_MANAGED_BY_VALUE}`,
+		`${PREVIEW_LABEL_WORKSPACE_ID}=${input.workspaceId}`,
+		`${PREVIEW_LABEL_TASK_ID}=${input.taskId}`,
+		`${PREVIEW_LABEL_GENERATION_ID}=${input.generationId}`,
+		`${PREVIEW_LABEL_TOKEN}=${input.ownershipToken}`,
+		// Written last and never filtered on: an engine cannot list another engine's objects, so
+		// this label is forensic detail for the operator, not part of any absence proof.
+		...(input.engine ? [`${PREVIEW_LABEL_ENGINE}=${input.engine}`] : []),
+	];
+}
+
+function labelFlags(input: PreviewLabelInput): string[] {
+	return buildPreviewLabels(input).flatMap((label) => ["--label", label]);
+}
+
+/**
+ * Engine probe. Answers for a reachable daemon; fails fast when it is not.
+ *
+ * The version template is engine-specific and cannot be shared: podman answers
+ * `.Version`, while docker's `system.versionInfo` has no such field and answers
+ * `can't evaluate field Version` (or an empty line, which is just as fatal because
+ * the probe reads the first line as the version). `{{.Client.Version}}` is docker's
+ * own field. Each engine is probed with the template that engine documents rather
+ * than with one that happens to work on the developer's machine.
+ */
+export function buildEngineVersionCommand(engine: PreviewContainerEngine): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: ["version", "--format", engine === "docker" ? "{{.Client.Version}}" : "{{.Version}}"],
+	};
+}
+
+/**
+ * Whether the engine answers as a rootless engine. Reported, not required: a
+ * deployment that runs a root engine is still isolated per-container, but the
+ * documented pilot runs rootless and the operator should know which they have.
+ */
+export function buildEngineRootlessProbeCommand(engine: PreviewContainerEngine): PreviewEngineCommand {
+	// podman reports a boolean field; docker's `info` template has no such field
+	// (`can't evaluate field Host in type system.dockerInfo`) and lists rootless among
+	// its security options instead, so each engine is asked in the form it answers.
+	return engine === "docker"
+		? { command: engine, args: ["info", "--format", "{{.SecurityOptions}}"] }
+		: { command: engine, args: ["info", "--format", "{{.Host.Security.Rootless}}"] };
+}
+
+/** Whether an engine's rootless-probe output says the daemon runs rootless. */
+export function isRootlessEngineAnswer(engine: PreviewContainerEngine, stdout: string): boolean {
+	return engine === "docker" ? /\brootless\b/i.test(stdout) : singleLine(stdout).toLowerCase() === "true";
+}
+
+function singleLine(stdout: string): string {
+	return stdout.split("\n")[0]?.trim() ?? "";
+}
+
+export function buildNetworkCreateCommand(
+	engine: PreviewContainerEngine,
+	networkName: string,
+	labels: PreviewLabelInput,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: [
+			"network",
+			"create",
+			// `--internal` removes the default route: the preview has no egress,
+			// so it cannot reach the host control plane or any sibling task.
+			"--internal",
+			"--ipv6=false",
+			...labelFlags(labels),
+			networkName,
+		],
+	};
+}
+
+export function buildNetworkRemoveCommand(engine: PreviewContainerEngine, networkName: string): PreviewEngineCommand {
+	return { command: engine, args: ["network", "remove", networkName] };
+}
+
+export function buildNetworkListCommand(engine: PreviewContainerEngine, ownershipToken: string): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: [
+			"network",
+			"ls",
+			// No `--all`: neither engine has it (`unknown flag: --all`, exit 125), and
+			// reading that failure as "no networks" would leak the private network and
+			// delete the ownership record over it. `network ls` lists every network.
+			"--no-trunc",
+			"--filter",
+			`label=${PREVIEW_LABEL_TOKEN}=${ownershipToken}`,
+			"--format",
+			"{{.Name}}",
+		],
+	};
+}
+
+export interface PreviewContainerMountArg {
+	source: string;
+	target: string;
+	access: "read" | "write";
+}
+
+export interface PreviewContainerCreateInput {
+	containerName: string;
+	networkName: string;
+	image: string;
+	labels: PreviewLabelInput;
+	mounts: readonly PreviewContainerMountArg[];
+	envFile: string;
+	workdir: string;
+	containerHome: string;
+	internalPort: number;
+	limits: PreviewResourceLimits;
+	stopGraceSeconds: number;
+	user: string;
+	useUserNamespace: boolean;
+	command: string;
+	args: string[];
+}
+
+/**
+ * `--mount` is parsed by the engine as a comma-separated `key=value` list, so a comma in
+ * a path is option injection: a worktree containing a directory named `a,src=` and a
+ * writable path `a,src=/home/victim` produced
+ * `--mount=type=bind,src=<wt>/a,src=/home/victim,dst=…`, where the later `src=` wins and
+ * an arbitrary host directory is bind-mounted read-write. Quoting cannot help (the value
+ * is not shell-interpolated; the engine splits it), so a path that cannot be expressed
+ * unambiguously is refused. Same for the target and for a worktree path that itself
+ * contains a comma, which would silently alter the read-only worktree mount.
+ */
+const UNSAFE_MOUNT_PATH_CHARACTERS = /[,"'\\\n\r\0]/;
+
+/** Whether a path can appear in an engine `--mount` field without changing its meaning. */
+export function isMountPathUnambiguous(value: string): boolean {
+	return value.trim().length > 0 && !UNSAFE_MOUNT_PATH_CHARACTERS.test(value);
+}
+
+function assertMountPath(value: string, what: "source" | "target"): string {
+	if (!isMountPathUnambiguous(value)) {
+		throw new Error(`Preview mount ${what} ${JSON.stringify(value)} cannot be passed to the engine unambiguously.`);
+	}
+	return value;
+}
+
+function mountFlag(mount: PreviewContainerMountArg): string {
+	const source = assertMountPath(mount.source, "source");
+	const target = assertMountPath(mount.target, "target");
+	// `--mount` fields are `key=value` pairs plus the `ro` shorthand, so a writable
+	// bind emits no access token at all: docker rejects a bare `rw`
+	// (`invalid field 'rw' must be a key=value pair`), which failed every launch that
+	// declared a writable path. Read-write is the default, and `rprivate` keeps a mount
+	// made inside the preview from propagating back out — no shared propagation option
+	// is ever emitted.
+	const access = mount.access === "write" ? "" : ",ro";
+	return `--mount=type=bind,src=${source},dst=${target}${access},bind-propagation=rprivate`;
+}
+
+/**
+ * `create` (not `run`): the caller needs the container id before the process
+ * starts so an interrupted launch still has something to release.
+ */
+/**
+ * The home tmpfs belongs to the container user. A dev server runs as the caller's
+ * `uid:gid`, so a tmpfs owned by a hard-coded 1000 is unwritable (mode 700) to any
+ * other uid, and npm/yarn caches and config writes then fail against a read-only
+ * root. The runner always passes `--user` as `uid:gid`; a non-numeric user gets no
+ * owner options at all rather than a wrong pair.
+ */
+function buildHomeTmpfsOption(containerHome: string, user: string): string {
+	const [uid, gid] = user.trim().split(":");
+	const owner = /^\d+$/.test(uid ?? "") && /^\d+$/.test(gid ?? "") ? `,uid=${uid},gid=${gid}` : "";
+	return `${containerHome}:rw,size=64m${owner},mode=700`;
+}
+
+/**
+ * Refuse anything the engine could read as a flag instead of a positional. This is
+ * defense in depth behind `validatePreviewProfile`: the image and command come from
+ * a file inside the cloned repository, so a value such as `--privileged` would
+ * otherwise reach argv carrying the project's intent, not the operator's.
+ */
+function enginePositional(value: string, what: "image" | "command"): string {
+	const trimmed = value.trim();
+	if (trimmed.length === 0 || trimmed.startsWith("-")) {
+		throw new Error(`Preview ${what} ${JSON.stringify(value)} cannot be passed to the engine as an argument.`);
+	}
+	return trimmed;
+}
+
+export function buildContainerCreateCommand(
+	engine: PreviewContainerEngine,
+	input: PreviewContainerCreateInput,
+): PreviewEngineCommand {
+	const args: string[] = [
+		"create",
+		"--name",
+		input.containerName,
+		...labelFlags(input.labels),
+		"--network",
+		input.networkName,
+		// No `--publish`, `--publish-all`, or `--expose`: the container has no
+		// route to a host port and Kanban never needs one.
+		"--hostname",
+		"kanban-preview",
+		"--workdir",
+		input.workdir,
+		"--env-file",
+		input.envFile,
+		"--user",
+		input.user,
+		"--read-only",
+		"--tmpfs",
+		buildHomeTmpfsOption(input.containerHome, input.user),
+		"--tmpfs",
+		"/tmp:rw,size=256m,nosuid,nodev",
+		"--security-opt",
+		"no-new-privileges",
+		"--cap-drop",
+		"ALL",
+		"--pids-limit",
+		String(input.limits.pids),
+		"--memory",
+		`${input.limits.memoryMb}m`,
+		// Pinning swap to the memory limit stops the cap from being paid in disk.
+		"--memory-swap",
+		`${input.limits.memoryMb}m`,
+		"--cpus",
+		String(input.limits.cpus),
+		"--stop-signal",
+		"SIGTERM",
+		"--stop-timeout",
+		String(input.stopGraceSeconds),
+		"--log-driver",
+		"json-file",
+		"--log-opt",
+		"max-file=2",
+		"--log-opt",
+		"max-size=2m",
+		"--label",
+		`${PREVIEW_LABEL_TOKEN}=${input.labels.ownershipToken}`,
+	];
+	if (input.useUserNamespace) {
+		// Rootless podman: keep the caller's uid inside so a root-owned uid 1000
+		// bind mount does not turn every source file into an unreadable one. The
+		// flag goes *before* `--user`, never between it and its value.
+		args.splice(args.indexOf("--user"), 0, "--userns=keep-id");
+	}
+	for (const mount of input.mounts) {
+		args.push(mountFlag(mount));
+	}
+	// The image, command and arguments are positional, and `--` keeps them that way.
+	// Without it an image read from a project's own config file (`--network`,
+	// `--privileged`, …) is parsed by the engine as a flag, which silently replaces
+	// the isolation this module exists to build — the profile validator's job is to
+	// say why, this guard is the last gate before argv.
+	args.push("--", enginePositional(input.image, "image"), enginePositional(input.command, "command"), ...input.args);
+	return { command: engine, args };
+}
+
+export function buildContainerStartCommand(engine: PreviewContainerEngine, containerId: string): PreviewEngineCommand {
+	return { command: engine, args: ["start", containerId] };
+}
+
+/** Blocks until the container exits; this is the "the process ended" signal. */
+export function buildContainerWaitCommand(engine: PreviewContainerEngine, containerId: string): PreviewEngineCommand {
+	return { command: engine, args: ["wait", containerId] };
+}
+
+export function buildContainerInspectStateCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: [
+			"inspect",
+			"--type",
+			"container",
+			"-f",
+			"{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.Error}}",
+			containerId,
+		],
+	};
+}
+
+export function buildContainerLogsCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+	tailLines: number,
+): PreviewEngineCommand {
+	return { command: engine, args: ["logs", "--tail", String(Math.max(1, tailLines)), containerId] };
+}
+
+/**
+ * `logs -f` for the lifetime of the generation (the caller aborts it on stop).
+ *
+ * `--tail` is omitted deliberately: docker spells "everything" `all` and podman
+ * rejects it (`invalid argument "all" for "--tail" flag: strconv.ParseInt`), while
+ * both engines default to everything when the flag is absent — which is what a
+ * following log stream means anyway.
+ */
+export function buildContainerFollowLogsCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+): PreviewEngineCommand {
+	return { command: engine, args: ["logs", "--follow", containerId] };
+}
+
+export function buildContainerStopCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+	graceSeconds: number,
+): PreviewEngineCommand {
+	return { command: engine, args: ["stop", "--time", String(Math.max(1, graceSeconds)), containerId] };
+}
+
+export function buildContainerRemoveCommand(engine: PreviewContainerEngine, containerId: string): PreviewEngineCommand {
+	return { command: engine, args: ["rm", "--force", containerId] };
+}
+
+/** `|`-separated id/name/state, so a caller can read a listing without a parser. */
+export function buildContainerListByTokenCommand(
+	engine: PreviewContainerEngine,
+	ownershipToken: string,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: [
+			"ps",
+			"--all",
+			"--no-trunc",
+			"--filter",
+			`label=${PREVIEW_LABEL_TOKEN}=${ownershipToken}`,
+			"--format",
+			"{{.ID}}|{{.Names}}|{{.State}}",
+		],
+	};
+}
+
+export function buildContainerInspectLabelCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: ["inspect", "--type", "container", "-f", "{{index .Config.Labels}}", containerId],
+	};
+}
+
+/**
+ * One readiness request from *inside* the private network. The host cannot open a
+ * socket to the internal port by design, so the probe runs in the container and
+ * only a status code (or a failure) crosses the boundary.
+ *
+ * The image must provide a POSIX shell and either `curl` or `wget` — the two
+ * clients available in the base images this feature is documented against.
+ */
+/**
+ * The in-container readiness probe.
+ *
+ * Readiness means "something answers HTTP on the internal port", so *any* HTTP status counts -
+ * a dev server that answers 404 or 500 is up, and Kanban deliberately does not judge the
+ * application (see `probe` in the container runner). The two branches must agree on that, and
+ * they cannot share an implementation: `curl` can print the status, while `wget` signals an
+ * HTTP error with its exit code, so `wget -q -O /dev/null` reports a live 404 as "not listening"
+ * and an image that ships only busybox wget (node:alpine and friends) would never become ready.
+ * So the wget branch asks for the response headers (`-S`) and reads the status out of them,
+ * ignoring the exit code. Flags are limited to ones both busybox wget and GNU wget accept
+ * (`-S -q -t -T -O`), and `-t 1` keeps a 503 from turning one probe into twenty retries.
+ */
+export const PREVIEW_PROBE_SCRIPT = `probe_url="$1"
+if command -v curl >/dev/null 2>&1; then
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$probe_url" 2>/dev/null)
+  if [ -n "$code" ] && [ "$code" != "000" ]; then echo "$code"; exit 0; fi
+  exit 1
+fi
+if command -v wget >/dev/null 2>&1; then
+  response=$(wget -S -q -t 1 -T 5 -O /dev/null "$probe_url" 2>&1)
+  status=$(printf '%s' "$response" | sed -n 's#.*HTTP/[0-9][0-9.]*[,: ]*\\([0-9][0-9][0-9]\\).*#\\1#p' | tail -n 1)
+  if [ -n "$status" ] && [ "$status" != "000" ]; then echo "$status"; exit 0; fi
+  exit 1
+fi
+exit 1
+`;
+
+export function buildContainerProbeCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+	url: string,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: ["exec", containerId, "sh", "-c", PREVIEW_PROBE_SCRIPT, "kanban-preview-probe", url],
+	};
+}
+
+/** The URL the probe uses: internal only, and never a host address. */
+export function buildPreviewProbeUrl(port: number, readinessPath: string): string {
+	return `http://127.0.0.1:${port}${readinessPath}`;
+}
+
+export function parseContainerStateLine(line: string): {
+	status: string | null;
+	exitCode: number | null;
+	oomKilled: boolean;
+	engineError: string | null;
+} {
+	const [status, exitCode, oomKilled, ...rest] = line.trim().split("|");
+	if (!status) {
+		return { status: null, exitCode: null, oomKilled: false, engineError: null };
+	}
+	const parsedExit = Number.isFinite(Number(exitCode)) ? Number(exitCode) : null;
+	return {
+		status,
+		exitCode: parsedExit,
+		oomKilled: String(oomKilled ?? "").toLowerCase() === "true",
+		engineError: rest.join("|").trim().length > 0 ? rest.join("|").trim() : null,
+	};
+}
+
+export function parseIdNameStateLines(output: string): Array<{ id: string; name: string; state: string }> {
+	return output
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+		.map((line) => {
+			const [id, name, state] = line.split("|");
+			return { id: (id ?? "").trim(), name: (name ?? "").trim(), state: (state ?? "").trim() };
+		})
+		.filter((entry) => entry.id.length > 0);
+}
+
+export function parseNetworkNames(output: string): string[] {
+	return output
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+}

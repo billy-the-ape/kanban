@@ -9,6 +9,7 @@ import type {
 	RuntimeProjectTasksResponse,
 } from "../core/api-contract";
 import { parseDirectoryListRequest, parseProjectAddRequest, parseProjectRemoveRequest } from "../core/api-validation";
+import { stopPreviewsForWorkspace } from "../preview/preview-registry";
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceContext,
@@ -185,6 +186,38 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					}
 				} catch {
 					// Best effort: if board state cannot be read, skip worktree cleanup IDs.
+				}
+
+				// ER-01: removing the project removes every task worktree it owns, so
+				// its previews are drained first; a task whose preview could not be
+				// proven released keeps its worktree.
+				const previewCleanup = await stopPreviewsForWorkspace({
+					workspaceId: body.projectId,
+					workspacePath: projectToRemove.repoPath,
+				}).catch((error: unknown) => {
+					deps.warn(
+						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					// A drain that threw proves nothing about what is owned, so it is the same
+					// "unknown ownership" state as an unreadable record.
+					return { stopped: [] as string[], blocked: [] as [], ownershipUnknown: true };
+				});
+				const previewBlockedTaskIds = new Set(previewCleanup.blocked.map((outcome) => outcome.taskId));
+				if (previewCleanup.ownershipUnknown) {
+					// The ownership state could not be read, so no task can be shown to own
+					// nothing: keep every worktree rather than remove the unnamed ones.
+					deps.warn(
+						`[preview] Could not read preview ownership for ${body.projectId}, so no task worktree will be removed.`,
+					);
+					taskIdsToCleanup.clear();
+				}
+				for (const outcome of previewCleanup.blocked) {
+					deps.warn(
+						`[preview] Task "${outcome.taskId}" worktree was kept in ${projectToRemove.repoPath}: ${outcome.reason ?? "its preview environment could not be released."}`,
+					);
+				}
+				for (const taskId of previewBlockedTaskIds) {
+					taskIdsToCleanup.delete(taskId);
 				}
 
 				const removedTerminalManager = deps.getTerminalManagerForWorkspace(body.projectId);

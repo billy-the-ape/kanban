@@ -171,6 +171,9 @@ function findBranchCheckoutPath(repoPath: string, branchName: string): Promise<s
 			}
 			for (let j = i - 1; j >= 0; j -= 1) {
 				const line = lines[j];
+				if (line === undefined) {
+					continue;
+				}
 				if (line.startsWith("worktree ")) {
 					return line.slice("worktree ".length);
 				}

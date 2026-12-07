@@ -1,0 +1,403 @@
+# Task preview environments (ER-01)
+
+A task preview is a bounded dev server for one task worktree, started only by an
+operator through the runtime API. ER-01 ships the configuration, the lifecycle, and
+one Linux runner. **Nothing is enabled by default**: no engine is probed, no port is
+opened, and the UI (ER-03) and gateway (ER-02) do not exist yet.
+
+- Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
+- Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
+- Lifecycle: `src/preview/preview-service.ts` (one live preview per task)
+- Runner: `src/preview/preview-container-runner.ts` + `preview-container-argv.ts`
+
+## Enabling it
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_ENABLED` | `1/true/yes/on` turns the feature on. Unset means off, and no engine probe runs at startup. |
+| `KANBAN_PREVIEW_RUNNER` | `container` (default when enabled) or `none` to keep launch access off on a host that has an engine. |
+| `KANBAN_PREVIEW_ENGINE` | `podman` or `docker`. Default `auto` prefers rootless `podman` and falls back to `docker`. |
+| `KANBAN_PREVIEW_IMAGE` | Image used when a project profile names none. Documented default `node:22-slim`. |
+| `KANBAN_PREVIEW_SECRET_DIR` | Directory of secret files, one per reference (see Secrets). Without it, `secret_ref` entries are refused. |
+
+Setting `KANBAN_PREVIEW_ENABLED` off (or `KANBAN_PREVIEW_RUNNER=none`) removes launch
+access immediately; live previews are drained by the cleanup lanes below, not left
+running. A host that answers `KANBAN_PREVIEW_ENABLED` but has no usable engine stays
+off and reports why: `preview.getProjectProfile` carries the reason as a `runner`
+issue, so an inert **Start environment** button is explainable rather than magic.
+
+## Supported runner and permissions
+
+The only runner in ER-01 is a **Linux rootless container** driven through the engine
+CLI. The engine binary is invoked directly with argv — never through a shell, never
+with `process.env` inherited: the engine command gets only `PATH`, `HOME`,
+`XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, and `CONTAINER_HOST`/`DOCKER_HOST` when the
+operator exported them (`buildEngineCommandEnv`). Kanban needs no root: rootless
+podman (or a user's docker context) is enough, and `--userns=keep-id` keeps the
+caller's uid inside so the bind stays readable. Privileged setup — installing the
+engine, granting the user the rootless socket, pulling the image — stays with the
+host administrator, outside Kanban.
+
+macOS/WSL/Docker-Desktop hosts are not supported in ER-01: availability is reported
+as a blocker and the feature stays off. (`KANBAN_PREVIEW_RUNNER=none` is the explicit
+off switch for a host where an engine exists but should not be used.)
+
+Every generation is created with the same posture, asserted directly from the argv in
+`test/runtime/preview/preview-container-runner.test.ts`:
+
+- one `--internal` network per generation, so two previews can bind the **same**
+  application port with separate contents and none can reach the host, the Kanban
+  control plane, or another task;
+- **no** `--publish`/`-p`/`--expose`: nothing is added to a host listener and Kanban
+  never allocates or reads a host port (readiness is probed *inside* the network);
+- `--read-only` root, tmpfs only where a dev server must write (the home tmpfs is
+  owned by the `--user` uid/gid, not a hard-coded 1000), `--cap-drop ALL`,
+  `--security-opt no-new-privileges`, `--stop-signal SIGTERM` with a 10 s grace;
+- `--pids-limit`, `--memory` (with `--memory-swap` pinned to the same value), `--cpus`;
+- engine logs bounded with `--log-opt max-size=2m --log-opt max-file=2`;
+- labels `io.kanban.preview.{managed-by,workspace-id,task-id,generation-id,token}` on
+  the container and the network. The per-generation `token` is the ownership proof:
+  cleanup and startup reconciliation filter on it and refuse any object this feature
+  did not name, without needing a PID or a port.
+- a `--` before the image, so the image and the dev-server command stay positional and
+  can never be read by the engine as flags;
+- mount sources and targets that contain no `,`, quote, or newline (and a worktree path
+  that does not): a path the engine cannot express as one field is refused, not quoted;
+- writable paths that name the **worktree root or anything under `.git`**, by name *or by
+  resolution*: `a -> .` inside the worktree realpaths to the root, passes the literal path rules, and
+  would mount a second, writable bind at `/srv/preview` — so a granted path whose resolved key is
+  empty is refused with the same "never grantable" reason; `writablePaths` is
+  profile content, i.e. it comes from the cloned repository, and a granted path is bind-mounted
+  read-write. `.` would plan a second bind on the container's worktree root beside the read-only
+  mount (an engine `create` failure rather than a validation issue). `.git` is the escalation the
+  mount policy exists to prevent: in a linked worktree it is the `gitdir:` gitfile, so a dev server
+  could repoint it at a directory the profile also declared writable, carrying `core.fsmonitor` or
+  `core.hooksPath`, and the next **host-side** git command in that worktree would run the
+  container's code. Refused by the profile validator and again by the mount planner, which
+  additionally refuses a granted subtree that resolves *into* `.git` through a link that stays
+  inside the worktree — a declared `git -> .git` would otherwise be delivered as
+  `<worktree>/git/.git` and satisfy the literal path rules.
+
+### Engine argv is a contract with a program Kanban does not own
+
+Every flag in `preview-container-argv.ts` is a claim about podman *and* docker, and they
+disagree in ways that fail quietly — the engine answers an error and Kanban has to
+distinguish "the object is gone" from "you used a flag I do not have":
+
+| Divergence | Consequence when wrong |
+| --- | --- |
+| `network ls` has no `--all` on either engine | every release returned `released: false`, so the ownership record, the private network, and the worktree outlived the preview |
+| version template: podman `.Version`, docker `{{.Client.Version}}` | docker hosts were reported as having no usable engine |
+| `logs --follow --tail all` — docker-only spelling, podman parses `--tail` as an int | no preview log lines at all on podman |
+| `info` rootless field: podman `.Host.Security.Rootless`, docker lists `rootless` under `.SecurityOptions` | a rootless docker host reported "could not confirm a rootless engine" |
+| `--mount` fields are `key=value` plus `ro`; there is no bare `rw` | every launch with a declared writable path failed create on docker |
+| `--mount` values are split on commas, so a path may not contain one | a checked-in directory named `a,src=` made a writable path bind-mount an arbitrary host directory read-write |
+
+Five more engine behaviours are contracts of the same kind but cannot be checked from a
+flag parser, because they are about *what a command means*:
+
+- **`wait` is attached only to a started container.** docker's `wait` is satisfied by any
+  container that is not running, which a freshly created one already is, so attaching the
+  exit waiter before `start` made every docker launch fail as "exited with code 0" before
+  readiness; podman blocks, so the podman path never showed it. `--condition` is not the fix
+  — the accepted values differ between engines. A container that exits between `start` and
+  the attach is still caught, since `wait` returns the exit code of an already-stopped
+  container immediately.
+- **Both probe branches mean the same thing.** Readiness is "something answers HTTP on the
+  internal port", so *any* status counts — a dev server answering 404 is up. `curl` can print the
+  status; `wget` signals an HTTP error with its **exit code**, so `wget -q -O /dev/null` reads a
+  live 404 as "not listening" and an image shipping only busybox wget (`node:alpine` and friends)
+  would sit out the whole readiness timeout. The wget branch asks for the response headers (`-S`),
+  parses the status out of them and ignores the exit code, with only the flags busybox and GNU
+  `wget` share (`-S -q -t 1 -T -O`; `-t 1` keeps a 503 from becoming twenty retries).
+- **A listing is only conclusive on exit 0.** Absence of a labelled object is an *empty
+  result*, never an error string: `no such file or directory` is what an unreachable engine
+  socket says, and reading that as "nothing to release" deletes the ownership record over a
+  live container and network. Not-found wording is trusted only for `stop`, `rm` and
+  `network remove` of a named object.
+- **`create` runs the image pull, and the pull has to be cancellable.** When the image is not
+  cached, both engines pull it inside `create`, so that one command needs a pull-sized budget
+  (10 minutes here) while every other command keeps the short one — a SIGKILLed pull looks exactly
+  like a broken profile, and reports as `timed out` rather than `exit code null`. Asserted as a
+  per-call budget, with exactly one command holding the long budget. The long budget is only
+  tolerable because every engine command in a launch also takes the launch's **abort signal**
+  (`PreviewCommandInput.signal`): `start()` holds the task's lifecycle chain until the launch
+  returns, so an uncancellable pull would make Stop, a worktree delete, project removal and
+  shutdown each wait up to 10 minutes for something the operator already cancelled. A command
+  killed by the abort is reported as a cancellation, never as a profile failure, and the label
+  based release cleans up whatever half-created network or container it left.
+- **Logs arrive on two streams.** The container has no TTY, so `docker logs` and
+  `podman logs` put the process's own stderr on the *CLI's* stderr. Build errors, stack
+  traces, and the read-only-filesystem failures this document tells operators to look for
+  are all stderr, so a log read that returns `stdout` shows a healthy-looking dev server
+  failing. Kanban merges both streams; stdout comes first, because without a TTY the
+  engines give the two no shared clock (`--timestamps` could restore the interleaving, but
+  its podman support is not verifiable from a host without podman).
+
+Three layers keep this honest. The unit suite asserts the argv itself.
+`test/integration/preview-engine-argv.integration.test.ts` **executes** the generated
+docker argv against the installed CLI and asserts the absence of a parse failure
+(`unknown flag`, `invalid argument "…"`, `can't evaluate field`): flag and template
+parsing happen client-side, so it needs no daemon, creates nothing, and is safe in CI.
+It points `DOCKER_HOST` at a socket that does not exist on purpose — with a reachable
+daemon every call costs about a second and the suite blows the 15 s per-test timeout, and
+a daemon adds nothing a parse check needs;
+it carries a control test (`docker network ls --all` must be rejected) so a green row
+means the probe works, not that it is blind. It skips visibly when the docker CLI is
+missing, and podman-only regressions stay asserted from argv. Full behavioural isolation
+remains the opt-in `KANBAN_PREVIEW_ITEST=1` suite.
+
+## Image source
+
+Kanban never builds an image. The project profile names one (`image`, or
+`KANBAN_PREVIEW_IMAGE` as the profile default) and the engine pulls it. The image must
+provide the dev-server toolchain plus a POSIX shell and either `curl` or `wget`, which
+is what the in-container readiness probe uses. Pulls happen on the operator's normal
+engine policy; pinning a digest is the operator's choice and belongs in the profile.
+
+An image reference must start alphanumeric. The image sits in argv before the dev-server
+command, so a leading `-` (`--privileged`, or `--network` paired with a `command` of
+`host`) would be read by the engine as a flag and would override the isolation flags from
+a file inside the cloned repository. The profile validator refuses it and the argv builder
+refuses it again, behind a `--` that keeps the image positional either way.
+
+## Resource limits
+
+| Limit | Default | Range |
+| --- | --- | --- |
+| `cpus` (`cpuQuotaPercent`) | 1 cpu (100 %) | 0.1 – 16 |
+| `memoryMb` (`memoryLimitMb`) | 1024 MB, swap pinned to the same value | 128 – 32768 |
+| `pids` (`pidsLimit`) | 256 | 32 – 8192 |
+| dev-server port (`applicationPort`) | 5173 | 1024 – 65535 (never privileged) |
+| readiness timeout | 30 s | 1 s – 10 min |
+| stored log lines | 200 read / 500 kept per task | bounded by `PREVIEW_MAX_LOG_LINES` |
+
+Limits are **operator-only**: the project profile sets them and a per-task override
+cannot carry them (nor the image) — the override shape has no such fields, so a
+smuggled request is dropped rather than clamped-and-honoured.
+
+The ranges above are enforced in **one** place: `inspectPreviewProfile`, which the settings
+save and a launch share. The contract schemas are deliberately *structural* — shape and
+types, no bounds — because a stored value that fails their parse reads as **absent**, and
+that is destructive: a profile containing `applicationPort: 80` would be reported as "the
+submitted profile is not readable" instead of naming the port, and the next unrelated
+project-config save rewrote the file without `preview`, deleting what the operator stored.
+A profile that this build cannot normalize at all is now carried through such a save
+byte-for-byte rather than omitted, and refusing to *launch* with it stays validation's job.
+The same holds for a profile whose `schemaVersion` this build does not recognize:
+`normalizePreviewProfile` returns the **defaults stub carrying that version** so the mismatch
+can be reported, and persisting that stub would drop the stored command, args, image and env
+— a downgrade, or a profile written by a newer build, would lose its profile on an unrelated
+save. Write the stored bytes; keep reporting the stub.
+
+## Mount policy, and projects that need in-worktree writes
+
+The task worktree is mounted read-only at `/srv/preview` (the dev server's working
+directory is `/srv/preview/<profile.directory>`). Kanban's own checkout, the host
+home, the engine socket, ambient credential directories, and every sibling worktree
+are never mounted.
+
+A dev server that must write inside its own tree (Vite's `.vite`, a generated
+`prisma/dev.db`, `tmp/`) declares those paths in `writablePaths`, relative to the
+mounted directory and capped at 16 entries. Each declared path is granted
+individually, only if it exists inside the worktree and still resolves inside it after
+symlink resolution. A declared path containing a symlink that escapes the worktree is
+refused and reported — the escape is named and its target is *not* granted. A linked
+worktree's Git metadata lives in the main checkout; the runner inspects it, reports
+that it stays in the main checkout, and never mounts it.
+
+## Secrets
+
+`env` entries are `plain` or `secret_ref`. A secret is stored as a **reference only**;
+the resolved value is written to a `0600` env file that the engine reads during
+A **failed write disposes too**: if `writeFile` throws (ENOSPC, EIO, anything), the half-written
+`0600` file is closed and removed before the error propagates, because the caller only receives the
+error, no `dispose` handle ever exists, and the startup sweep only clears files older than a launch
+that never happens.
+`create` and Kanban unlinks as soon as the container exists — **on every exit path, including a
+cancellation**: the abort check that can fire between the write and `create` sits inside the same
+`try`/`finally` as the create itself, because a Stop landing in that window used to throw past the
+`finally` and leave plaintext secrets in the state directory (startup's cleanup, which only removes
+files older than a launch, is the backstop for a crash — not for a cancelled launch that never
+starts another preview). Resolved values never
+appear in a response, in argv, or in stored logs (`[redacted]`). Browser-exposed names are rejected as secret references, because those variables ship
+inside the bundle: `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `SVELTE_PUBLIC_`,
+`NUXT_PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `PUBLIC_`, `PREACT_APP_`, `ANGULAR_ENV`. A profile with a
+`secret_ref` and no configured resolver is refused at **save** time and again at
+launch, never silently launched without it.
+
+The launch environment is built by the runner and applied last, so an operator entry
+cannot spoof it: `PATH`, `HOME`, `PWD`, `PORT` (the internal port), `HOST=0.0.0.0`,
+`NODE_ENV=development`, `KANBAN_PREVIEW=1`, and `KANBAN_PREVIEW_{WORKSPACE_ID,TASK_ID,
+GENERATION_ID,ROOT}`. Kanban's own environment is never inherited: the launch
+environment contains exactly the declared entries plus these.
+
+## Lifecycle, cleanup, and ownership
+**A project that never configured a preview is absent, not invalid.** The effective profile is a
+merge of the project profile and the task override, and the defaults carry an empty `command`, so
+validating the merge of *nothing configured* answers `command: is required` for every task in an
+ordinary repository: Start refused with a `configuration` failure the operator never earned and every
+status read repeated the issue. `readStatusContext` therefore treats "no project profile and no
+override" as absence before inspecting anything, which is what the launch lane reports as `disabled`
+("No preview profile is configured for this project.") and what leaves `profileIssues` empty for the
+settings form to explain.
+
+
+
+**The ownership record names the engine that created the objects** (`engine`, optional because
+records from an earlier build have none). Cleanup must ask *that* engine: docker asked about a
+podman container answers an empty `ps --filter label=...` with exit 0, and an empty listing on exit
+0 is precisely the proof of absence `release` and `reconcileOrphans` are allowed to act on. So
+`release` uses `handle.engine`, and if that engine cannot be driven now the release is blocked with
+a reason naming it — which is better than blocking merely because this process would have chosen
+differently, since podman objects can be released from a process whose `auto` now prefers docker.
+Reconciliation narrows to the recorded engine when there is one, and otherwise scans **every**
+engine the host offers; if any of them cannot be probed, the outcome is `blocked` ("no engine found
+this generation's objects, but podman could not be asked"), never `absent`. The engine is also
+written as the `io.kanban.preview.engine` label for operators reading `ps`/`network ls`, but nothing
+filters on it: an engine cannot list the other engine's objects, so a label cannot tell you what a
+missing engine is holding.
+
+States: `absent`, `stopped`, `starting`, `ready`, `stopping`, `failed`, with launch
+stages (`validated` → `worktree_ready` → `mounts_planned` → `secrets_resolved` →
+`container_starting` → `readiness_waiting` → `ready`). Mutations are serialized per
+task; duplicate Start/Stop are idempotent; Stop signals an in-flight launch before
+waiting for the queue (so a launch waiting on readiness is cancelled promptly, not after
+its timeout) and releases what it created; readiness timeout, premature exit, and engine
+conflicts are failed launches that release their resources; late events from an older
+generation are dropped. A generation whose release was never proven stays retryable: a
+retried Stop asks the engine again, and Start refuses to replace it rather than
+overwrite the one per-task ownership record with objects nobody can find anymore.
+That refusal covers a record left by an *earlier process*, not only an in-memory generation:
+after a crash or restart there is no runtime object, while the stored record may still
+describe live engine objects, because startup reconciliation can be in flight or have ended
+`blocked` with the engine down. So Start reads the stored record, drains it through the
+runner, and only then lets the launch write the new generation's record: unreadable means
+refused, unreleased means refused with the engine's own reason. Draining happens before the
+profile is read, so a Start that later refuses for a configuration reason has still released
+*this* task's leftover generation — which is what Stop and cleanup do anyway — and no other
+task's resources are touched.
+Opening the preview tab, restoring a session, a keyboard shortcut, or starting
+an agent are read-only: only `startTaskEnvironment`, `restartTaskEnvironment`, and
+`stopTaskEnvironment` can allocate or release anything.
+
+Durable ownership records live in `~/.cline/kanban/preview/ownership/<workspace:task>.json`
+(one per task: workspace, task, generation, token, engine ids, image, internal port,
+worktree path, phase). Cleanup lanes:
+
+- task deletion / trash cleanup → `stopPreviewsForTask` before the worktree is removed,
+  then `forgetPreviewTask` for the override;
+- project removal and workspace disposal → `stopPreviewsForWorkspace`;
+- normal shutdown → `shutdownAllPreviews`;
+- startup → `recoverPreviewOrphans`: release what a crash left behind, never relaunch,
+  and clear stale env files.
+
+For the container runner, *released* means the engine objects are gone: each owned
+container is stopped **and removed** (a stopped container still pins its private network,
+which the engine then refuses to remove, and still shows in `podman ps`), and only then is
+the network removed. An engine error is never read as "already gone" — podman exits 125
+for any failure of the command itself, so only the engine's own not-found wording counts
+as proof, and everything else is `released: false`.
+
+A Stop that proves its release clears the failure the launch left behind: the failure
+describes an attempt that is over, and a finished preview must not keep blocking a worktree
+delete, a project removal, or a shutdown. Cleanup decides from the ownership record — still
+present means blocked, gone and released means released.
+
+If a lane cannot prove the release, it reports `released: false` and the caller keeps
+the worktree instead of deleting it — the same "preserve, don't guess" rule as the
+existing worktree preservation. An ownership record this build cannot read is a
+blocker, not an absence of work, and *only a missing file* counts as absence: an EACCES
+or EIO on a record that exists reads as unknown ownership and blocks, and the same rule
+covers listing the ownership directory, so a listing that cannot be trusted blocks startup
+reconciliation instead of reporting a clean slate. Treating any read error as "nothing
+owned" is how a worktree gets deleted under a live preview.
+
+The bulk lanes carry the same rule as the per-task ones. `stopAll` (shutdown, project
+removal) cannot visit a record it cannot parse, because such a record is not a task id, so
+it reports those files as blockers directly — the file name's workspace prefix attributes
+them, and the decoded task id is used only to *name* the blocker, never to rebuild an
+ownership id and declare it released. A drain also returns `ownershipUnknown` when the
+ownership directory could not be listed at all: the absence of blockers is then no evidence,
+and both the shutdown coordinator and project removal keep **every** worktree of that
+workspace instead of only the ones a record named (a drain that threw counts the same way).
+
+Startup recovery never deletes a record it did not confirm is still its own. Reconciling
+orphans costs several engine commands per record, and an operator Start in that window drains
+the leftover generation and writes a *new* record under the same ownership id; removing
+unconditionally would leave the new container and network ownerless, which every later lane
+reads as "nothing owned". Recovery re-reads and compares `generationId` and token before
+removing, and otherwise reports the record as blocked with the race named.
+
+## Verification
+
+| Suite | Covers |
+| --- | --- |
+| `test/runtime/preview/preview-profile.test.ts` | profile validation, schema versions, merge rules, browser-exposed/secret rules |
+| `test/runtime/preview/preview-mounts.test.ts` | read-only worktree, declared writable paths, escaping symlinks, linked-worktree metadata |
+| `test/runtime/preview/preview-service.test.ts` | one live generation, idempotent start/stop, stop during readiness, readiness timeout, crash, stale events, restart, redaction, log cap, allocation-free status reads |
+| `test/runtime/preview/preview-container-runner.test.ts` | the isolation flags themselves, private network, env-file `0600` and disposal, release scope, orphan reconciliation |
+| `test/runtime/preview/preview-cleanup.test.ts` | disabled-by-default, startup reconciliation, blocked cleanup, workspace drain, shutdown |
+| `test/runtime/preview/preview-api.test.ts` | reads never mutate lifecycle; explicit mutations only; shared save/launch validation; override cannot raise limits or change image |
+| `test/runtime/config/runtime-config-preview.test.ts` | project config storage, preservation, absent profiles, per-project separation of the same task id |
+| `test/integration/preview-engine-argv.integration.test.ts` | the generated docker argv actually parses (client-side flag/template validation, no daemon), with a control that a rejected flag is detected |
+| `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
+
+**Test isolation, which is easy to get wrong three times.** Note first that this repository already
+runs every test file under a custom vitest environment (`test/environment.ts` →
+`isolateTestEnvironment`) that points `HOME`, `USERPROFILE`, `CLINE_DIR` and the XDG directories at a
+per-file temp home — so a report of "the suite writes the developer's home" should be checked against
+that before being acted on. The preview suites nonetheless redirect `KANBAN_PREVIEW_STATE_DIR` (and
+`test/runtime/preview/preview-container-runner.test.ts` now pins `HOME`/`USERPROFILE` file-wide) so
+they do not *depend* on that global setup: a launch through the real `writeEnvFile` writes resolved
+secrets, and hermeticity that has to be remembered per file is hermeticity that gets forgotten. `updateRuntimeConfig` writes the *global*
+config file (`~/.cline/kanban/config.json`) whenever anything changed, including for a
+project-only change — so any suite that saves a preview profile through
+`createPreviewApiDependencies` (or `updateRuntimeConfig` directly) rewrites the developer's global
+config unless `HOME` **and** `USERPROFILE` are redirected to a temp dir in `beforeEach` and
+restored in `afterEach`; `KANBAN_PREVIEW_STATE_DIR` alone is not enough. Both
+`test/runtime/config/runtime-config-preview.test.ts` and `test/runtime/preview/preview-api.test.ts`
+now assert the global file landed inside their temp HOME — with an `isAbsolute` guard, because a
+relative home would resolve against the checkout, and this repository tracks its own
+`.cline/kanban/config.json` as a *project* file, so such an assertion could otherwise pass by
+accident. `test/runtime/trpc/workspace-api.test.ts` redirects HOME for the same reason: task
+deletion drains the preview lane, and that lane resolves the ownership directory
+(`~/.cline/kanban/preview/ownership`) at call time, so the suite would otherwise read — and act
+on — a developer's live preview records.
+
+The last suite skips unless the host has a usable engine **and** the operator opted in
+with `KANBAN_PREVIEW_ITEST=1`, both decided at collection time, so a green row is never
+mistaken for isolation coverage. The opt-in is not shirking: a real run pulls an image
+and makes the engine write rootless overlay storage under the suite's temporary `HOME`,
+whose remapped uids vitest's teardown cannot remove (an `EACCES ... containers/storage/
+...` that fails the suite after every assertion passed). CI therefore skips. When opted
+in, the suite hands that storage back itself via `podman unshare rm -rf`, scoped to a
+`HOME` inside the system temp dir.
+
+### Manual acceptance path
+
+On a host with a rootless engine (not available in CI or this repo's test host). The
+suite is opt-in (`KANBAN_PREVIEW_ITEST=1`) because of the rootless storage it writes:
+
+```bash
+KANBAN_PREVIEW_ITEST=1 KANBAN_PREVIEW_ENABLED=1 KANBAN_PREVIEW_ENGINE=podman \
+npm vitest run test/integration/preview-container.integration.test.ts
+```
+
+Then check the engine's own view while previews are live:
+
+```bash
+podman ps --filter label=io.kanban.preview.managed-by=kanban   # names start with kanban-preview-
+podman network ls --filter label=io.kanban.preview.managed-by=kanban   # every one INTERNAL
+ss -ltnp | grep 8099 || echo "nothing published to the host"     # the fixture port is not a host listener
+```
+
+Kill the runtime with `kill -9` to exercise reconciliation instead: the next start
+reports the leftover generations, releases them, and starts nothing.
+
+## Rollback
+
+Delete the environment variables (or set `KANBAN_PREVIEW_RUNNER=none`) and restart:
+launch access disappears, existing ownership records are left untouched for the next
+operator, and the project profiles are inert extra keys in `.cline/kanban/config.json`
+that older builds ignore.
