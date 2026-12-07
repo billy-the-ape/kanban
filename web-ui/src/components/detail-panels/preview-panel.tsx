@@ -169,12 +169,21 @@ export function PreviewPanel({
 		}
 	}, [stop]);
 
-	const handleOpenInNewTab = useCallback(() => {
-		const result = openPreviewInNewTab({
+	const handleOpenInNewTab = useCallback(async () => {
+		const result = await openPreviewInNewTab({
 			url: frameUrl,
-			bootstrapUrl: authorization?.bootstrapUrl ?? null,
-			grant: authorization?.grant ?? null,
 			generationId,
+			// A new tab is a new browsing context and needs its **own** redemption: the
+			// grant that carried the inline frame in was consumed by that POST, and ER-02
+			// answers a second redemption with `already used` — reusing it would land the
+			// tab on a gateway error page. The window still opens before this resolves, so
+			// the popup keeps the click's permission and a refusal spends nothing.
+			requestGrant: async () => {
+				const opened = await openGateway();
+				return opened.ok
+					? { bootstrapUrl: opened.bootstrapUrl, grant: opened.grant }
+					: { bootstrapUrl: null, grant: null, reason: opened.reason };
+			},
 		});
 		if (!result.ok) {
 			notifyError(
@@ -183,7 +192,7 @@ export function PreviewPanel({
 					: (result.reason ?? "The preview could not be opened in a new tab."),
 			);
 		}
-	}, [authorization, frameUrl, generationId]);
+	}, [frameUrl, generationId, openGateway]);
 
 	const handleHome = useCallback(() => {
 		if (generationId === null || frameUrl === null) {

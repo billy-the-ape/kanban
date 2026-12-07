@@ -13,6 +13,8 @@ import {
 import type { RuntimePreviewProfile, RuntimePreviewTaskOverride } from "../../../src/core/api-contract";
 import {
 	buildPreviewOverrideKey,
+	getPreviewOverrideDir,
+	inspectPreviewTaskOverride,
 	readPreviewTaskOverride,
 	removePreviewTaskOverride,
 	writePreviewTaskOverride,
@@ -36,6 +38,16 @@ function profile(overrides: Partial<RuntimePreviewProfile> = {}): RuntimePreview
 	};
 }
 
+type PreviewOverrideRead = Awaited<ReturnType<typeof inspectPreviewTaskOverride>>;
+
+/** The failure half of an override read, or a test failure. Keeps the union narrowed. */
+function expectUnreadableOverride(read: PreviewOverrideRead): string {
+	if (read.ok) {
+		throw new Error(`expected an unreadable override, received ${JSON.stringify(read.override)}`);
+	}
+	return read.error;
+}
+
 async function readProjectFile(cwd: string): Promise<Record<string, unknown>> {
 	const raw = await readFile(getRuntimeProjectConfigPath(cwd), "utf8");
 	return JSON.parse(raw) as Record<string, unknown>;
@@ -45,6 +57,7 @@ describe("project preview profile configuration", () => {
 	let cwd: string;
 	let otherCwd: string;
 	let home: string;
+	let stateDir: string;
 	const previousHome = process.env.HOME;
 	const previousUserProfile = process.env.USERPROFILE;
 
@@ -57,7 +70,8 @@ describe("project preview profile configuration", () => {
 		home = await makeProject("kanban-preview-config-home-");
 		process.env.HOME = home;
 		process.env.USERPROFILE = home;
-		process.env.KANBAN_PREVIEW_STATE_DIR = await makeProject("kanban-preview-config-state-");
+		stateDir = await makeProject("kanban-preview-config-state-");
+		process.env.KANBAN_PREVIEW_STATE_DIR = stateDir;
 		cwd = await makeProject("kanban-preview-config-a-");
 		otherCwd = await makeProject("kanban-preview-config-b-");
 	});
@@ -78,6 +92,7 @@ describe("project preview profile configuration", () => {
 		await rm(cwd, { recursive: true, force: true });
 		await rm(otherCwd, { recursive: true, force: true });
 		await rm(home, { recursive: true, force: true });
+		await rm(stateDir, { recursive: true, force: true });
 	});
 
 	it("loads a project config with no preview section unchanged and reports it as absent", async () => {
@@ -256,5 +271,38 @@ describe("project preview profile configuration", () => {
 
 		await removePreviewTaskOverride("ws-a", "t1");
 		expect(await readPreviewTaskOverride("ws-a", "t1")).toBeNull();
+	});
+
+	it("tells an absent override apart from one that cannot be shown", async () => {
+		// ER-03: the pane labels every field inherited-or-overridden from this read, so
+		// "absent" has to be *proven* (ENOENT/ENOTDIR only) and anything else has to be
+		// reported — otherwise Save and Reset to defaults sit on top of bytes nobody read.
+		expect(await inspectPreviewTaskOverride("ws-a", "missing")).toEqual({ ok: true, override: null });
+		await writePreviewTaskOverride("ws-a", "t1", { command: "pnpm" });
+		expect(await inspectPreviewTaskOverride("ws-a", "t1")).toEqual({ ok: true, override: { command: "pnpm" } });
+		// A file that stores no fields really is "inherits everything".
+		const stored = join(getPreviewOverrideDir(), `${buildPreviewOverrideKey("ws-a", "t1")}.json`);
+		await writeFile(stored, "{}", "utf8");
+		expect(await inspectPreviewTaskOverride("ws-a", "t1")).toEqual({ ok: true, override: null });
+
+		await writeFile(stored, "{ not json", "utf8");
+		expect(expectUnreadableOverride(await inspectPreviewTaskOverride("ws-a", "t1"))).toContain("not valid JSON");
+		await writeFile(stored, JSON.stringify({ applicationPort: "5173" }), "utf8");
+		expect(expectUnreadableOverride(await inspectPreviewTaskOverride("ws-a", "t1"))).toContain(
+			"not a shape this build recognizes",
+		);
+		// The launch read keeps ER-01's leniency on purpose: damaged bytes must not be able
+		// to brick a start, and the effective profile stays readable.
+		expect(await readPreviewTaskOverride("ws-a", "t1")).toBeNull();
+
+		await rm(stored, { recursive: true, force: true });
+		await mkdir(stored, { recursive: true });
+		expect(expectUnreadableOverride(await inspectPreviewTaskOverride("ws-a", "t1"))).toContain("EISDIR");
+
+		// ENOTDIR is the other proven absence: an unresolvable component, not a damaged file.
+		const blocker = join(stateDir, "not-a-directory");
+		await writeFile(blocker, "x", "utf8");
+		process.env.KANBAN_PREVIEW_STATE_DIR = join(blocker, "state");
+		expect(await inspectPreviewTaskOverride("ws-a", "t1")).toEqual({ ok: true, override: null });
 	});
 });

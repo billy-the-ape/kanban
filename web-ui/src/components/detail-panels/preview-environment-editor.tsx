@@ -28,6 +28,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { NativeSelect } from "@/components/ui/native-select";
+import { usePreviewListField } from "@/hooks/use-preview-list-field";
 import { isPreviewOverrideEmpty, previewInheritedValues, summarizePreviewOverride } from "@/preview/preview-view-model";
 import type {
 	RuntimePreviewEffectiveProfile,
@@ -111,15 +112,44 @@ export function PreviewEnvironmentEditor({
 		[draft, isEnvOverridden],
 	);
 
+	// Review: these two inputs re-parsed on every keystroke, which ate the separator that
+	// proves the next word is a new part — `run` + space came back as `run`, so typing
+	// `run dev` produced `rundev` and only a paste could set a multi-value override. The text
+	// is local now; the list is parsed on blur and on save.
+	const argsField = usePreviewListField({
+		value: draft?.args ?? null,
+		format: (parts) => parts.join(" "),
+		parse: parsePreviewArgs,
+		commit: (parts) => setField("args", parts),
+		isCommitted: draft?.args !== undefined,
+	});
+	const writablePathsField = usePreviewListField({
+		value: draft?.writablePaths ?? null,
+		format: (parts) => parts.join(", "),
+		parse: parsePreviewList,
+		commit: (parts) => setField("writablePaths", parts),
+		isCommitted: draft?.writablePaths !== undefined,
+	});
+
 	const buildPayload = useCallback((): RuntimePreviewTaskOverride | null => {
 		const next: RuntimePreviewTaskOverride = { ...(draft ?? {}) };
+		// Text that never left its field still counts: an operator who typed a list and
+		// pressed Save meant it.
+		const pendingArgs = argsField.pendingParts();
+		if (pendingArgs !== null) {
+			next.args = pendingArgs;
+		}
+		const pendingPaths = writablePathsField.pendingParts();
+		if (pendingPaths !== null) {
+			next.writablePaths = pendingPaths;
+		}
 		if (isEnvOverridden) {
 			next.env = envDraft ?? [];
 		} else {
 			delete next.env;
 		}
 		return isPreviewOverrideEmpty(next) ? null : next;
-	}, [draft, envDraft, isEnvOverridden]);
+	}, [argsField, draft, envDraft, isEnvOverridden, writablePathsField]);
 
 	const payload = buildPayload();
 	const isDirty = !sameOverride(payload, override);
@@ -247,8 +277,9 @@ export function PreviewEnvironmentEditor({
 					onUseDefault={isOverridden("args") ? () => clearField("args") : undefined}
 				>
 					<input
-						value={(draft?.args ?? []).join(" ")}
-						onChange={(event) => setField("args", parsePreviewArgs(event.target.value))}
+						value={argsField.value}
+						onChange={(event) => argsField.onValueChange(event.target.value)}
+						onBlur={argsField.onBlur}
 						placeholder={inherited.args}
 						aria-label="Start arguments override"
 						disabled={!canWrite || pending}
@@ -355,8 +386,9 @@ export function PreviewEnvironmentEditor({
 					onUseDefault={isOverridden("writablePaths") ? () => clearField("writablePaths") : undefined}
 				>
 					<input
-						value={(draft?.writablePaths ?? []).join(", ")}
-						onChange={(event) => setField("writablePaths", parsePreviewList(event.target.value))}
+						value={writablePathsField.value}
+						onChange={(event) => writablePathsField.onValueChange(event.target.value)}
+						onBlur={writablePathsField.onBlur}
 						placeholder={inherited.writablePaths}
 						aria-label="Writable paths override"
 						disabled={!canWrite || pending}

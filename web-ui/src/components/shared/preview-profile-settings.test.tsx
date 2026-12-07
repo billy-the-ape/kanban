@@ -69,6 +69,16 @@ async function press(text: string): Promise<void> {
 	}
 }
 
+/**
+ * Types one character at a time: a field that re-parses and re-renders on every keystroke
+ * survives a single-event paste, so this is the only shape that catches it.
+ */
+function typeEachCharacter(label: string, text: string): void {
+	for (let index = 1; index <= text.length; index += 1) {
+		typeInto(label, text.slice(0, index));
+	}
+}
+
 beforeEach(() => {
 	(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 	container = document.createElement("div");
@@ -137,6 +147,26 @@ describe("PreviewProfileSettings (ER-03 project defaults)", () => {
 			"The submitted profile is not readable.",
 		);
 		expect(container.textContent).not.toContain("pick the new values up on Restart");
+	});
+
+	it("lets an operator type a multi-value list by hand", async () => {
+		await renderSettings();
+
+		// Review: Arguments rendered `args.join(" ")` and re-parsed on every keystroke, so
+		// the space between two arguments was eaten on its way back into the input.
+		typeInto("Start arguments", "");
+		typeEachCharacter("Start arguments", "execute step");
+		expect(inputByLabel("Start arguments")?.value).toBe("execute step");
+
+		typeInto("Writable paths", "");
+		typeEachCharacter("Writable paths", "node_modules/.vite, tmp");
+		expect(inputByLabel("Writable paths")?.value).toBe("node_modules/.vite, tmp");
+
+		// Saving straight from a field still stores what the operator typed.
+		await press("Save profile");
+		expect(api.saveProjectProfile.mock.calls[0]?.[0]).toMatchObject({
+			profile: { args: ["execute", "step"], writablePaths: ["node_modules/.vite", "tmp"] },
+		});
 	});
 
 	it("removes the project profile so the shipped default applies again", async () => {

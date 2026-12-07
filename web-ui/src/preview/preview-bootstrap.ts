@@ -120,41 +120,116 @@ export function navigatePreviewFrame(input: { url: string; frameName: string }):
 }
 
 /**
- * Open the generation in a real browser tab.
+ * What the caller can offer a new tab: a **fresh** single-use grant, or the gateway's
+ * reason for refusing one.
  *
- * The window is opened *before* anything is awaited: browsers grant popups to the
- * click, not to a promise that resolved a second later, and a tab Kanban failed
- * to open is at least a visible failure. The grant is then posted into that named
- * window, which is why no board credential (and no grant in a URL) is involved.
+ * Fresh matters. ER-02 grants are single-use, so the grant that carried the inline frame
+ * in has already answered `already used` by the time an operator presses **Open in new
+ * tab** — reusing it lands the new tab on a gateway error page. A new tab is a new
+ * browsing context that may not have the generation's session cookie yet, so it gets its
+ * own redemption.
  */
-export function openPreviewInNewTab(input: {
-	url: string | null;
+export interface PreviewTabGrant {
 	bootstrapUrl: string | null;
 	grant: string | null;
+	reason?: string | null;
+}
+
+/**
+ * Disown a tab Kanban opened once it no longer needs the relation.
+ *
+ * The preview origin serves the task's own code, and a child that can reach
+ * `window.opener` can run `opener.location = "https://anything"` (cross-origin location
+ * assignment is allowed) and navigate the authenticated board tab away. Disowning clears
+ * the child's `opener`, so nothing loaded there holds a handle on the board.
+ *
+ * It is called as the last synchronous act of the click that opened the tab: the bootstrap
+ * POST still *needs* the two contexts related to find the window by name, and no preview
+ * code can run before the gateway's response arrives on a later task.
+ */
+export function disownPreviewTab(tab: Window | null): void {
+	if (tab === null) {
+		return;
+	}
+	try {
+		tab.opener = null;
+	} catch {
+		// Already closed (or a browser that refuses the write): there is no live handle
+		// left to disown, and nothing else about opening the tab changed.
+	}
+}
+
+/**
+ * Open the generation in a real browser tab.
+ *
+ * The window is opened *before* anything is awaited: browsers grant popups to the click,
+ * not to a promise that resolved a second later, and a tab Kanban failed to open is at
+ * least a visible failure. A fresh grant is then fetched and posted into that named
+ * window, which is why neither a board credential nor a grant in a URL is involved. If the
+ * gateway will not issue a grant the tab is closed again rather than left blank, because a
+ * blank tab looks like a slow load and a stated refusal looks like a refusal.
+ */
+export async function openPreviewInNewTab(input: {
+	url: string | null;
 	generationId: string | null;
+	requestGrant: () => Promise<PreviewTabGrant>;
 	openWindow?: typeof window.open;
 	doc?: Document;
-}): PreviewNewTabResult {
+}): Promise<PreviewNewTabResult> {
 	if (!input.url) {
 		return { ok: false, reason: "this preview has no gateway origin to open." };
 	}
 	const openWindow = input.openWindow ?? window.open.bind(window);
-	if (!input.bootstrapUrl || !input.grant) {
-		// No grant means the operator already holds a preview session for this host
-		// (the pane bootstrapped it), so a plain pop-up navigation is all it needs.
-		const opened = openWindow(input.url, "_blank", "noopener,noreferrer");
-		return opened ? { ok: true } : { ok: false, blocked: true, reason: "the browser blocked the new tab." };
-	}
 	const name = buildPreviewFrameName(`${input.generationId ?? "tab"}-${Math.random().toString(36).slice(2, 8)}`);
 	const opened = openWindow("", name);
 	if (!opened) {
+		// Nothing was asked for, so no single-use grant was spent either.
 		return { ok: false, blocked: true, reason: "the browser blocked the new tab." };
 	}
-	const posted = submitPreviewBootstrap({
-		bootstrapUrl: input.bootstrapUrl,
-		grant: input.grant,
-		target: name,
-		doc: input.doc,
-	});
-	return posted.ok ? { ok: true } : { ok: false, reason: posted.reason };
+	let grant: PreviewTabGrant;
+	try {
+		grant = await input.requestGrant();
+	} catch (error) {
+		opened.close();
+		disownPreviewTab(opened);
+		return {
+			ok: false,
+			reason:
+				error instanceof Error && error.message.length > 0
+					? error.message
+					: "Kanban could not issue the new tab a preview authorization.",
+		};
+	}
+	if (opened.closed) {
+		// The operator closed the tab while the grant was in flight.
+		disownPreviewTab(opened);
+		return { ok: false, reason: "the new tab was closed before it could load." };
+	}
+	try {
+		if (grant.bootstrapUrl !== null && grant.grant !== null) {
+			const posted = submitPreviewBootstrap({
+				bootstrapUrl: grant.bootstrapUrl,
+				grant: grant.grant,
+				target: name,
+				doc: input.doc,
+			});
+			if (!posted.ok) {
+				opened.close();
+				return { ok: false, reason: posted.reason };
+			}
+		} else if (grant.reason !== undefined && grant.reason !== null) {
+			opened.close();
+			return { ok: false, reason: grant.reason };
+		} else {
+			// No grant and no refusal: the browser already holds this generation's session
+			// cookie (the inline frame bootstrapped it), so a plain navigation is all it needs.
+			if (!navigatePreviewFrame({ url: input.url, frameName: name })) {
+				opened.close();
+				return { ok: false, reason: "this preview origin is not an HTTPS origin." };
+			}
+		}
+	} finally {
+		disownPreviewTab(opened);
+	}
+	return { ok: true };
 }

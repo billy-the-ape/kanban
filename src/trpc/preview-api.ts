@@ -38,7 +38,8 @@ import {
 	type PreviewGatewayBridge,
 } from "../preview/preview-gateway-contract";
 import {
-	readPreviewTaskOverride,
+	inspectPreviewTaskOverride,
+	type PreviewTaskOverrideRead,
 	removePreviewTaskOverride,
 	writePreviewTaskOverride,
 } from "../preview/preview-override-store";
@@ -65,7 +66,8 @@ export interface PreviewApiDependencies {
 	getService: (scope: PreviewServiceScope) => TaskPreviewService;
 	loadProjectProfile: (cwd: string) => Promise<RuntimePreviewProfile | null>;
 	saveProjectProfile: (cwd: string, profile: RuntimePreviewProfileSave | null) => Promise<void>;
-	readTaskOverride: (scope: PreviewServiceScope, taskId: string) => Promise<RuntimePreviewTaskOverride | null>;
+	/** Reports the stored bytes *as stored*: `ok: false` means "could not be shown". */
+	readTaskOverride: (scope: PreviewServiceScope, taskId: string) => Promise<PreviewTaskOverrideRead>;
 	writeTaskOverride: (
 		scope: PreviewServiceScope,
 		taskId: string,
@@ -90,8 +92,10 @@ export interface PreviewApi {
 	): Promise<RuntimePreviewEffectiveProfileResponse>;
 	/**
 	 * ER-03: the stored override for one task, read on its own. A read: it never
-	 * writes, launches, or reconciles anything, and a task without an override is
-	 * an ordinary `override: null` answer rather than an error.
+	 * writes, launches, or reconciles anything. A task without an override is an
+	 * ordinary `override: null` answer; a file that could not be read or cannot be
+	 * recognized is `ok: false` with the reason, which the pane must not render as
+	 * "no overrides".
 	 */
 	getTaskOverride(
 		scope: PreviewServiceScope,
@@ -217,19 +221,13 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 
 		async getTaskOverride(scope, input) {
 			const taskId = input.taskId.trim();
-			try {
-				return { ok: true, taskId, override: await deps.readTaskOverride(scope, taskId) };
-			} catch (error) {
-				// Reported, not guessed: the pane must not draw the stored override as
-				// empty when the read is what failed, or a reset control would appear
-				// to have worked when nothing was read at all.
-				return {
-					ok: false,
-					taskId,
-					override: null,
-					error: error instanceof Error ? error.message : String(error),
-				};
-			}
+			const read = await deps.readTaskOverride(scope, taskId);
+			// Reported, not guessed: the pane must not draw the stored override as empty
+			// when the read is what failed, or a reset control would appear to have worked
+			// when nothing was read at all.
+			return read.ok
+				? { ok: true, taskId, override: read.override }
+				: { ok: false, taskId, override: null, error: read.error };
 		},
 
 		async saveTaskOverride(scope, input) {
@@ -250,10 +248,15 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 				const stored = await deps.loadProjectProfile(scope.workspacePath);
 				const previewIssues = validateOverrideAgainstProject(stored, override, deps.secretResolverConfigured());
 				if (previewIssues.length > 0) {
+					// Nothing was written, so the stored value is reported as-is. If even
+					// that read failed there is nothing honest to echo back; the pane
+					// re-reads the override after every action and reports the failure
+					// there, so this response stays `null` rather than guessing.
+					const stored = await deps.readTaskOverride(scope, taskId);
 					return {
 						ok: false,
 						taskId,
-						override: await deps.readTaskOverride(scope, taskId),
+						override: stored.ok ? stored.override : null,
 						effective: null,
 						issues: previewIssues,
 						staleProfile: false,
@@ -340,7 +343,7 @@ export function createPreviewApiDependencies(warn: (message: string) => void): P
 		saveProjectProfile: async (cwd, profile) => {
 			await updateRuntimeConfig(cwd, { previewProfile: profile });
 		},
-		readTaskOverride: async (scope, taskId) => await readPreviewTaskOverride(scope.workspaceId, taskId),
+		readTaskOverride: async (scope, taskId) => await inspectPreviewTaskOverride(scope.workspaceId, taskId),
 		writeTaskOverride: async (scope, taskId, override) => {
 			if (override === null) {
 				await removePreviewTaskOverride(scope.workspaceId, taskId);

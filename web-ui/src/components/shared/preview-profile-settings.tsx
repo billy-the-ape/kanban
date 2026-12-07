@@ -30,6 +30,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
+import { usePreviewListField } from "@/hooks/use-preview-list-field";
 import { previewProfileFieldNote } from "@/preview/preview-view-model";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
@@ -141,6 +142,41 @@ export function PreviewProfileSettings({
 		[profileQuery, stored, workspaceId],
 	);
 
+	// Review: the same argument the task editor had — re-parsing on every keystroke ate the
+	// separator between parts, so `run dev` could only ever arrive by paste. The text is local
+	// and the list is parsed on blur and when the profile is saved.
+	const argsField = usePreviewListField({
+		value: draft?.args ?? [],
+		format: (parts) => parts.join(" "),
+		parse: parsePreviewArgs,
+		commit: (parts) => setField("args", parts),
+		isCommitted: true,
+	});
+	const writablePathsField = usePreviewListField({
+		value: draft?.writablePaths ?? [],
+		format: (parts) => parts.join(", "),
+		parse: parsePreviewList,
+		commit: (parts) => setField("writablePaths", parts),
+		isCommitted: true,
+	});
+
+	/** What the operator sees is what gets stored, including text that never left its field. */
+	function draftWithPendingText(): RuntimePreviewProfileSave | null {
+		if (draft === null) {
+			return null;
+		}
+		const args = argsField.pendingParts();
+		const paths = writablePathsField.pendingParts();
+		if (args === null && paths === null) {
+			return draft;
+		}
+		return {
+			...draft,
+			...(args === null ? {} : { args }),
+			...(paths === null ? {} : { writablePaths: paths }),
+		};
+	}
+
 	if (workspaceId === null) {
 		return (
 			<div className="flex min-w-0 flex-col gap-2" data-testid="preview-profile-settings">
@@ -234,8 +270,9 @@ export function PreviewProfileSettings({
 
 			<PreviewFieldRow label="Arguments" overridden inherited="none">
 				<input
-					value={(draft?.args ?? []).join(" ")}
-					onChange={(event) => setField("args", parsePreviewArgs(event.target.value))}
+					value={argsField.value}
+					onChange={(event) => argsField.onValueChange(event.target.value)}
+					onBlur={argsField.onBlur}
 					placeholder="run dev"
 					aria-label="Start arguments"
 					className={cn(PREVIEW_INPUT_CLASS_NAME, "font-mono")}
@@ -309,8 +346,9 @@ export function PreviewProfileSettings({
 				hint="Comma-separated, worktree-relative. The worktree root and any .git path are refused: a container that can write linked-worktree metadata can repoint the host's next Git command."
 			>
 				<input
-					value={(draft?.writablePaths ?? []).join(", ")}
-					onChange={(event) => setField("writablePaths", parsePreviewList(event.target.value))}
+					value={writablePathsField.value}
+					onChange={(event) => writablePathsField.onValueChange(event.target.value)}
+					onBlur={writablePathsField.onBlur}
 					placeholder="node_modules/.vite"
 					aria-label="Writable paths"
 					className={cn(PREVIEW_INPUT_CLASS_NAME, "font-mono")}
@@ -403,7 +441,7 @@ export function PreviewProfileSettings({
 					variant="primary"
 					disabled={isSaving || draft === null}
 					icon={isSaving ? <Spinner size={12} /> : undefined}
-					onClick={() => void saveProfile(draft)}
+					onClick={() => void saveProfile(draftWithPendingText())}
 					data-preview-profile-save
 				>
 					Save profile

@@ -651,6 +651,29 @@ export function normalizePreviewTaskOverride(value: unknown): RuntimePreviewTask
 }
 
 /**
+ * ER-03 review: reading an override **for display** has to distinguish three things
+ * `normalizePreviewTaskOverride` collapses: nothing stored, nothing usable stored,
+ * and bytes this build cannot interpret. The pane labels every field inherited or
+ * overridden from this answer, so a file it could not parse must never come back as
+ * "no override" — that reading arms Save and Reset over bytes nobody read.
+ */
+export type PreviewTaskOverrideFileParse =
+	| { readonly ok: true; readonly override: RuntimePreviewTaskOverride | null }
+	| { readonly ok: false };
+
+export function parseStoredPreviewTaskOverride(value: unknown): PreviewTaskOverrideFileParse {
+	const parsed = runtimePreviewTaskOverrideSaveSchema.safeParse(value);
+	if (!parsed.success) {
+		return { ok: false };
+	}
+	const normalized = dropUndefinedFields(parsed.data);
+	return {
+		ok: true,
+		override: Object.keys(normalized).length > 0 ? (normalized as RuntimePreviewTaskOverride) : null,
+	};
+}
+
+/**
  * Merge a save-shape project update against what is stored, so a settings save
  * that names two fields does not clear the rest of the profile. Shared with the
  * config layer: "what would be stored" and "what was validated" must be the same

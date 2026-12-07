@@ -113,63 +113,162 @@ describe("navigatePreviewFrame", () => {
 /** `window.open` shaped exactly like the real signature, so these mocks stay assignable. */
 type OpenWindowMock = (url?: string | URL, target?: string, features?: string) => Window | null;
 
-function windowOpening(result: Window | null): ReturnType<typeof vi.fn<OpenWindowMock>> {
+function _windowOpening(result: Window | null): ReturnType<typeof vi.fn<OpenWindowMock>> {
 	return vi.fn((_url?: string | URL, _target?: string, _features?: string) => result);
 }
 
-const openedWindow = { closed: false } as unknown as Window;
+/**
+ * A stand-in for the tab Kanban opens: it records whether Kanban disowned it and whether
+ * it was closed again, which is exactly the pair of facts the safety contract cares about.
+ */
+function makeTab() {
+	const tab = {
+		closed: false,
+		// What the new tab starts with: a live handle on the authenticated board tab.
+		opener: { board: true } as unknown,
+		close(): void {
+			tab.closed = true;
+		},
+	};
+	return tab;
+}
+
+function openingTab(tab: ReturnType<typeof makeTab> | null) {
+	const names: string[] = [];
+	const openWindow = vi.fn((url?: string | URL, name?: string): Window | null => {
+		names.push(name ?? "");
+		// A blank window: the session is established by the POST, and popup blockers key
+		// off the click itself, so nothing may be awaited before this point.
+		expect(url).toBe("");
+		return tab as unknown as Window | null;
+	});
+	return { openWindow, names };
+}
 
 describe("openPreviewInNewTab", () => {
-	it("opens the window before awaiting anything, then posts the grant into it", () => {
-		const openWindow = windowOpening(openedWindow);
-		const result = openPreviewInNewTab({
+	it("opens the window from the click, then posts a fresh grant into it and disowns it", async () => {
+		const tab = makeTab();
+		const { openWindow, names } = openingTab(tab);
+		const grantRequests: number[] = [];
+
+		const result = await openPreviewInNewTab({
 			url: "https://g1.preview.example.ts.net/dashboard",
-			bootstrapUrl: "https://g1.preview.example.ts.net/__kanban/bootstrap",
-			grant: "grant-abc",
 			generationId: "gen-1",
 			openWindow,
+			requestGrant: async () => {
+				grantRequests.push(openWindow.mock.calls.length);
+				return { bootstrapUrl: "https://g1.preview.example.ts.net/__kanban/bootstrap", grant: "grant-fresh" };
+			},
 		});
 
 		expect(result.ok).toBe(true);
 		expect(openWindow).toHaveBeenCalledTimes(1);
-		// A blank window opened from the click (not a URL): the session is established
-		// by the POST, and popup blockers key off the click itself.
-		expect(openWindow.mock.calls[0]?.[0]).toBe("");
-		expect(openWindow.mock.calls[0]?.[1]).toMatch(/^kanban-preview-gen-1/);
-		expect(formSubmits).toHaveLength(1);
-		expect(formSubmits[0]?.target).toBe(openWindow.mock.calls[0]?.[1]);
+		expect(names[0]).toMatch(/^kanban-preview-gen-1/);
+		// Review: the frame's grant was already spent, so the tab needs its own redemption.
+		// The window opens first (popup permission), the grant is asked for second.
+		expect(grantRequests).toEqual([1]);
+		expect(formSubmits).toEqual([
+			{
+				action: "https://g1.preview.example.ts.net/__kanban/bootstrap",
+				method: "post",
+				target: names[0] ?? "",
+				grant: "grant-fresh",
+				referrerPolicy: "no-referrer",
+			},
+		]);
+		// Review: the preview serves the task's own code, and `opener.location = ...` from a
+		// child would navigate the authenticated board tab away.
+		expect(tab.opener).toBeNull();
+		expect(tab.closed).toBe(false);
 	});
 
-	it("reuses an existing preview session when there is no grant to spend", () => {
-		const openWindow = windowOpening(openedWindow);
-		const result = openPreviewInNewTab({
+	it("asks for no grant at all when the popup was blocked", async () => {
+		const { openWindow } = openingTab(null);
+		let requested = false;
+		const result = await openPreviewInNewTab({
 			url: "https://g1.preview.example.ts.net",
-			bootstrapUrl: null,
-			grant: null,
 			generationId: "gen-1",
 			openWindow,
-		});
-		expect(result.ok).toBe(true);
-		expect(openWindow.mock.calls[0]?.[0]).toBe("https://g1.preview.example.ts.net");
-		expect(openWindow.mock.calls[0]?.[2]).toContain("noopener");
-		expect(formSubmits).toHaveLength(0);
-	});
-
-	it("reports a blocked popup rather than failing silently", () => {
-		const openWindow = windowOpening(null);
-		const result = openPreviewInNewTab({
-			url: "https://g1.preview.example.ts.net",
-			bootstrapUrl: "https://g1.preview.example.ts.net/__kanban/bootstrap",
-			grant: "grant-abc",
-			generationId: "gen-1",
-			openWindow,
+			requestGrant: async () => {
+				requested = true;
+				return { bootstrapUrl: "https://g1.preview.example.ts.net/__kanban/bootstrap", grant: "grant-abc" };
+			},
 		});
 		expect(result.ok).toBe(false);
 		expect(result.blocked).toBe(true);
+		expect(requested).toBe(false);
 		expect(formSubmits).toHaveLength(0);
 	});
 
-	it("has nothing to open without a gateway origin", () => {
-		expect(openPreviewInNewTab({ url: null, bootstrapUrl: null, grant: null, generationId: null }).ok).toBe(false);
+	it("closes the tab and states the refusal when the gateway issues no grant", async () => {
+		const tab = makeTab();
+		const { openWindow } = openingTab(tab);
+		const result = await openPreviewInNewTab({
+			url: "https://g1.preview.example.ts.net",
+			generationId: "gen-1",
+			openWindow,
+			requestGrant: async () => ({
+				bootstrapUrl: null,
+				grant: null,
+				reason: "the preview generation ended; start the environment again.",
+			}),
+		});
+		expect(result.ok).toBe(false);
+		expect(result.reason).toContain("start the environment again");
+		// A blank tab reads as a slow load; a closed tab plus a stated reason reads as a refusal.
+		expect(tab.closed).toBe(true);
+		expect(formSubmits).toHaveLength(0);
+		expect(anchorClicks).toHaveLength(0);
+	});
+
+	it("relies on the existing session cookie when the gateway has no grant to give", async () => {
+		const tab = makeTab();
+		const { openWindow, names } = openingTab(tab);
+		const result = await openPreviewInNewTab({
+			url: "https://g1.preview.example.ts.net/dashboard",
+			generationId: "gen-1",
+			openWindow,
+			requestGrant: async () => ({ bootstrapUrl: null, grant: null }),
+		});
+		expect(result.ok).toBe(true);
+		// No grant to spend, so a plain navigation into the named tab — and still disowned.
+		expect(formSubmits).toHaveLength(0);
+		expect(anchorClicks[0]?.target).toBe(names[0]);
+		expect(anchorClicks[0]?.href).toBe("https://g1.preview.example.ts.net/dashboard");
+		expect(tab.opener).toBeNull();
+	});
+
+	it("reports a failed grant request instead of leaving an unexplained blank tab", async () => {
+		const tab = makeTab();
+		const { openWindow } = openingTab(tab);
+		const result = await openPreviewInNewTab({
+			url: "https://g1.preview.example.ts.net",
+			generationId: "gen-1",
+			openWindow,
+			requestGrant: async () => {
+				throw new Error("the runtime is unreachable");
+			},
+		});
+		expect(result.ok).toBe(false);
+		expect(result.reason).toContain("the runtime is unreachable");
+		expect(tab.closed).toBe(true);
+		expect(tab.opener).toBeNull();
+	});
+
+	it("has nothing to open without a gateway origin", async () => {
+		const { openWindow } = openingTab(makeTab());
+		let requested = false;
+		const result = await openPreviewInNewTab({
+			url: null,
+			generationId: null,
+			openWindow,
+			requestGrant: async () => {
+				requested = true;
+				return { bootstrapUrl: null, grant: null };
+			},
+		});
+		expect(result.ok).toBe(false);
+		expect(openWindow).not.toHaveBeenCalled();
+		expect(requested).toBe(false);
 	});
 });

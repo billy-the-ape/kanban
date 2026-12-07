@@ -65,7 +65,15 @@ export function PreviewFrame({
 	const [phase, setPhase] = useState<"bootstrapping" | "loaded">("bootstrapping");
 	const [observedNothing, setObservedNothing] = useState(false);
 	const submittedGrantRef = useRef<string | null>(null);
-	const initialLoadRef = useRef(false);
+	// Load observation is counted per **iframe element**, never "the first one": the blank
+	// document the iframe starts on fires a load whenever the browser feels like it — before
+	// or after this component's effect — and Reload/"Authorize again" reuse this very element
+	// (`key` is generation:id/url, and neither changes on a re-authorize), so a rule that
+	// swallowed one load would swallow the real one and then claim the frame never loaded.
+	// Instead: count loads, snapshot the count when a grant is posted, and call the frame
+	// loaded once a load arrives *after* that snapshot.
+	const loadCountRef = useRef(0);
+	const loadsAtGrantRef = useRef(0);
 	const timerRef = useRef<number | null>(null);
 	const grant = authorization?.grant ?? null;
 	const generationId = authorization?.generationId ?? null;
@@ -86,7 +94,7 @@ export function PreviewFrame({
 			return;
 		}
 		submittedGrantRef.current = grant;
-		initialLoadRef.current = false;
+		loadsAtGrantRef.current = loadCountRef.current;
 		setObservedNothing(false);
 		setPhase("bootstrapping");
 		const posted = submitPreviewBootstrap({
@@ -108,7 +116,9 @@ export function PreviewFrame({
 		}
 		previousGenerationRef.current = generationId;
 		submittedGrantRef.current = null;
-		initialLoadRef.current = false;
+		// A new element (or no frame at all) restarts the count from nothing.
+		loadCountRef.current = 0;
+		loadsAtGrantRef.current = 0;
 		setObservedNothing(false);
 		setPhase("bootstrapping");
 	}, [generationId]);
@@ -199,14 +209,15 @@ export function PreviewFrame({
 				allow={PREVIEW_FRAME_ALLOW}
 				referrerPolicy="no-referrer"
 				onLoad={() => {
-					// The empty document the iframe starts on fires its own load event,
-					// and that one says nothing about the preview origin.
-					if (!initialLoadRef.current) {
-						initialLoadRef.current = true;
-						return;
+					loadCountRef.current += 1;
+					// Any load after the grant went out is the frame having loaded
+					// *something*. It is deliberately not a claim that the app is up —
+					// the note under the frame says exactly that — because a parent may
+					// not read a cross-origin document to tell the two apart.
+					if (loadCountRef.current > loadsAtGrantRef.current) {
+						setPhase("loaded");
+						setObservedNothing(false);
 					}
-					setPhase("loaded");
-					setObservedNothing(false);
 				}}
 				className="min-h-0 w-full flex-1 border-0 bg-surface-1"
 				data-testid="preview-frame"

@@ -555,14 +555,32 @@ on the operator's behalf the moment that generation reports ready — they just 
 the environment. **Revisiting** an already-running generation does not: the pane shows
 **Open preview** and spends a grant only on that click, so a tab nobody is looking at
 neither burns a single-use grant nor loads task code unattended. Stop, a generation that
-ended, or switching task drops the frame rather than showing a dead origin, and the frame
-is keyed by generation so task A's page can never appear under task B.
+ended, or switching task drops the frame rather than showing a dead origin. The frame
+element is keyed by generation, and a *different task* is a fresh element that starts at
+`about:blank` (a cross-origin `location.assign` would be silently ignored, and a stale
+document of task A under task B would be worse than an empty one). Same task, same
+generation — "Open preview" after Stop, or navigating Home — is a `location.assign` into the
+already-authorized frame, which is the only way the app can start on the entry path without
+reloading the wrapper.
 
 **Home** navigates the already-authorized frame to the profile's entry path (an anchor
 click into the frame's name, again no reload of the wrapper). **Reload** re-authorizes and
 lands on the entry path, which is the honest way to recover from a `401` after the session
-aged out. **Open in new tab** opens a real window at the *same* preview origin and posts
-the grant into it, so the app behaves the same as inside the frame.
+aged out. **Open in new tab** opens the window inside the click (that is when browsers grant
+popups) at the *same* preview origin, then asks the gateway for a **fresh** grant and posts
+it into that named window: the grant that carried the inline frame in is spent by then, and
+ER-02 answers a second redemption with `already used`. The new tab is disowned from the board
+tab (`opener = null`) as the last synchronous act of that click, because the preview origin
+serves the task's own code and a child that can reach `window.opener` could navigate the
+authenticated board away. If the gateway will not issue a grant the tab is closed again and
+the refusal is stated, rather than leaving a blank tab that looks like a slow load.
+
+What the pane can observe about the frame is deliberately narrow: it counts load events
+**per grant posted into the current frame element** and reports "the frame has loaded
+something" when one arrives afterwards. It never assumes the first load belongs to the empty
+document — Reload and "Authorize again" reuse that very element, and the empty document's load
+can fire on either side of the POST — and it never claims more than that, because an iframe
+load is not app readiness, which is stated under the frame.
 
 ### Expand is layout, not reload
 
@@ -580,7 +598,10 @@ The environment section shows the **effective** profile (project profile merged 
 documented defaults) field by field, with each one labelled inherited or overridden, and
 lets the operator edit the per-task override for working directory, start command and
 arguments, application port, entry path, readiness path and timeout, writable paths, and
-development environment entries. Per-field **Use default** and a full **Reset to defaults**
+development environment entries. The two list fields (arguments, writable paths) keep the
+operator's raw text while they type and parse it when the field is left or the save happens —
+re-parsing every keystroke eats the separator that proves the next word is a new part, so
+`run dev` could otherwise only arrive by paste. Per-field **Use default** and a full **Reset to defaults**
 write the override away (`override: null`) rather than copying defaults into it, which is
 what keeps "inherited" honest later. Two rules carried over from ER-01 are visible here:
 

@@ -105,6 +105,30 @@ function typeInto(selector: string, value: string): void {
 	});
 }
 
+function inputValue(selector: string): string {
+	const input = container.querySelector(selector);
+	expect(input).toBeInstanceOf(HTMLInputElement);
+	return (input as HTMLInputElement).value;
+}
+
+/**
+ * Types one character at a time, which is what catches a field that re-parses (and
+ * re-renders) on every keystroke — a paste in a single event hides that bug completely.
+ */
+function typeEachCharacter(selector: string, text: string): void {
+	for (let index = 1; index <= text.length; index += 1) {
+		typeInto(selector, text.slice(0, index));
+	}
+}
+
+function blurField(selector: string): void {
+	const input = container.querySelector(selector);
+	expect(input).toBeInstanceOf(HTMLInputElement);
+	act(() => {
+		(input as HTMLInputElement).dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+	});
+}
+
 /** The pane's read-only re-check, which is how a hidden tab notices a new state. */
 function recheck(): void {
 	click(container.querySelector('button[aria-label="Re-check the preview environment"]'));
@@ -439,19 +463,35 @@ describe("PreviewPanel: authorized frame (ER-03 × ER-02)", () => {
 		expect(document.activeElement).toBe(byAttr("data-preview-toggle-expand"));
 	});
 
-	it("opens a real tab for the same preview origin", async () => {
+	it("opens a real tab on its own fresh authorization", async () => {
 		setReads(readyStatus);
-		const openWindow = vi.fn(() => ({ closed: false }) as Window);
+		// Every grant the gateway issues is numbered, so "the tab got a fresh one" is a
+		// checkable fact rather than a hope.
+		let issued = 0;
+		api.openGatewayEnvironment.mockImplementation(async () => {
+			issued += 1;
+			return makePreviewGatewayOpen({ grant: `grant-${issued}` });
+		});
+		const tab = { closed: false, opener: { board: true } as unknown, close: () => {} };
+		const openWindow = vi.fn(() => tab as unknown as Window);
 		vi.spyOn(window, "open").mockImplementation(openWindow);
 		await renderPanel();
+
 		click(byAttr("data-preview-open"));
 		await flush();
+		expect(submits.map((entry) => entry.grant)).toEqual(["grant-1"]);
 		submits.length = 0;
+
 		click(byAttr("data-preview-open-tab"));
 		await flush();
 
 		expect(openWindow).toHaveBeenCalledTimes(1);
-		expect(submits).toHaveLength(1);
+		// Review: the frame's grant is spent by the time this button is pressed, and ER-02
+		// answers a second redemption with `already used`, so the tab must be issued its own.
+		expect(api.openGatewayEnvironment).toHaveBeenCalledTimes(2);
+		expect(submits.map((entry) => entry.grant)).toEqual(["grant-2"]);
+		// ...and the preview's code never keeps a handle on the board tab.
+		expect(tab.opener).toBeNull();
 	});
 });
 
@@ -478,6 +518,30 @@ describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
 		click(byAttr("data-preview-save-override"));
 		await flush();
 		expect(api.saveTaskOverride).toHaveBeenCalledWith({ taskId: "task-1", override: { command: "pnpm" } });
+	});
+
+	it("lets an operator type a multi-value list by hand", async () => {
+		await renderPanel();
+		await openEnvironmentSection();
+
+		// Review: the field rendered `args.join(" ")` and re-parsed on every keystroke, so
+		// the space that proves the next word is a new argument was eaten on its way back
+		// into the input, and `run dev` could only ever arrive by paste.
+		typeEachCharacter('input[aria-label="Start arguments override"]', "run dev");
+		expect(inputValue('input[aria-label="Start arguments override"]')).toBe("run dev");
+
+		// Saving straight from the field still means what was typed.
+		click(byAttr("data-preview-save-override"));
+		await flush();
+		expect(api.saveTaskOverride).toHaveBeenCalledWith({ taskId: "task-1", override: { args: ["run", "dev"] } });
+
+		// Leaving the field commits the text into the draft, which is what marks the row
+		// overridden and offers "use the inherited value" again.
+		typeInto('input[aria-label="Writable paths override"]', "node_modules/.vite, tmp");
+		expect(container.querySelector('button[aria-label="Use the inherited value for Writable paths"]')).toBeNull();
+		blurField('input[aria-label="Writable paths override"]');
+		await flush();
+		expect(container.querySelector('button[aria-label="Use the inherited value for Writable paths"]')).not.toBeNull();
 	});
 
 	it("reset-to-defaults removes the override instead of writing defaults in", async () => {
