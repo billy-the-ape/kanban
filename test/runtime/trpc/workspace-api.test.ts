@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeTaskSessionSummary, RuntimeWorkspaceChangesResponse } from "../../../src/core/api-contract";
 
@@ -102,6 +106,35 @@ function createChangesResponse(): RuntimeWorkspaceChangesResponse {
 		files: [],
 	};
 }
+
+// Task deletion drains the preview lane for the task, and that drain resolves the Kanban
+// runtime home (`~/.cline/kanban/preview/ownership`) through the partially mocked
+// `workspace-state` module - so without a redirected HOME this suite reads the developer's
+// real preview ownership records, and would act on any workspace/task id that happened to
+// match a live preview. Repository rule: temp HOME (plus USERPROFILE), restored afterwards.
+let previewHome = "";
+const previousHome = process.env.HOME;
+const previousUserProfile = process.env.USERPROFILE;
+
+beforeEach(async () => {
+	previewHome = await mkdtemp(join(tmpdir(), "kanban-workspace-api-home-"));
+	process.env.HOME = previewHome;
+	process.env.USERPROFILE = previewHome;
+});
+
+afterEach(async () => {
+	if (previousHome === undefined) {
+		delete process.env.HOME;
+	} else {
+		process.env.HOME = previousHome;
+	}
+	if (previousUserProfile === undefined) {
+		delete process.env.USERPROFILE;
+	} else {
+		process.env.USERPROFILE = previousUserProfile;
+	}
+	await rm(previewHome, { recursive: true, force: true });
+});
 
 describe("createWorkspaceApi loadChanges", () => {
 	beforeEach(() => {

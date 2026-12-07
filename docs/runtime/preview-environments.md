@@ -302,6 +302,21 @@ removing, and otherwise reports the record as blocked with the race named.
 | `test/integration/preview-engine-argv.integration.test.ts` | the generated docker argv actually parses (client-side flag/template validation, no daemon), with a control that a rejected flag is detected |
 | `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
 
+**Test isolation, which is easy to get wrong twice.** `updateRuntimeConfig` writes the *global*
+config file (`~/.cline/kanban/config.json`) whenever anything changed, including for a
+project-only change — so any suite that saves a preview profile through
+`createPreviewApiDependencies` (or `updateRuntimeConfig` directly) rewrites the developer's global
+config unless `HOME` **and** `USERPROFILE` are redirected to a temp dir in `beforeEach` and
+restored in `afterEach`; `KANBAN_PREVIEW_STATE_DIR` alone is not enough. Both
+`test/runtime/config/runtime-config-preview.test.ts` and `test/runtime/preview/preview-api.test.ts`
+now assert the global file landed inside their temp HOME — with an `isAbsolute` guard, because a
+relative home would resolve against the checkout, and this repository tracks its own
+`.cline/kanban/config.json` as a *project* file, so such an assertion could otherwise pass by
+accident. `test/runtime/trpc/workspace-api.test.ts` redirects HOME for the same reason: task
+deletion drains the preview lane, and that lane resolves the ownership directory
+(`~/.cline/kanban/preview/ownership`) at call time, so the suite would otherwise read — and act
+on — a developer's live preview records.
+
 The last suite skips unless the host has a usable engine **and** the operator opted in
 with `KANBAN_PREVIEW_ITEST=1`, both decided at collection time, so a green row is never
 mistaken for isolation coverage. The opt-in is not shirking: a real run pulls an image

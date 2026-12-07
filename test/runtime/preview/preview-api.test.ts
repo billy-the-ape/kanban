@@ -4,9 +4,10 @@
 // shortcut, or an agent start must never begin or end a preview. Only the three
 // mutation procedures can, and the settings save refuses anything the launch
 // path would later refuse.
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearProjectPreviewProfileCache, readProjectRuntimePreviewProfile } from "../../../src/config/runtime-config";
@@ -77,6 +78,9 @@ const storedProfile: RuntimePreviewProfile = {
 let stateDir = "";
 let projectDir = "";
 let worktreeDir = "";
+let home = "";
+const previousHome = process.env.HOME;
+const previousUserProfile = process.env.USERPROFILE;
 let runner: LoopbackFixturePreviewRunner;
 let service: TaskPreviewService;
 const api = createPreviewApi({
@@ -93,6 +97,14 @@ async function createWorktree(taskId: string): Promise<string> {
 
 describe("preview runtime api", () => {
 	beforeEach(async () => {
+		// A profile save here goes through the real `updateRuntimeConfig`, and that writes the
+		// *global* config file whenever anything changed - even for a project-only change - so
+		// without a redirected HOME this suite rewrites the developer's ~/.cline/kanban/config.json
+		// on every run. Repository rule: tests that touch runtime state get a temp HOME (and
+		// USERPROFILE), restored afterwards; see test/runtime/config/runtime-config-preview.test.ts.
+		home = await mkdtemp(join(tmpdir(), "kanban-preview-api-home-"));
+		process.env.HOME = home;
+		process.env.USERPROFILE = home;
 		stateDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-state-"));
 		projectDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-project-"));
 		worktreeDir = await mkdtemp(join(tmpdir(), "kanban-preview-api-worktrees-"));
@@ -120,9 +132,20 @@ describe("preview runtime api", () => {
 		resetPreviewRunner();
 		clearProjectPreviewProfileCache();
 		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		if (previousHome === undefined) {
+			delete process.env.HOME;
+		} else {
+			process.env.HOME = previousHome;
+		}
+		if (previousUserProfile === undefined) {
+			delete process.env.USERPROFILE;
+		} else {
+			process.env.USERPROFILE = previousUserProfile;
+		}
 		await rm(stateDir, { recursive: true, force: true });
 		await rm(projectDir, { recursive: true, force: true });
 		await rm(worktreeDir, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
 	});
 
 	it("reports the stored profile, the defaults, and why nothing can launch here", async () => {
@@ -174,6 +197,12 @@ describe("preview runtime api", () => {
 		expect(saved.issues).toEqual([]);
 		const stored = await readProjectRuntimePreviewProfile(projectDir);
 		expect(stored?.applicationPort).toBe(4173);
+		// Pinning where the write lands: `updateRuntimeConfig` also rewrites the global config
+		// file on any change, and that file must be the temp HOME's, never the developer's. The
+		// absolute-path guard is part of the assertion: a relative `home` would resolve against
+		// the checkout, which has its own `.cline/kanban/config.json` committed as a project file.
+		expect(isAbsolute(home)).toBe(true);
+		expect(existsSync(join(home, ".cline", "kanban", "config.json"))).toBe(true);
 		// A stored profile is by definition one the launch accepts.
 		expect(
 			inspectPreviewProfile(stored ?? getDefaultPreviewProfile(), {
