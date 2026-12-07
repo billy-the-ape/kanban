@@ -5077,6 +5077,14 @@ export const runtimePreviewStatusResponseSchema = z.object({
 	profileIssues: z.array(runtimePreviewIssueSchema),
 	/** True when the effective profile changed since the live generation started. */
 	staleProfile: z.boolean(),
+	/**
+	 * ER-02: the clean gateway origin reserved for the ready generation, or null
+	 * when no gateway is configured, the generation is not ready, or its runner
+	 * records no gateway-reachable endpoint. Reads never reserve one.
+	 */
+	gatewayUrl: z.string().nullable(),
+	/** Why the ready generation has no gateway origin, in one operator-facing sentence. */
+	gatewayError: z.string().nullable(),
 	logLines: z.number().int().nonnegative(),
 	logsTruncated: z.boolean(),
 	error: z.string().optional(),
@@ -5112,6 +5120,28 @@ export const runtimePreviewEffectiveProfileRequestSchema = z.object({
 	taskId: z.string().min(1),
 });
 export type RuntimePreviewEffectiveProfileRequest = z.infer<typeof runtimePreviewEffectiveProfileRequestSchema>;
+
+// ER-02: the one-time bootstrap grant for a ready generation. The response's
+// `grant` must be POSTed once to `bootstrapUrl` (the exact preview host); it is
+// never embedded in a link, so it stays out of the address bar and access logs.
+export const runtimePreviewGatewayOpenRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimePreviewGatewayOpenRequest = z.infer<typeof runtimePreviewGatewayOpenRequestSchema>;
+
+export const runtimePreviewGatewayOpenResponseSchema = z.object({
+	ok: z.boolean(),
+	/** Clean preview origin (no grant) for the live generation. */
+	url: z.string().nullable(),
+	/** Exact-host one-time POST endpoint for the grant. */
+	bootstrapUrl: z.string().nullable(),
+	grant: z.string().nullable(),
+	expiresAt: z.number().nullable(),
+	/** Why no grant was issued (no live generation, gateway off, ...). */
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
 
 export const runtimePreviewEffectiveProfileResponseSchema = z.object({
 	ok: z.boolean(),

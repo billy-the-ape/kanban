@@ -15,6 +15,8 @@ import type {
 	RuntimePreviewActionResponse,
 	RuntimePreviewEffectiveProfileRequest,
 	RuntimePreviewEffectiveProfileResponse,
+	RuntimePreviewGatewayOpenRequest,
+	RuntimePreviewGatewayOpenResponse,
 	RuntimePreviewIssue,
 	RuntimePreviewLogsRequest,
 	RuntimePreviewLogsResponse,
@@ -29,6 +31,11 @@ import type {
 	RuntimePreviewTaskOverrideSaveResponse,
 	RuntimePreviewTaskRequest,
 } from "../core/api-contract";
+import {
+	getPreviewGatewayBridge,
+	type PreviewGatewayAccessPolicy,
+	type PreviewGatewayBridge,
+} from "../preview/preview-gateway-contract";
 import {
 	readPreviewTaskOverride,
 	removePreviewTaskOverride,
@@ -65,6 +72,8 @@ export interface PreviewApiDependencies {
 	) => Promise<void>;
 	secretResolverConfigured: () => boolean;
 	getRunnerStatus: () => Promise<PreviewRunnerStatus>;
+	/** ER-02: the gateway bridge, resolved lazily (null when the deployment has none). */
+	getGateway: () => PreviewGatewayBridge | null;
 	warn: (message: string) => void;
 }
 
@@ -87,6 +96,17 @@ export interface PreviewApi {
 	start(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	stop(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	restart(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
+	/**
+	 * ER-02: issue the single-use bootstrap grant for a ready generation. This is
+	 * the fourth mutation and stays a separate procedure: no read, shortcut, or
+	 * agent start reaches it, and it never starts or stops anything itself — with
+	 * no live generation it refuses with a reason.
+	 */
+	openGateway(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewGatewayOpenRequest,
+		policy: PreviewGatewayAccessPolicy,
+	): Promise<RuntimePreviewGatewayOpenResponse>;
 }
 
 export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
@@ -246,6 +266,21 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 		async restart(scope, input) {
 			return await deps.getService(scope).restart(input.taskId);
 		},
+
+		async openGateway(scope, input, policy) {
+			const gateway = deps.getGateway();
+			if (!gateway || !gateway.enabled) {
+				return {
+					ok: false,
+					url: null,
+					bootstrapUrl: null,
+					grant: null,
+					expiresAt: null,
+					reason: gateway?.disabledReason ?? "no preview gateway is configured on this runtime.",
+				};
+			}
+			return await gateway.requestAccess({ workspaceId: scope.workspaceId, taskId: input.taskId, policy });
+		},
 	};
 }
 
@@ -288,6 +323,7 @@ export function createPreviewApiDependencies(warn: (message: string) => void): P
 		},
 		secretResolverConfigured: () => createPreviewSecretResolver(resolvePreviewSettings()) !== null,
 		getRunnerStatus: getPreviewRunnerStatus,
+		getGateway: getPreviewGatewayBridge,
 		warn,
 	};
 }

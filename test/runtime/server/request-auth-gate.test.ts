@@ -430,3 +430,76 @@ describe("resolveWorkspaceScopeFromRequest", () => {
 		});
 	});
 });
+
+// ---------------------------------------------------------------------------
+// ER-02: sibling-domain cookie hardening.
+//
+// The board and its previews share one registrable domain on purpose (so the
+// board session survives in the preview's frame context), which means a preview
+// host sits inside the board's *site*. Two rules keep that from weakening the
+// board session: over HTTPS the session cookie carries the `__Host-` prefix (a
+// sibling cannot set or overwrite it), and a request that smuggles two different
+// session values is answered as unauthenticated instead of picking a winner.
+// ---------------------------------------------------------------------------
+
+describe("session cookie hardening (ER-02)", () => {
+	let close: (() => Promise<void>) | null = null;
+
+	afterEach(async () => {
+		await close?.();
+		close = null;
+		revokeAndRegeneratePasscode();
+	});
+
+	it("issues the __Host- prefixed cookie over TLS, with Secure and no Domain", async () => {
+		const passcode = generatePasscode();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/passcode/verify`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ passcode }),
+		});
+		expect(response.status).toBe(200);
+		const setCookie = response.headers.get("set-cookie");
+		expect(setCookie).toContain("__Host-kanban_session=");
+		expect(setCookie).toContain("Secure");
+		expect(setCookie).toContain("Path=/");
+		expect(setCookie).not.toContain("Domain");
+	});
+
+	it("authenticates the __Host- session through the same gate", async () => {
+		generatePasscode();
+		const token = issueSession();
+		const server = await startGateServer({ isRemoteMode: true, isTls: true });
+		close = server.close;
+		const response = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `__Host-kanban_session=${token}` },
+		});
+		expect(response.status).toBe(200);
+	});
+
+	it("treats a cookie-tossed pair of differing session values as unauthenticated", async () => {
+		generatePasscode();
+		const token = issueSession();
+		const server = await startGateServer({ isRemoteMode: true, isTls: false });
+		close = server.close;
+		// A sibling domain sharing the registrable domain cannot read the real
+		// token — it can only append a second cookie of its own choosing. Whichever
+		// value a naive server would pick, the ambiguity itself refuses.
+		const tossed = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=${token}; kanban_session=attacker-value` },
+		});
+		expect(tossed.status).toBe(401);
+		const tossedOtherOrder = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=attacker-value; __Host-kanban_session=${token}` },
+		});
+		expect(tossedOtherOrder.status).toBe(401);
+		// A single valid value (even alongside the other name repeated identically)
+		// is not ambiguity, and keeps working while a browser migrates names.
+		const sameValueTwice = await fetch(`${server.baseUrl}/api/trpc`, {
+			headers: { cookie: `kanban_session=${token}; __Host-kanban_session=${token}` },
+		});
+		expect(sameValueTwice.status).toBe(200);
+	});
+});

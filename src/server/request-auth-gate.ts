@@ -23,6 +23,7 @@ import {
 	isPasscodeEnabled,
 	issueSession,
 	recordFailedAttempt,
+	sessionCookieNameFor,
 	validateInternalToken,
 	validatePasscode,
 	validateSession,
@@ -149,8 +150,13 @@ export async function handleRuntimeHttpAuthGate(
 		}
 		clearRateLimit(ip);
 		const token = issueSession();
+		// Over HTTPS the session cookie carries the `__Host-` prefix: Secure and
+		// host-only are mandatory for the prefix, and that is exactly what makes it
+		// immune to injection from a sibling preview origin on the same registrable
+		// domain. Over plain http (local bypass) the prefix would be dropped by the
+		// browser, so the historical name stays.
 		const cookieFlags = [
-			`kanban_session=${token}`,
+			`${sessionCookieNameFor(options.isTls)}=${token}`,
 			"HttpOnly",
 			"SameSite=Strict",
 			"Path=/",

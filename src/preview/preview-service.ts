@@ -31,6 +31,7 @@ import {
 	type RuntimePreviewStatusResponse,
 	type RuntimePreviewTaskOverride,
 } from "../core/api-contract";
+import type { PreviewGatewayBridge } from "./preview-gateway-contract";
 import type { PreviewMountPlan } from "./preview-mounts";
 import { planPreviewMounts } from "./preview-mounts";
 import type { PreviewOwnershipRecord } from "./preview-ownership";
@@ -82,6 +83,13 @@ export interface TaskPreviewServiceDeps {
 	getSecretResolver: () => PreviewSecretResolver | null;
 	readBoard: () => Promise<RuntimeBoardData | null>;
 	inspectWorktree: (taskId: string) => Promise<PreviewWorktreeContext>;
+	/**
+	 * ER-02: the private preview gateway, resolved lazily. Null (or disabled)
+	 * whenever the deployment has no preview DNS/TLS, which is what keeps the
+	 * lifecycle identical with the gateway switched off. Reserved hostnames are
+	 * retired from Stop/restart/cleanup; the bridge never launches anything.
+	 */
+	gateway?: () => PreviewGatewayBridge | null;
 	now?: () => number;
 	probeIntervalMs?: number;
 	warn?: (message: string) => void;
@@ -102,6 +110,10 @@ interface PreviewRuntime {
 	runnerId: string;
 	profileFingerprint: string;
 	handle: PreviewStartedHandle | null;
+	/** ER-02: the gateway origin reserved for this generation, if any. */
+	gatewayUrl: string | null;
+	/** Why a gateway origin is unavailable for this ready generation, if any. */
+	gatewayError: string | null;
 	exitReason: string | null;
 	failure: RuntimePreviewFailure | null;
 	logs: string[];
@@ -271,6 +283,8 @@ export class TaskPreviewService {
 			runtime?.logs.length ?? 0,
 			runtime?.logsTruncated ? "t" : "-",
 			runtime ? runtime.profileFingerprint : "-",
+			runtime?.gatewayUrl ?? "-",
+			runtime?.gatewayError ?? "-",
 			context.fingerprint,
 		].join("|");
 		const cached = this.snapshots.get(taskId);
@@ -293,6 +307,10 @@ export class TaskPreviewService {
 			readyAt: runtime?.readyAt ?? null,
 			exitReason: runtime?.exitReason ?? null,
 			failure: runtime?.failure ?? null,
+			// ER-02: the clean per-generation gateway origin once reserved, plus the
+			// reason a ready generation has none. Reads never reserve anything.
+			gatewayUrl: runtime?.gatewayUrl ?? null,
+			gatewayError: runtime?.gatewayError ?? null,
 			worktreePath: context.worktree.path,
 			worktreeExists: context.worktree.exists,
 			worktreePrepared: context.worktree.prepared,
@@ -621,6 +639,8 @@ export class TaskPreviewService {
 			runnerId: runner.id,
 			profileFingerprint: context.fingerprint,
 			handle: null,
+			gatewayUrl: null,
+			gatewayError: null,
 			exitReason: null,
 			failure: null,
 			logs: [],
@@ -720,6 +740,7 @@ export class TaskPreviewService {
 		const outcome = await runner.release(this.handleFromRecord(stored.record));
 		if (outcome.released) {
 			await removePreviewOwnership(ownershipId);
+			this.retireGatewayHost(stored.record.generationId);
 			this.deps.warn?.(
 				`released preview generation ${stored.record.generationId} left by an earlier run before starting a new one (task ${taskId})`,
 			);
@@ -759,6 +780,7 @@ export class TaskPreviewService {
 		const outcome = await runner.release(this.handleFromRecord(stored.record));
 		if (outcome.released) {
 			await removePreviewOwnership(ownershipId);
+			this.retireGatewayHost(stored.record.generationId);
 			return await this.actionResponse(taskId, true, null);
 		}
 		const message = outcome.reason ?? "Preview cleanup could not prove ownership of its resources.";
@@ -908,6 +930,65 @@ export class TaskPreviewService {
 		this.snapshots.delete(taskId);
 
 		await this.waitForReadiness(runtime, runner, handle, profile);
+		// ER-02: the hostname exists only for a *ready* generation — a generation
+		// that never reached readiness never had a browser-reachable door to open.
+		await this.reserveGatewayHost(runtime);
+	}
+
+	/**
+	 * Reserve the generation's gateway hostname after readiness. A gateway that is
+	 * not configured answers null and nothing happens; a runner whose dev server
+	 * stays inside a private network (no recorded endpoint) is reported as a
+	 * gateway error rather than probed or forwarded to a guessed address.
+	 */
+	private async reserveGatewayHost(runtime: PreviewRuntime): Promise<void> {
+		const bridge = this.deps.gateway?.() ?? null;
+		if (!bridge || !bridge.enabled) {
+			return;
+		}
+		const endpoint = runtime.handle?.gatewayEndpoint ?? null;
+		if (!endpoint) {
+			runtime.gatewayError =
+				"the preview runner keeps the dev server inside a private network, so this generation has no gateway-reachable endpoint; see docs/runtime/preview-environments.md.";
+			this.appendLogLine(runtime, `kanban preview: gateway unavailable: ${runtime.gatewayError}`);
+			this.snapshots.delete(runtime.taskId);
+			return;
+		}
+		const reserved = await bridge.onGenerationReady({
+			workspaceId: this.deps.workspaceId,
+			workspacePath: this.deps.workspacePath,
+			taskId: runtime.taskId,
+			generationId: runtime.generationId,
+			upstream: endpoint,
+			entryPath: runtime.entryPath,
+		});
+		if ("error" in reserved) {
+			runtime.gatewayError = reserved.error;
+			this.appendLogLine(runtime, `kanban preview: gateway reservation refused: ${reserved.error}`);
+		} else {
+			runtime.gatewayUrl = reserved.url;
+			this.appendLogLine(runtime, `kanban preview: gateway origin ${reserved.url}`);
+		}
+		this.snapshots.delete(runtime.taskId);
+	}
+
+	/** Retire the generation's hostname, grants, sessions, and live upgrades. */
+	private retireGatewayHost(generationId: string): void {
+		const bridge = this.deps.gateway?.() ?? null;
+		if (!bridge) {
+			return;
+		}
+		bridge.onGenerationRetired(generationId);
+	}
+
+	/**
+	 * ER-02: the gateway's per-request "is this still the live generation?"
+	 * answer. Only a *ready* generation serves traffic; starting, stopping, or a
+	 * superseded generation never does, and a session cookie cannot make one.
+	 */
+	isGenerationLive(taskId: string, generationId: string): boolean {
+		const runtime = this.runtimes.get(taskId) ?? null;
+		return runtime !== null && runtime.generationId === generationId && runtime.state === "ready";
 	}
 
 	private async waitForReadiness(
@@ -985,10 +1066,16 @@ export class TaskPreviewService {
 		}
 		await removePreviewOwnership(ownershipId);
 		this.secretValues.delete(taskId);
+		// ER-02: the hostname, grants, sessions, and live upgrades leave with the
+		// proven release — Stop, Restart, task cleanup, project removal, and shutdown
+		// all reach this line, and none of them may leave a door open behind the
+		// generation it just destroyed.
+		this.retireGatewayHost(runtime.generationId);
 		// Only now: a release that failed, a runner that disappeared, or a generation
 		// that no longer owns the record must stay retryable, or every later cleanup
 		// would answer "already released" without asking the engine.
 		runtime.released = true;
+		runtime.gatewayUrl = null;
 		return true;
 	}
 

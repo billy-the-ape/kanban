@@ -667,6 +667,12 @@ export class PreviewContainerRunner implements PreviewRunner {
 			image: request.image,
 			internalPort: request.internalPort,
 			startedAt: this.now(),
+			// ER-02: the container keeps the dev server on a `--internal` network with
+			// no host listener — that isolation is the feature — so this runner has no
+			// host-side endpoint to record. The gateway reports the preview as having no
+			// gateway-reachable endpoint (see docs/runtime/preview-environments.md for
+			// the per-deployment ingress options) instead of opening a host port.
+			gatewayEndpoint: null,
 		};
 		if (started.error !== null || started.exitCode !== 0) {
 			await this.release(handle);
