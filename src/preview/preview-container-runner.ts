@@ -305,7 +305,19 @@ export async function writePreviewEnvFile(
 	// fresh install fails before the engine is asked for anything.
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	const handle: FileHandle = await open(path, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY, 0o600);
-	await handle.writeFile(buildPreviewEnvFileContent(env), "utf8");
+	// From this line the file holds plaintext secrets, so a failed write has to remove it. ENOSPC or
+	// EIO leaves a partial file behind; the caller only receives an error, so no `dispose` runs, the
+	// engine never read it, and startup's sweep only clears entries *older than a launch* - which
+	// never arrives for a task whose launch just failed. Closing before the removal also keeps the
+	// descriptor from leaking, which a retrying launcher would turn into fd exhaustion on top of the
+	// secrets left on disk.
+	try {
+		await handle.writeFile(buildPreviewEnvFileContent(env), "utf8");
+	} catch (error) {
+		await handle.close().catch(() => undefined);
+		await rm(path, { force: true }).catch(() => undefined);
+		throw error;
+	}
 	await handle.close();
 	return {
 		path,

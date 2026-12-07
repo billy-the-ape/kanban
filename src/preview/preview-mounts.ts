@@ -309,7 +309,20 @@ export async function planPreviewMounts(input: PlanPreviewMountsInput): Promise<
 		// A writable tree must not contain a link out of it: a dev server writing
 		// through such a link would modify files the operator never granted.
 		const relativeKey = relative(worktreePath, resolved.source).split(sep).join("/");
-		if (relativeKey.length > 0 && previewPathSegments(relativeKey).some((segment) => segment === ".git")) {
+		if (relativeKey.length === 0) {
+			// The symlink form of the `.` case that `isSafePreviewWritablePath` refuses by name:
+			// `a` -> `.` inside the worktree resolves to the worktree root itself, so the literal
+			// path rules pass while the mount would land at `/srv/preview` - a second, writable bind
+			// on the same destination as the read-only worktree mount, i.e. the whole worktree with
+			// its `gitdir:` file handed over read-write (or, on an engine that rejects the
+			// duplicate destination, an opaque `create` failure).
+			issues.push({
+				field: "writablePaths",
+				message: `"${relativePath}" resolves to the task worktree root itself, which is never grantable as a writable path; the path was not granted.`,
+			});
+			continue;
+		}
+		if (previewPathSegments(relativeKey).some((segment) => segment === ".git")) {
 			// A granted subtree can reach `.git` through a link that stays inside the worktree
 			// (for example `git` -> `.git`), which the containment check alone would allow.
 			issues.push({

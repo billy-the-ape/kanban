@@ -63,7 +63,10 @@ Every generation is created with the same posture, asserted directly from the ar
   can never be read by the engine as flags;
 - mount sources and targets that contain no `,`, quote, or newline (and a worktree path
   that does not): a path the engine cannot express as one field is refused, not quoted;
-- writable paths that name the **worktree root or anything under `.git`**. `writablePaths` is
+- writable paths that name the **worktree root or anything under `.git`**, by name *or by
+  resolution*: `a -> .` inside the worktree realpaths to the root, passes the literal path rules, and
+  would mount a second, writable bind at `/srv/preview` — so a granted path whose resolved key is
+  empty is refused with the same "never grantable" reason; `writablePaths` is
   profile content, i.e. it comes from the cloned repository, and a granted path is bind-mounted
   read-write. `.` would plan a second bind on the container's worktree root beside the read-only
   mount (an engine `create` failure rather than a validation issue). `.git` is the escalation the
@@ -207,6 +210,10 @@ that it stays in the main checkout, and never mounts it.
 
 `env` entries are `plain` or `secret_ref`. A secret is stored as a **reference only**;
 the resolved value is written to a `0600` env file that the engine reads during
+A **failed write disposes too**: if `writeFile` throws (ENOSPC, EIO, anything), the half-written
+`0600` file is closed and removed before the error propagates, because the caller only receives the
+error, no `dispose` handle ever exists, and the startup sweep only clears files older than a launch
+that never happens.
 `create` and Kanban unlinks as soon as the container exists — **on every exit path, including a
 cancellation**: the abort check that can fire between the write and `create` sits inside the same
 `try`/`finally` as the create itself, because a Stop landing in that window used to throw past the
@@ -226,6 +233,15 @@ GENERATION_ID,ROOT}`. Kanban's own environment is never inherited: the launch
 environment contains exactly the declared entries plus these.
 
 ## Lifecycle, cleanup, and ownership
+**A project that never configured a preview is absent, not invalid.** The effective profile is a
+merge of the project profile and the task override, and the defaults carry an empty `command`, so
+validating the merge of *nothing configured* answers `command: is required` for every task in an
+ordinary repository: Start refused with a `configuration` failure the operator never earned and every
+status read repeated the issue. `readStatusContext` therefore treats "no project profile and no
+override" as absence before inspecting anything, which is what the launch lane reports as `disabled`
+("No preview profile is configured for this project.") and what leaves `profileIssues` empty for the
+settings form to explain.
+
 
 
 **The ownership record names the engine that created the objects** (`engine`, optional because
@@ -327,7 +343,14 @@ removing, and otherwise reports the record as blocked with the race named.
 | `test/integration/preview-engine-argv.integration.test.ts` | the generated docker argv actually parses (client-side flag/template validation, no daemon), with a control that a rejected flag is detected |
 | `test/integration/preview-container.integration.test.ts` | **real engine**: two previews on one internal port, separate contents, invisible sibling worktree/host home/engine socket, no host listener, release only what it owns |
 
-**Test isolation, which is easy to get wrong twice.** `updateRuntimeConfig` writes the *global*
+**Test isolation, which is easy to get wrong three times.** Note first that this repository already
+runs every test file under a custom vitest environment (`test/environment.ts` →
+`isolateTestEnvironment`) that points `HOME`, `USERPROFILE`, `CLINE_DIR` and the XDG directories at a
+per-file temp home — so a report of "the suite writes the developer's home" should be checked against
+that before being acted on. The preview suites nonetheless redirect `KANBAN_PREVIEW_STATE_DIR` (and
+`test/runtime/preview/preview-container-runner.test.ts` now pins `HOME`/`USERPROFILE` file-wide) so
+they do not *depend* on that global setup: a launch through the real `writeEnvFile` writes resolved
+secrets, and hermeticity that has to be remembered per file is hermeticity that gets forgotten. `updateRuntimeConfig` writes the *global*
 config file (`~/.cline/kanban/config.json`) whenever anything changed, including for a
 project-only change — so any suite that saves a preview profile through
 `createPreviewApiDependencies` (or `updateRuntimeConfig` directly) rewrites the developer's global

@@ -209,6 +209,23 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(harness.runner.launchCount).toBe(0);
 	});
 
+	it("reports a project that never configured a preview as disabled, not as misconfigured", async () => {
+		// The defaults have an empty `command`, so inspecting a null project profile answered
+		// "command: is required" for *every* task in an ordinary project: Start refused with a
+		// `configuration` failure the operator never earned, and every status read repeated it.
+		// Nothing configured and no override is absence.
+		harness.setProfile(null);
+		harness.setOverride(null);
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("disabled");
+		expect(started.failure?.message).toContain("No preview profile is configured");
+		expect(harness.runner.launchCount).toBe(0);
+		const status = await harness.service.getStatus("t1");
+		// And the reads stop inventing work for the operator.
+		expect(status.profileIssues).toEqual([]);
+	});
+
 	it("refuses a task without a prepared worktree and never prepares one itself", async () => {
 		harness.setWorktree("t1", { path: "/repo/alpha/.wt/t1", exists: false, prepared: false });
 		const started = await harness.service.start("t1");

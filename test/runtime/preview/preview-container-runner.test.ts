@@ -1115,6 +1115,19 @@ describe("launch cancellation and recorded engines", () => {
 		expect(commands.some((entry) => entry.includes(" wait "))).toBe(false);
 	});
 
+	it("removes the env file when the write itself fails, instead of leaving partial secrets", async () => {
+		// ENOSPC/EIO are the motivating failures; forcing them needs a full filesystem, so this
+		// forces the same exit path by handing the writer a value it cannot serialize, which
+		// throws *after* `open` has already created the 0600 file. Without the disposal the
+		// partial file (plaintext secrets) and the descriptor both leak: the caller only sees an
+		// error, so no `dispose` ever runs, and startup's sweep only clears files older than a
+		// launch that never happens.
+		const partialSecrets = { DEV_TOKEN: 42 as unknown as string };
+		await expect(writePreviewEnvFile(partialSecrets, GENERATION_ID)).rejects.toThrow();
+		// This suite pins its own `KANBAN_PREVIEW_STATE_DIR`, so that is where the file lands.
+		expect(existsSync(join(stateDir, "env", `${GENERATION_ID}.env`))).toBe(false);
+	});
+
 	it("removes the resolved-secrets env file when the launch is cancelled right after it is written", async () => {
 		// `writeEnvFile` puts the *resolved* operator secrets on disk, and they are only meant to
 		// live between the write and `create`, which is when the engine reads them. A Stop landing

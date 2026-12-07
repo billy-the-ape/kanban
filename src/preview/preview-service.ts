@@ -1135,10 +1135,20 @@ export class TaskPreviewService {
 		const resolver = this.deps.getSecretResolver();
 		const projectProfile = await this.deps.getProjectProfile();
 		const override = await this.deps.getTaskOverride(taskId);
-		const { profile, issues } = resolveEffectivePreviewProfile(projectProfile, override, {
-			allowImage: true,
-			secretResolverAvailable: resolver !== null,
-		});
+		// A project that never configured a preview is **absent**, not misconfigured.
+		// `resolveEffectivePreviewProfile` merges a null project profile with the defaults, whose
+		// `command` is empty, so inspecting that merge answers `command: is required` for every
+		// task in the project: Start refused with a `configuration` failure the operator never
+		// earned, and every status read repeated the issue. Checked before inspecting, so an empty
+		// project falls through to the `disabled` branch below ("No preview profile is configured
+		// for this project.") and the reads report nothing to fix.
+		const configured = projectProfile !== null || override !== null;
+		const { profile, issues } = configured
+			? resolveEffectivePreviewProfile(projectProfile, override, {
+					allowImage: true,
+					secretResolverAvailable: resolver !== null,
+				})
+			: { profile: null, issues: [] as RuntimePreviewIssue[] };
 		const worktree = await this.deps.inspectWorktree(taskId);
 		const eligibility = await this.findEligibility(taskId, worktree, profile);
 		const next: PreviewStatusContext = {

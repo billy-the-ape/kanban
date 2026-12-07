@@ -136,6 +136,21 @@ describe("planPreviewMounts", () => {
 		expect(await issueText(plan.issues)).toContain(".git");
 	});
 
+	it("refuses a declared writable path that is a symlink to the worktree root", async () => {
+		// The symlink form of the `.` case: `a` -> `.` realpaths to the worktree root, so the
+		// literal path rules pass while the mount would land at `/srv/preview` - a second,
+		// *writable* bind on the destination of the read-only worktree mount, i.e. the whole
+		// worktree with its `gitdir:` file handed over read-write (or an opaque engine `create`
+		// failure on an engine that rejects the duplicate destination).
+		await symlink(".", join(root, "a"), "dir");
+		const plan = await planPreviewMounts({
+			worktreePath: root,
+			profile: profileWith({ writablePaths: ["a"] }),
+		});
+		expect(plan.mounts.filter((mount) => mount.access === "write")).toEqual([]);
+		expect(await issueText(plan.issues)).toContain("worktree root itself");
+	});
+
 	it("refuses a declared writable path that does not exist in the worktree", async () => {
 		const plan = await planPreviewMounts({
 			worktreePath: root,
