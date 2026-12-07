@@ -400,8 +400,13 @@ or to the proxy client's CA list; do not run the runtime with warnings disabled)
   ids), every `X-Forwarded-*`/`Forwarded`/`Via`/`X-Real-IP` family header (caller-
   controlled proxy hints are stripped, never appended to), and the gateway-owned
   cookie names — in both directions, since the reserved `Set-Cookie` names are
-  filtered out of upstream responses too. The app's own cookies pass through; they
-  are host-only on the preview host by construction.
+  filtered out of upstream responses too. The app's own cookies pass through,
+  and every forwarded `Set-Cookie` has its `Domain` attribute stripped, so app
+  cookies are host-only on the preview host *enforced*, not by browser default:
+  untrusted task code that answered `Set-Cookie: kanban_session=junk;
+  Domain=<parent>` would otherwise ride on board requests too and lock the
+  operator out (the legacy board session cookie then reads as ambiguous on
+  every request, and re-login reissues only the `__Host-` name).
 - `Host` is rewritten to the runner's loopback authority and the request `Origin`
   is rewritten to the upstream origin on an exact match. That is how Vite's host
   and origin validation pass **through** the gateway with no wildcard
@@ -446,6 +451,12 @@ exact origins are:
 - On the preview side, any *state-changing* request whose `Origin` is not that
   preview's own exact origin is refused even with a valid session — the case a
   same-site sibling would otherwise walk straight through with a form POST.
+  WebSocket upgrades run the same check before the session is even consulted:
+  `SameSite` is not evaluated for handshakes at all, so without it a sibling
+  page could open a tunnel into its neighbour's dev server with the neighbour's
+  session cookie attached by the browser. A non-empty `Origin` must equal that
+  preview's own origin; an absent one identifies a non-browser client (browsers
+  always send `Origin`), which stays allowed.
 - Grant redemption also re-checks the **access policy lane** (board session vs local
   bypass vs internal bearer) it was issued under, so revoking or changing the
   runtime's access mode invalidates outstanding grants, and the local access bypass

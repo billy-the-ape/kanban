@@ -210,18 +210,32 @@ export function stripCookieNames(value: string | string[] | undefined, reserved:
  * Remove `Set-Cookie` entries for gateway-owned names. Reserved means reserved:
  * an app that mints a same-named cookie would otherwise shadow (or race) the
  * very session that authorizes it, and the collision would be invisible.
+ *
+ * The `Domain` attribute is stripped from every surviving entry, and with it
+ * the sibling-domain lockout: the board and previews share one registrable
+ * parent on purpose, so an app that answers with
+ * `Set-Cookie: kanban_session=junk; Domain=<parent>` would otherwise be
+ * accepted by the browser on board requests too — every later board session
+ * then reads as ambiguous/unauthenticated (`extractSessionTokenFromCookie`),
+ * and re-login does not help because only `__Host-kanban_session` is reissued.
+ * Stripping `Domain` makes the cookie host-only on the preview host, which is
+ * what the docs already promise ("app cookies are host-only on the preview
+ * host"): now it is enforced, not just the browser default an attribute-free
+ * `Set-Cookie` would have given.
  */
 export function filterSetCookieHeaders(values: string | string[] | undefined, reserved: readonly string[]): string[] {
 	if (!values) {
 		return [];
 	}
 	const list = Array.isArray(values) ? values : [values];
-	return list.filter((entry) => {
-		const first = entry.split(";")[0] ?? "";
-		const eq = first.indexOf("=");
-		const name = (eq < 0 ? first : first.slice(0, eq)).trim();
-		return !reserved.includes(name);
-	});
+	return list
+		.filter((entry) => {
+			const first = entry.split(";")[0] ?? "";
+			const eq = first.indexOf("=");
+			const name = (eq < 0 ? first : first.slice(0, eq)).trim();
+			return !reserved.includes(name);
+		})
+		.map((entry) => entry.replace(/;\s*domain\s*=[^;]*/gi, ""));
 }
 
 export interface FramePolicyOutcome {
@@ -265,7 +279,7 @@ export function applyFramePolicy(input: { upstreamCsp: string | undefined; board
 }
 
 /**
- * A conservative `frame-ancestors` matcher: admits `' *`, an exact source
+ * A conservative `frame-ancestors` matcher: admits `*`, an exact source
  * match, a scheme source (`https:`), or a host-wildcard source
  * (`https://*.example.com`) covering the board host. Anything it does not
  * understand is treated as *not* admitting, so the conflict surfaces instead of
@@ -277,7 +291,12 @@ export function cspFrameSourcesAdmit(sources: string, boardOrigin: string): bool
 		if (source.length === 0) {
 			continue;
 		}
-		if (source === "*" || source === "self") {
+		if (source === "*") {
+			// A fully permissive policy admits the board; refusing it would 502 every
+			// response from an app that deliberately frames itself anywhere.
+			return true;
+		}
+		if (source === "self" || source === "'self'") {
 			// `'self'` inside a preview response means the preview itself, which never
 			// embeds it; only `*` admits the board.
 			continue;
@@ -590,8 +609,11 @@ export function proxyPreviewUpgrade(
 		socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
 		socket.destroy();
 	};
-	upstreamRequest.on("upgrade", (upstreamResponse, upstreamSocket, _upstreamHead) => {
-		const lines = [`HTTP/1.1 101 Switching Protocols`];
+	upstreamRequest.on("upgrade", (upstreamResponse, upstreamSocket, upstreamHead) => {
+		// RFC 6455 requires both headers on the 101; browsers and `ws` reject the
+		// handshake without them, so they are written even when a lenient upstream
+		// omitted them (a raw-bytes test client would otherwise hide that).
+		const lines = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade"];
 		const copy = ["sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"];
 		for (const name of copy) {
 			const value = upstreamResponse.headers[name];
@@ -600,6 +622,12 @@ export function proxyPreviewUpgrade(
 			}
 		}
 		socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+		if (upstreamHead.length > 0) {
+			// The upstream sent its first frame (Vite's `connected` message does this)
+			// in the same read as the 101: those bytes are already off `upstreamSocket`,
+			// so deliver them before the pipe takes over or the first message is lost.
+			socket.write(upstreamHead);
+		}
 		// The tunnel: client socket <-> upstream socket, with the pre-upgrade bytes
 		// the upstream saw replayed in the right direction (ours never rewinds the
 		// client's already-consumed request head).
@@ -641,7 +669,7 @@ export function proxyPreviewUpgrade(
 		// present a browser-visible response body through a socket it no longer owns.
 		const status = upstreamResponse.statusCode ?? 400;
 		upstreamResponse.resume();
-		fail(`${status} Bad Gateway`, `upstream answered the upgrade with ${status}`);
+		fail("502 Bad Gateway", `upstream answered the upgrade with ${status}`);
 	});
 	upstreamRequest.on("error", (error) => {
 		fail("502 Bad Gateway", String((error as NodeJS.ErrnoException).code ?? error.message));

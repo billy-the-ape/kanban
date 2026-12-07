@@ -46,15 +46,26 @@ export function validateGatewayUpstream(upstream: PreviewGatewayUpstream): strin
 
 export class PreviewGatewayRegistry {
 	private readonly targetsByHostname = new Map<string, PreviewGatewayTarget>();
+	/** The port actually bound, when it differs from the configured one (port 0). */
+	private runtimePort: number | null = null;
 
 	constructor(
 		private readonly suffix: string,
 		private readonly originPort: number,
 	) {}
 
+	/** Called once the listener is bound, so `Host: <host>:<boundPort>` resolves. */
+	setRuntimePort(port: number): void {
+		this.runtimePort = port;
+	}
+
+	private get effectivePort(): number {
+		return this.runtimePort ?? this.originPort;
+	}
+
 	/** The wildcard origin pattern every generation hostname shares. */
 	get wildcardOrigin(): string {
-		return this.originPort === 443 ? `https://*.${this.suffix}` : `https://*.${this.suffix}:${this.originPort}`;
+		return this.effectivePort === 443 ? `https://*.${this.suffix}` : `https://*.${this.suffix}:${this.effectivePort}`;
 	}
 
 	get size(): number {
@@ -127,11 +138,11 @@ export class PreviewGatewayRegistry {
 		}
 		// A Host header with the gateway port spelled out is the same origin (browsers
 		// include a non-443 port); anything else stays a mismatch rather than a match.
-		const portSuffix = `:${this.originPort}`;
+		const portSuffix = `:${this.effectivePort}`;
 		if (normalized.endsWith(portSuffix)) {
 			return this.targetsByHostname.get(normalized.slice(0, -portSuffix.length)) ?? null;
 		}
-		if (this.originPort !== 443 && normalized.endsWith(":443")) {
+		if (this.effectivePort !== 443 && normalized.endsWith(":443")) {
 			return this.targetsByHostname.get(normalized.slice(0, -":443".length)) ?? null;
 		}
 		return null;

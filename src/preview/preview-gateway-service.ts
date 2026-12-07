@@ -39,6 +39,7 @@ import {
 } from "./preview-gateway-grants";
 import {
 	createGatewayLimiter,
+	normalizeOrigin,
 	previewOriginFor,
 	proxyPreviewHttpRequest,
 	proxyPreviewUpgrade,
@@ -71,7 +72,7 @@ export interface PreviewGatewayServiceDeps {
 	 * whether a generation id is still the task's live, ready generation.
 	 */
 	isGenerationLive: (target: PreviewGatewayTarget) => boolean;
-	/** Why a hostname is unknown: distinguishes a retired host from a foreign one. */
+	/** The access policy in force now; grant issuance snapshots it and redemption re-checks it. */
 	resolveCurrentPolicy: () => PreviewGatewayAccessPolicy;
 	/** The exact board origin allowed to frame/bootstrap previews. */
 	boardOrigin: string;
@@ -238,6 +239,10 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 		});
 		const address = server.address() as AddressInfo | null;
 		this.listeningPort = address && typeof address === "object" ? address.port : this.deps.settings.port;
+		// The registry must resolve `Host: <hostname>:<boundPort>` — browsers spell
+		// out any non-443 port, so an ephemeral/alternate bind is useless unless the
+		// table knows the port actually answering.
+		this.registry.setRuntimePort(this.listeningPort);
 		this.server = server;
 	}
 
@@ -430,6 +435,22 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 		}
 		const target = resolved.target;
 		const previewOrigin = previewOriginFor(target, this.listeningPort);
+		// Sibling previews are same-site, and the session cookie is SameSite=Lax —
+		// which does not apply to WebSocket handshakes at all: preview B's page gets
+		// A's `__Host-kanban_preview_session` attached to `new WebSocket("wss://a...")`
+		// by the browser. The upgrade therefore needs the same-origin check the HTTP
+		// lane applies to state-changing requests; a non-empty Origin that is not
+		// this preview's exact origin is refused, so the tunnel never becomes a
+		// cross-preview door. An absent Origin stays allowed: browsers always send
+		// one, so what skips this is a non-browser client, which is the documented
+		// CLI-style boundary the board's socket lane keeps too.
+		const upgradeOrigin = headerValue(request.headers.origin);
+		if (upgradeOrigin !== undefined && upgradeOrigin.length > 0 && normalizeOrigin(upgradeOrigin) !== previewOrigin) {
+			this.deps.warn(`preview upgrade refused for ${target.hostname}: foreign origin ${upgradeOrigin}`);
+			socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+			socket.destroy();
+			return;
+		}
 		const sessionToken = readPreviewSessionCookie(headerValue(request.headers.cookie));
 		const validation = this.sessions.validate(sessionToken, target.hostname, target.generationId);
 		if (validation !== "ok") {

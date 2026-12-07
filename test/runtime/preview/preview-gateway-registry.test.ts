@@ -103,6 +103,25 @@ describe("PreviewGatewayRegistry", () => {
 		expect(table.lookup(`${reserved.target.hostname}:3485`)).toBeNull();
 	});
 
+	it("resolves the port actually bound, once the listener reports it (ephemeral binds)", async () => {
+		// `settings.port: 0` is what the test suites (and any operator running the
+		// gateway next to the board on another port) bind with; browsers spell out
+		// every non-443 port in `Host`, so the table must learn the bound port or
+		// every real second request 403s.
+		const table = registry(0);
+		const reserved = await table.reserve(reserveInput("gen-ephemeral"));
+		if (!("target" in reserved)) {
+			throw new Error("expected a reservation");
+		}
+		const host = reserved.target.hostname;
+		expect(table.lookup(`${host}:39481`)).toBeNull();
+		table.setRuntimePort(39481);
+		expect(table.lookup(`${host}:39481`)?.generationId).toBe("gen-ephemeral");
+		expect(table.lookup(host)).toBe(reserved.target);
+		expect(table.lookup(`${host}:9999`)).toBeNull();
+		expect(table.wildcardOrigin).toBe(`https://*.${SUFFIX}:39481`);
+	});
+
 	it("rejects a non-loopback upstream and an unusable port", async () => {
 		const table = registry();
 		const foreign = await table.reserve({

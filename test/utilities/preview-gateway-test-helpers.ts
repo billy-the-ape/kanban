@@ -201,6 +201,8 @@ export async function rawUpgradeAttempt(input: {
 	path?: string;
 	cookie?: string;
 	key?: string;
+	/** Send an `Origin` header (what a browser always sends); omit for CLI-style. */
+	origin?: string;
 }): Promise<{ head: string; socket: TLSSocket }> {
 	const key = input.key ?? "dGhlIHNhbXBsZSBub25jZQ==";
 	return await new Promise((resolve, reject) => {
@@ -237,6 +239,9 @@ export async function rawUpgradeAttempt(input: {
 			];
 			if (input.cookie) {
 				lines.push(`Cookie: ${input.cookie}`);
+			}
+			if (input.origin !== undefined) {
+				lines.push(`Origin: ${input.origin}`);
 			}
 			socket.write(`${lines.join("\r\n")}\r\n\r\n`);
 		});

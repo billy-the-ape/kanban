@@ -9,7 +9,10 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { connect as tlsConnect } from "node:tls";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import {
 	PREVIEW_GATEWAY_OWNED_COOKIE_NAMES,
 	PREVIEW_GATEWAY_SESSION_COOKIE,
@@ -154,6 +157,20 @@ describe("header policy (response direction)", () => {
 		expect(kept).toEqual(["session_from_dev_server=abc; Path=/"]);
 	});
 
+	it("strips the Domain attribute so an app cookie cannot spill onto the board's sibling", () => {
+		// Board and previews share one registrable parent; a forwarded
+		// `Domain=.preview.test kanban_session=junk` would ride on every board
+		// request and lock the operator out (ambiguous session => unauthenticated).
+		const kept = filterSetCookieHeaders(
+			"kanban_session=junk; Domain=preview.test; Path=/; Max-Age=60000",
+			PREVIEW_GATEWAY_OWNED_COOKIE_NAMES,
+		);
+		expect(kept).toEqual(["kanban_session=junk; Path=/; Max-Age=60000"]);
+		expect(
+			filterSetCookieHeaders(["a=1; domain=.preview.test; HttpOnly"], PREVIEW_GATEWAY_OWNED_COOKIE_NAMES),
+		).toEqual(["a=1; HttpOnly"]);
+	});
+
 	it("stripCookieNames joins arrays and removes reserved names only", () => {
 		expect(stripCookieNames([`a=1; ${RESERVED_COOKIE}=2`, "b=3"], [RESERVED_COOKIE])).toBe("a=1; b=3");
 		expect(stripCookieNames(`${RESERVED_COOKIE}=2`, [RESERVED_COOKIE])).toBeNull();
@@ -226,6 +243,20 @@ describe("frame policy", () => {
 		expect(cspFrameSourcesAdmit("https://other.preview.test", BOARD_ORIGIN)).toBe(false);
 		// The board *is* on preview.test in this fixture, so the wildcard admits it.
 		expect(cspFrameSourcesAdmit("http://board.preview.test", BOARD_ORIGIN)).toBe(false);
+		// A fully permissive policy admits the board; refusing `*` would 502 every
+		// response from an app that deliberately frames itself anywhere.
+		expect(cspFrameSourcesAdmit("*", BOARD_ORIGIN)).toBe(true);
+		expect(cspFrameSourcesAdmit(`'self' *`, BOARD_ORIGIN)).toBe(true);
+	});
+
+	it("does not treat a permissive frame-ancestors as a conflict", () => {
+		const result = applyFramePolicy({
+			upstreamCsp: "default-src 'none'; frame-ancestors *",
+			boardOrigin: BOARD_ORIGIN,
+		});
+		expect(result.conflict).toBeNull();
+		// The app's own policy is preserved verbatim — nothing is appended over a `*`.
+		expect(result.headers["content-security-policy"]).toBe("default-src 'none'; frame-ancestors *");
 	});
 });
 
@@ -525,6 +556,47 @@ describe("preview gateway proxy (live TLS listener)", () => {
 		await frameUpstream.close();
 	});
 
+	it("keeps app cookies host-only on the wire: forwarded Set-Cookie loses Domain, reserved names are gone", async () => {
+		const cookieUpstream = await startUpstream((_request, response) => {
+			response.setHeader("set-cookie", [
+				"theme=dark; Path=/; Max-Age=60",
+				"kanban_session=junk; Domain=preview.test; Path=/; Max-Age=60000",
+				"__Host-kanban_preview_session=spoof; Path=/; Secure",
+			]);
+			response.statusCode = 200;
+			response.end("ok");
+		});
+		const url = await reserveGeneration({
+			workspaceId: "ws-cookie",
+			taskId: "task-cookie",
+			generationId: "gen-cookie",
+			upstreamPort: cookieUpstream.port,
+		});
+		const cookieHost = new URL(url).hostname;
+		const cookie = await issueSession(cookieHost, "gen-cookie");
+		try {
+			const response = await gatewayRequest({
+				port: gateway.port,
+				ca: gateway.ca,
+				hostname: cookieHost,
+				path: "/",
+				headers: { cookie },
+			});
+			expect(response.status).toBe(200);
+			const setCookie = (response.headers["set-cookie"] as string[] | undefined) ?? [];
+			expect(setCookie).toContain("theme=dark; Path=/; Max-Age=60");
+			// The sibling-lockout payload survives only as a host-only cookie on the
+			// preview host — the browser will never attach it to board requests.
+			expect(setCookie.find((entry) => entry.startsWith("kanban_session="))).toBe(
+				"kanban_session=junk; Path=/; Max-Age=60000",
+			);
+			expect(setCookie.some((entry) => entry.toLowerCase().includes("domain"))).toBe(false);
+			expect(setCookie.some((entry) => entry.includes("preview_session"))).toBe(false);
+		} finally {
+			await cookieUpstream.close();
+		}
+	});
+
 	it("answers a retired generation with a refusal, and refuses again after (the host is gone)", async () => {
 		const cookie = await issueSession(hostname, "gen-live");
 		gateway.service.onGenerationRetired("gen-live");
@@ -552,6 +624,53 @@ function acceptFor(key: string): string {
 	return createHash("sha1").update(`${key}${WEBSOCKET_GUID}`).digest("base64");
 }
 
+/** A server-to-client (unmasked) text frame, the way a dev server writes one. */
+function unmaskedTextFrame(text: string): Buffer {
+	const payload = Buffer.from(text, "utf8");
+	if (payload.length > 125) {
+		throw new Error("fixture frames stay inside the 7-bit length prefix");
+	}
+	return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+}
+
+/**
+ * Decode a client text frame (always masked) into its payload. A *real* dev
+ * server never echoes raw bytes back — a masked frame on the server-to-client
+ * direction is a protocol violation a spec-conformant client (the `ws` tests
+ * below) rejects outright — so the fixtures unmask and answer with their own
+ * unmasked frame, like HMR servers do.
+ */
+function maskedClientFramePayload(frame: Buffer): Buffer | null {
+	if (frame.length < 6) {
+		return null;
+	}
+	const first = frame[0] ?? 0;
+	const second = frame[1] ?? 0;
+	if ((first & 0x80) === 0 || (first & 0x0f) !== 0x1 || (second & 0x80) === 0) {
+		return null; // only masked, unfragmented, short text frames in these fixtures
+	}
+	const length = second & 0x7f;
+	if (frame.length < 6 + length || length > 125) {
+		return null;
+	}
+	const key = frame.subarray(2, 6);
+	const payload = Buffer.from(frame.subarray(6, 6 + length));
+	for (let i = 0; i < payload.length; i += 1) {
+		payload[i] = (payload[i] ?? 0) ^ (key[i % 4] ?? 0);
+	}
+	return payload;
+}
+
+/** Rewrites the socket handler shared by the two upstream fixtures. */
+function echoAsServerSocket(socket: Duplex): void {
+	socket.on("data", (chunk) => {
+		const payload = maskedClientFramePayload(Buffer.from(chunk));
+		if (payload !== null) {
+			socket.write(unmaskedTextFrame(payload.toString("utf8")));
+		}
+	});
+}
+
 interface EchoUpstream {
 	port: number;
 	close: () => Promise<void>;
@@ -559,36 +678,69 @@ interface EchoUpstream {
 
 async function startEchoWsUpstream(): Promise<EchoUpstream> {
 	const server = createServer();
-	const openSockets = new Set<import("node:stream").Duplex>();
+	const openSockets = new Set<Duplex>();
 	server.on("upgrade", (request, socket) => {
 		openSockets.add(socket);
-		socket.on("close", () => openSockets.delete(socket));
+		saveClose(openSockets, socket);
 		const key = (request.headers["sec-websocket-key"] as string | undefined) ?? "";
 		socket.write(
 			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`,
 		);
-		// Echo whatever the client frames back, byte-for-byte: the gateway pipes raw
-		// bytes, so a frame that arrives proves the tunnel both ways.
-		socket.on("data", (chunk) => {
-			socket.write(chunk);
-		});
+		// Echo whatever the client frames back (unmasked, as a server must): the
+		// gateway pipes raw bytes, so a frame that arrives proves the tunnel both ways.
+		echoAsServerSocket(socket);
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const port = (server.address() as AddressInfo).port;
-	return {
-		port,
-		close: () =>
-			new Promise<void>((resolve) => {
-				// Upgraded sockets are not tracked by server.close(), and the gateway
-				// may still hold the tunnel open when a test fails early: destroy them
-				// so the hook never waits on a half-dead conversation.
-				for (const socket of Array.from(openSockets)) {
-					socket.destroy();
-				}
-				server.closeAllConnections?.();
-				server.close(() => resolve());
-			}),
-	};
+	return { port, close: closeWsUpstream(server, openSockets) };
+}
+
+/**
+ * Like the echo upstream, but the first frame is written *with* the 101 in one
+ * socket write — the way Vite's HMR `connected` message actually arrives. The
+ * gateway receives those bytes as `upstreamHead` (they are already off the
+ * upstream socket when the upgrade callback fires); dropping them here is
+ * deterministic, not a race, so this is the fixture that proves the replay.
+ */
+async function startEarlyFrameWsUpstream(earlyText: string): Promise<EchoUpstream> {
+	const server = createServer();
+	const openSockets = new Set<Duplex>();
+	server.on("upgrade", (request, socket) => {
+		openSockets.add(socket);
+		saveClose(openSockets, socket);
+		const key = (request.headers["sec-websocket-key"] as string | undefined) ?? "";
+		socket.write(
+			Buffer.concat([
+				Buffer.from(
+					`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`,
+					"latin1",
+				),
+				unmaskedTextFrame(earlyText),
+			]),
+		);
+		echoAsServerSocket(socket);
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const port = (server.address() as AddressInfo).port;
+	return { port, close: closeWsUpstream(server, openSockets) };
+}
+
+function saveClose(sockets: Set<Duplex>, socket: Duplex): void {
+	socket.on("close", () => sockets.delete(socket));
+}
+
+function closeWsUpstream(server: ReturnType<typeof createServer>, openSockets: Set<Duplex>): () => Promise<void> {
+	return () =>
+		new Promise<void>((resolve) => {
+			// Upgraded sockets are not tracked by server.close(), and the gateway
+			// may still hold the tunnel open when a test fails early: destroy them
+			// so the hook never waits on a half-dead conversation.
+			for (const socket of Array.from(openSockets)) {
+				socket.destroy();
+			}
+			server.closeAllConnections?.();
+			server.close(() => resolve());
+		});
 }
 
 describe("preview gateway WebSocket upgrades (live TLS listener)", () => {
@@ -627,6 +779,88 @@ describe("preview gateway WebSocket upgrades (live TLS listener)", () => {
 		attempt.socket.destroy();
 	});
 
+	it("refuses an upgrade whose Origin is a sibling preview, even with this preview's valid session", async () => {
+		// SameSite=Lax does not apply to WebSocket handshakes and board/previews are
+		// same-site siblings, so preview B's page gets A's session cookie attached to
+		// `new WebSocket("wss://a...")` by the browser. The gateway's own origin check
+		// — not the dev server behind it — is what refuses this.
+		const cookie = await issueSession(wsHost, "gen-ws");
+		const foreign = await rawUpgradeAttempt({
+			port: gateway.port,
+			ca: gateway.ca,
+			hostname: wsHost,
+			cookie,
+			origin: "https://sibling.preview.test",
+		});
+		expect(foreign.head).toContain("403");
+		// The browser's own-origin handshake (Origin equals this preview's origin,
+		// port included) keeps working…
+		const own = await rawUpgradeAttempt({
+			port: gateway.port,
+			ca: gateway.ca,
+			hostname: wsHost,
+			cookie,
+			origin: `https://${wsHost}:${gateway.port}`,
+		});
+		expect(own.head).toContain("101");
+		own.socket.destroy();
+		// …and so does the Origin-less CLI-style client (browsers always send an
+		// Origin, so its absence identifies a non-browser client, not an attack).
+		const headless = await rawUpgradeAttempt({ port: gateway.port, ca: gateway.ca, hostname: wsHost, cookie });
+		expect(headless.head).toContain("101");
+		headless.socket.destroy();
+	});
+
+	it("answers a real WebSocket client with the headers the spec requires and replays the upstream's early frame", async () => {
+		// The raw-socket tests above cannot see either half of this defect: a real
+		// client (browser or `ws`) rejects a 101 without `Upgrade`/`Connection`, and
+		// the frame Vite writes with its 101 arrives as `upstreamHead`, bytes already
+		// consumed from the upstream socket — without an explicit replay they are lost.
+		const earlyServer = await startEarlyFrameWsUpstream("early");
+		const url = await reserveGeneration({
+			workspaceId: "ws-early",
+			taskId: "task-early",
+			generationId: "gen-early",
+			upstreamPort: earlyServer.port,
+		});
+		const earlyHost = new URL(url).hostname;
+		const cookie = await issueSession(earlyHost, "gen-early");
+		const ws = new WebSocket(`wss://${earlyHost}:${gateway.port}/?token=xyz`, {
+			headers: { cookie },
+			// `earlyHost` has no DNS record (neither does a real wildcard without a
+			// resolver): dial the listener directly while keeping SNI and full
+			// verification against the pinned fixture CA.
+			createConnection: () =>
+				tlsConnect({ host: "127.0.0.1", port: gateway.port, servername: earlyHost, ca: gateway.ca }),
+		});
+		const messages: string[] = [];
+		ws.on("open", () => {
+			ws.send("ping");
+		});
+		const conversation = new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("the real client received no messages")), 4000);
+			ws.on("message", (data) => {
+				messages.push(String(data));
+				if (messages.length >= 2) {
+					clearTimeout(timer);
+					resolve();
+				}
+			});
+			ws.on("error", (error) => {
+				clearTimeout(timer);
+				reject(error);
+			});
+		});
+		try {
+			await conversation;
+			expect(messages[0]).toBe("early"); // the upstreamHead replay, not a swallowed frame
+			expect(messages[1]).toBe("ping"); // the echo, through a spec-conformant tunnel
+			ws.close();
+		} finally {
+			await earlyServer.close();
+		}
+	});
+
 	it("tunnels a framed conversation both ways with a valid session, and closes it on retire", async () => {
 		const cookie = await issueSession(wsHost, "gen-ws");
 		const attempt = await rawUpgradeAttempt({ port: gateway.port, ca: gateway.ca, hostname: wsHost, cookie });
@@ -634,8 +868,11 @@ describe("preview gateway WebSocket upgrades (live TLS listener)", () => {
 		// The accept value is base64: compare it case-sensitively on its own.
 		const acceptMatch = /sec-websocket-accept: (\S+)/i.exec(attempt.head);
 		expect(acceptMatch?.[1]).toBe(acceptFor("dGhlIHNhbXBsZSBub25jZQ=="));
-		// Unmasked text frame "ping" (0x81 0x04) — the mini echo server sends it back.
-		const frame = Buffer.from([0x81, 0x04, 0x70, 0x69, 0x6e, 0x67]);
+		// A masked text frame "ping" per RFC 6455 — client-to-server frames must be
+		// masked, and the fixture answers with an unmasked server frame, so the byte
+		// comparison below proves the tunnel passed both directions unmodified.
+		const frame = Buffer.from([0x81, 0x84, 0x12, 0x34, 0x56, 0x78, 0x62, 0x5d, 0x38, 0x1f]);
+		const expected = Buffer.from([0x81, 0x04, 0x70, 0x69, 0x6e, 0x67]);
 		const echoed = await new Promise<Buffer>((resolve, reject) => {
 			const timer = setTimeout(() => reject(new Error("no echo from the tunnel")), 3000);
 			attempt.socket.once("data", (chunk) => {
@@ -644,7 +881,7 @@ describe("preview gateway WebSocket upgrades (live TLS listener)", () => {
 			});
 			attempt.socket.write(frame);
 		});
-		expect(Array.from(echoed.subarray(0, 6))).toEqual(Array.from(frame));
+		expect(Array.from(echoed)).toEqual(Array.from(expected));
 		// "Revoke ... close upgrades": retiring the generation destroys the very
 		// socket this tunnel runs on, so a stopped dev server stops streaming.
 		const closed = new Promise<void>((resolve) => attempt.socket.once("close", () => resolve()));
