@@ -1182,7 +1182,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		// ── Passcode gate for WebSocket upgrades (remote mode only) ──────────
 		const passcodeActive = isRemoteMode && isPasscodeEnabled();
-		if (passcodeActive && !isRuntimeRequestAuthenticated(request)) {
+		if (passcodeActive && !isRuntimeRequestAuthenticated(request, tlsConfig !== null)) {
 			socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
 			socket.destroy();
 			return;
@@ -1200,7 +1200,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		validateUpgradeSession:
 			isRemoteMode && isPasscodeEnabled()
 				? (cookieHeader) => {
-						const token = extractSessionTokenFromCookie(cookieHeader);
+						const token = extractSessionTokenFromCookie(cookieHeader, tlsConfig !== null);
 						return token !== null && validateSession(token);
 					}
 				: undefined,

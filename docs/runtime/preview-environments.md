@@ -444,9 +444,16 @@ exact origins are:
 - Upgrades (`/api/runtime/ws`, terminal I/O) keep the same exact-origin rule, which
   is what refuses a preview attempting to upgrade a Kanban socket; browsers always
   send `Origin` on a WebSocket handshake.
-- Over HTTPS the board session cookie is issued as `__Host-kanban_session`, which a
-  sibling preview domain cannot set or overwrite, and a request carrying two
-  different session values (cookie tossing) is treated as unauthenticated rather
+- Over HTTPS the board session cookie is issued as `__Host-kanban_session`, which
+  a sibling preview domain cannot set or overwrite — and over TLS it is the only
+  session name the board *reads*. A sibling's JavaScript can still append a plain
+  `kanban_session` for the parent domain client-side (`document.cookie =
+  "kanban_session=x; Domain=<parent>"`, no response header involved, so the
+  gateway's `Set-Cookie` `Domain`-stripping cannot intercept it); trusting that
+  stray name would let any preview page 401-lock the operator out. A TLS upgrade
+  costs one re-login, and the login response also expires the stale unprefixed
+  cookie. Over plain HTTP both historical names are read and a request carrying
+  two different values (cookie tossing) is answered as unauthenticated rather
   than picking a winner. See `extractSessionTokenFromCookie`.
 - On the preview side, any *state-changing* request whose `Origin` is not that
   preview's own exact origin is refused even with a valid session — the case a

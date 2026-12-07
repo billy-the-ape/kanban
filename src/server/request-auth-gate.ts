@@ -23,6 +23,7 @@ import {
 	isPasscodeEnabled,
 	issueSession,
 	recordFailedAttempt,
+	SESSION_COOKIE_NAME,
 	sessionCookieNameFor,
 	validateInternalToken,
 	validatePasscode,
@@ -34,10 +35,12 @@ import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 /**
  * Whether an incoming request carries valid runtime credentials: a valid
  * `kanban_session` cookie (browser flow) or the internal CLI bearer token.
+ * Pass `isTls` so the cookie read trusts only the `__Host-`-prefixed session
+ * cookie on HTTPS requests (see `extractSessionTokenFromCookie`).
  */
-export function isRuntimeRequestAuthenticated(request: Pick<IncomingMessage, "headers">): boolean {
+export function isRuntimeRequestAuthenticated(request: Pick<IncomingMessage, "headers">, isTls = false): boolean {
 	// Check session cookie (browser flow) first, then internal bearer token (CLI flow).
-	const sessionToken = extractSessionTokenFromCookie(request.headers.cookie);
+	const sessionToken = extractSessionTokenFromCookie(request.headers.cookie, isTls);
 	const sessionAuth = sessionToken !== null && validateSession(sessionToken);
 	if (sessionAuth) {
 		return true;
@@ -96,7 +99,7 @@ export async function handleRuntimeHttpAuthGate(
 	const passcodeActive = options.isRemoteMode && isPasscodeEnabled();
 	if (pathname === "/api/passcode/status") {
 		if (passcodeActive) {
-			const token = extractSessionTokenFromCookie(request.headers.cookie);
+			const token = extractSessionTokenFromCookie(request.headers.cookie, options.isTls);
 			const authenticated = token !== null && validateSession(token);
 			response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
 			response.end(JSON.stringify({ required: true, authenticated }));
@@ -163,15 +166,29 @@ export async function handleRuntimeHttpAuthGate(
 			`Max-Age=${24 * 60 * 60}`,
 			...(options.isTls ? ["Secure"] : []),
 		].join("; ");
+		// Login also *expires* the unprefixed cookie over TLS. Pre-upgrade TLS
+		// deployments issued a Secure 24h `kanban_session`; a stale leftover would
+		// sit in the jar next to the new prefixed value, and since TLS trusts only
+		// the prefixed name it would be harmless to authentication — but it would
+		// also live until its own expiry, and any same-site script that can append
+		// cookie names could keep the jar looking messy. Expiring it at login leaves
+		// nothing ambiguous behind (name+Path+/+host-only matches what was issued
+		// before this change; Domain was never set).
+		const setCookie = options.isTls
+			? [
+					cookieFlags,
+					`${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict; Secure`,
+				]
+			: cookieFlags;
 		response.writeHead(200, {
 			"Content-Type": "application/json; charset=utf-8",
 			"Cache-Control": "no-store",
-			"Set-Cookie": cookieFlags,
+			"Set-Cookie": setCookie,
 		});
 		response.end(JSON.stringify({ ok: true }));
 		return { handled: true };
 	}
-	if (passcodeActive && !isRuntimeRequestAuthenticated(request)) {
+	if (passcodeActive && !isRuntimeRequestAuthenticated(request, options.isTls)) {
 		// Static assets (JS, CSS, images, fonts, icons, manifest) are served
 		// freely even when unauthenticated. They contain no user data and are
 		// required for the React app to boot and render the passcode gate.

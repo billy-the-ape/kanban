@@ -47,7 +47,7 @@ export function buildPreviewSessionCookie(token: string, isTls: boolean): string
 	return attributes.join("; ");
 }
 
-/** Cookie names the gateway owns, in precedence order. */
+/** The gateway session token from a Cookie header (prefixed name preferred), or null. */
 export function readPreviewSessionCookie(cookieHeader: string | undefined): string | null {
 	if (!cookieHeader) {
 		return null;
