@@ -11,6 +11,25 @@ import {
 
 const TARGET: PrPublicationTarget = { host: "github.com", repository: "octo/repo", number: 42 };
 
+describe("publications following a shell heredoc", () => {
+	it("detects the actual write after markdown containing shell-like text and unmatched quotes", () => {
+		const commands = [
+			"cat > /tmp/feedback.md <<'BODY'\nI've fixed it.\ngh pr comment 99 -b example\nBODY\n" +
+				"gh api -X POST repos/octo/repo/pulls/42/comments -F body=@/tmp/feedback.md -F in_reply_to=7",
+		];
+		const observation = analyzePrPublication({
+			toolName: "bash",
+			commands,
+			phase: "finished",
+			output: '{"id":81,"in_reply_to_id":7}\nURL: https://github.com/octo/repo/pull/42#discussion_r81',
+			error: null,
+			linkedPullRequests: [TARGET],
+		});
+		expect(observation.identities).toEqual([{ kind: "inline", id: 81 }]);
+		expect(observation.evidence).toMatchObject({ replyToId: 7, bodyDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+	});
+});
+
 describe("filtered REST publication responses", () => {
 	const command = "gh api repos/octo/repo/issues/42/comments --input body.json --jq '{id, url}'";
 	const response = { id: 77, url: "https://api.github.com/repos/octo/repo/issues/comments/77" };

@@ -13,6 +13,7 @@
 // preserving unrestricted terminal access. Those cases surface as an
 // explicit capture uncertainty instead of silently registering (or missing)
 // identities.
+import { createHash } from "node:crypto";
 import { tokenizeCommandFragment } from "../core/pull-request-providers/creation-command-gate";
 
 export type PrPublishedIdentityKind = "conversation" | "inline" | "review";
@@ -62,9 +63,15 @@ export interface PrPublicationOperation {
 /** A detected write, including edits that never surface as publications. */
 type RawPublicationOperation = PrPublicationOperation & { edit: boolean };
 
+interface PublicationEvidence {
+	bodyDigest: string;
+	replyToId: number | null;
+}
+
 export type PrPublicationStatus = "none" | "pending" | "published" | "failed" | "uncertain";
 
 export interface PrPublicationObservation {
+	evidence?: PublicationEvidence;
 	/**
 	 * none: no recognized write operation; pending: recognized write before
 	 * execution (started phase, output not yet available); published:
@@ -294,7 +301,10 @@ export function isEditOnlyPublicationActivity(commands: string[]): boolean {
 	return operations.length > 0 && operations.every((operation) => operation.edit);
 }
 
-function detectPublicationOperationsInternal(commands: string[]): RawPublicationOperation[] {
+function detectPublicationOperationsInternal(
+	commands: string[],
+	onPublication?: (operation: RawPublicationOperation, evidence: PublicationEvidence | undefined) => void,
+): RawPublicationOperation[] {
 	const operations: RawPublicationOperation[] = [];
 	const seen = new Set<string>();
 	const push = (operation: RawPublicationOperation): void => {
@@ -305,28 +315,36 @@ function detectPublicationOperationsInternal(commands: string[]): RawPublication
 		seen.add(shape);
 		operations.push(operation);
 	};
-	const visit = (fragment: string, depth: number): void => {
+	const visit = (fragment: string, depth: number, literalFile?: LiteralBodyFile): void => {
 		// Backslash-newline continuations join physical lines into one command.
 		const fragmentTokens = tokenizeCommandFragment(fragment.replace(LINE_CONTINUATION_PATTERN, " "));
 		// `bash -c '<script>'` (possibly itself wrapped): detect inside the
 		// inline script rather than silently ignoring it.
 		const script = depth < MAX_SHELL_WRAP_DEPTH ? shellInlineScript(fragmentTokens) : null;
 		if (script !== null) {
-			for (const inner of splitShellFragments(script)) {
-				visit(inner, depth + 1);
-			}
+			visitScript(script, depth + 1);
 			return;
 		}
 		const tokens = ghInvocation(fragmentTokens);
 		if (tokens !== null) {
-			detectGhOperation(tokens, fragment, push);
+			detectGhOperation(tokens, fragment, (operation) => {
+				push(operation);
+				if (!operation.edit && onPublication) {
+					onPublication(operation, publicationEvidence(operation, tokens, literalFile));
+				}
+			});
 		}
 	};
-	for (const command of commands) {
-		for (const fragment of splitShellFragments(command)) {
-			visit(fragment, 0);
+	const visitScript = (script: string, depth: number): void => {
+		let literalFile: LiteralBodyFile | undefined;
+		for (const fragment of splitShellFragments(script, (file) => {
+			literalFile = file;
+		})) {
+			visit(fragment, depth, literalFile);
+			literalFile = undefined;
 		}
-	}
+	};
+	for (const command of commands) visitScript(command, 0);
 	return operations;
 }
 
@@ -339,8 +357,13 @@ const LINE_CONTINUATION_PATTERN = /\\\r?\n/g;
  * query or body) stays one fragment. Fragments keep their original text so
  * they can be matched against per-fragment command results.
  */
-function splitShellFragments(command: string): string[] {
-	const fragments: string[] = [];
+interface LiteralBodyFile {
+	path: string;
+	body: string;
+}
+
+function* splitShellFragments(command: string, onLiteralFile: (file: LiteralBodyFile) => void): Generator<string> {
+	const hereDocs: Array<{ delimiter: string; stripTabs: boolean; literalFilePath?: string }> = [];
 	let start = 0;
 	let quote: "'" | '"' | null = null;
 	let index = 0;
@@ -368,6 +391,16 @@ function splitShellFragments(command: string): string[] {
 			index += 1;
 			continue;
 		}
+		if (char === "<" && next === "<" && command[index + 2] !== "<" && command[index - 1] !== "<") {
+			const header = /^<<(-?)[ \t]*(?:(['"])([\w.-]+)\2|([\w.-]+))(?=[ \t\r\n;|&]|$)/.exec(command.slice(index));
+			if (header) {
+				const prefix = command.slice(start, index).trim();
+				const literalFilePath = header[2] ? /^cat[ \t]+>[ \t]*([/\w.-]+)$/.exec(prefix)?.[1] : undefined;
+				hereDocs.push({ delimiter: header[3] ?? header[4], stripTabs: header[1] === "-", literalFilePath });
+				index += header[0].length;
+				continue;
+			}
+		}
 		let operatorLength = 0;
 		if (char === "\n" || char === ";") {
 			operatorLength = 1;
@@ -379,15 +412,83 @@ function splitShellFragments(command: string): string[] {
 			operatorLength = next === "|" ? 2 : 1;
 		}
 		if (operatorLength > 0) {
-			fragments.push(command.slice(start, index));
+			const fragment = command.slice(start, index).trim();
+			if (fragment) yield fragment;
 			index += operatorLength;
+			if ((char === "\n" || char === "\r") && hereDocs.length > 0) {
+				for (const { delimiter, stripTabs, literalFilePath } of hereDocs) {
+					const bodyStart = index;
+					while (index < command.length) {
+						const newline = command.indexOf("\n", index);
+						const lineEnd = newline === -1 ? command.length : newline;
+						const line = command.slice(index, lineEnd).replace(/\r$/, "");
+						const nextLine = Math.min(lineEnd + 1, command.length);
+						if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) {
+							if (literalFilePath && hereDocs.length === 1) {
+								const body = command.slice(bodyStart, index);
+								onLiteralFile({ path: literalFilePath, body: stripTabs ? body.replace(/^\t+/gm, "") : body });
+							}
+							index = nextLine;
+							break;
+						}
+						index = nextLine;
+					}
+				}
+				hereDocs.length = 0;
+			}
 			start = index;
 			continue;
 		}
 		index += 1;
 	}
-	fragments.push(command.slice(start));
-	return fragments.map((fragment) => fragment.trim()).filter(Boolean);
+	const tail = command.slice(start).trim();
+	if (tail) yield tail;
+}
+
+/** A digest is evidence only when the body was literal or supplied by a preceding literal heredoc. */
+function publicationEvidence(
+	operation: RawPublicationOperation,
+	tokens: string[],
+	file?: LiteralBodyFile,
+): PublicationEvidence | undefined {
+	if (operation.kind === null || operation.explicitRepository === null || operation.explicitNumber === null) return;
+	const api = operation.operation === "gh api";
+	const bodyFlag = api ? /^(?:-f|-F|--raw-field|--field)$/ : /^(?:-b|--body|-F|--body-file)$/;
+	const fields = tokens.flatMap((token, index) => (bodyFlag.test(token) ? [{ token, value: tokens[index + 1] }] : []));
+	const bodies = fields.filter(({ value }) => !api || value?.startsWith("body="));
+	if (bodies.length !== 1 || (api && tokens.some((arg) => arg === "--input" || arg.startsWith("--input=")))) return;
+
+	const { token, value } = bodies[0];
+	const bodyValue = api ? value?.slice("body=".length) : value;
+	if (bodyValue === undefined) return;
+	const readsFile = api
+		? (token === "-F" || token === "--field") && bodyValue.startsWith("@")
+		: token === "-F" || token === "--body-file";
+	let body: string;
+	if (readsFile) {
+		const path = api ? bodyValue.slice(1) : bodyValue;
+		if (file?.path !== path) return;
+		body = file.body;
+	} else {
+		// Reject substitutions and escapes rather than guessing what the shell sent.
+		if (/[$`\\]/.test(operation.fragment)) return;
+		body = bodyValue;
+	}
+	if (!body.trim()) return;
+
+	let replyToId: number | null = null;
+	if (operation.kind === "inline") {
+		const endpointParent = tokens.map((arg) => /\/comments\/(\d+)\/replies$/.exec(arg)?.[1]).find(Boolean);
+		const fieldParents = fields.flatMap(({ value }) => {
+			const match = /^in_reply_to=(\d+)$/.exec(value ?? "");
+			return match ? [match[1]] : [];
+		});
+		const parents = new Set([...(endpointParent ? [endpointParent] : []), ...fieldParents]);
+		if (parents.size !== 1) return;
+		replyToId = Number([...parents][0]);
+		if (!Number.isSafeInteger(replyToId) || replyToId <= 0) return;
+	}
+	return { bodyDigest: createHash("sha256").update(body.trim(), "utf8").digest("hex"), replyToId };
 }
 
 /**
@@ -1318,7 +1419,11 @@ export function analyzePrPublication(input: {
 	linkedPullRequests: PrPublicationTarget[];
 }): PrPublicationObservation {
 	void input.toolName; // detection is command-based, like the PRLINK-0 gate
-	const operations = detectPublicationOperations(input.commands);
+	const evidenceByWrite: Array<PublicationEvidence | undefined> = [];
+	const operations = detectPublicationOperationsInternal(input.commands, (_operation, evidence) => {
+		evidenceByWrite.push(evidence);
+	}).filter((operation) => !operation.edit);
+	const evidence = evidenceByWrite.length === 1 && operations.length === 1 ? evidenceByWrite[0] : undefined;
 	if (operations.length === 0) {
 		return {
 			status: "none",
@@ -1366,6 +1471,7 @@ export function analyzePrPublication(input: {
 	if (input.phase === "started" || (input.phase === undefined && input.output === null)) {
 		return {
 			status: "pending",
+			...(evidence ? { evidence } : {}),
 			target,
 			explicitUnlinked: false,
 			operation: primary.operation,
@@ -1382,6 +1488,7 @@ export function analyzePrPublication(input: {
 	});
 	return {
 		status: resolved.status,
+		...(evidence ? { evidence } : {}),
 		target,
 		explicitUnlinked: false,
 		operation: primary.operation,
