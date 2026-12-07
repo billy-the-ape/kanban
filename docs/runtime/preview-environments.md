@@ -389,6 +389,10 @@ or to the proxy client's CA list; do not run the runtime with warnings disabled)
    `Domain` — and `303`-redirects to the profile's entry path. The session is bound
    to that exact hostname *and* that generation id: it cannot read or mutate a
    neighbouring preview, and it dies with Stop/restart even if a cookie outlives it.
+   Reopening the preview **replaces** the browser's previous session (the redemption
+   carries its own cookie), and the per-generation session bound evicts the stalest
+   record — repeated "Open Preview" clicks can never price an operator out of the
+   bootstrap lane with a 429 after their one-time grant was already spent.
 4. Every subsequent HTTP request **and WebSocket upgrade** re-checks the session and
    asks the lifecycle whether this is still the live generation. A generation that
    stopped keeps no door: the hostname answers `403 host not allowed`.
@@ -502,7 +506,7 @@ registry, and runners record it honestly:
 | `test/runtime/preview/preview-gateway-settings.test.ts` | gateway disabled-with-reason for every missing/malformed prerequisite, wildcard-cert SAN matching, suffix/host/origin bounds |
 | `test/runtime/preview/preview-gateway-registry.test.ts` | opaque hostnames, exact-Host resolution, retire/cleanup sweeps, and that no caller-supplied upstream shape can register |
 | `test/runtime/preview/preview-gateway-grants.test.ts` | consume-before-validate single use, expiry, wrong-host redemption, access-policy drift, table bounds |
-| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics |
+| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence |
 | `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
 | `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
 

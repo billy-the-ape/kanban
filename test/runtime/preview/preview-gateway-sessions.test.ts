@@ -80,14 +80,55 @@ describe("PreviewGatewaySessions", () => {
 		expect(clock.sessions.validate(token, HOST_A, "gen-1")).toBe("expired");
 	});
 
-	it("caps the sessions one generation can hold", () => {
-		const { sessions } = clocked();
+	it("the per-generation cap evicts the stalest session instead of refusing", () => {
+		// The cap bounds memory, nothing more. Refusing at the cap turned repeated
+		// legitimate "Open Preview" clicks into an unrecoverable 429 (the bootstrap
+		// grant is consumed before the session decision), so opens must keep
+		// succeeding past the bound — and stay bounded to it.
+		const clock = clocked();
+		const sessions = clock.sessions;
+		const tokens: string[] = [];
 		for (let index = 0; index < 16; index += 1) {
-			expect(sessions.issue(HOST_A, "gen-1")).toBeTypeOf("string");
+			tokens.push(sessions.issue(HOST_A, "gen-1"));
+			clock.advance(1000); // distinct lastUsedAt so eviction order is deterministic
 		}
-		expect(sessions.issue(HOST_A, "gen-1")).toBeNull();
-		// Another generation still has room (this cannot degrade to "always full").
+		const seventeenth = sessions.issue(HOST_A, "gen-1");
+		expect(seventeenth).toBeTypeOf("string");
+		expect(sessions.size).toBe(16); // bounded, but never a refusal
+		// The evicted one is the *stalest*, and no longer validates; the newest does.
+		expect(sessions.validate(tokens[0], HOST_A, "gen-1")).toBe("unknown");
+		expect(sessions.validate(tokens[1], HOST_A, "gen-1")).toBe("ok");
+		expect(sessions.validate(seventeenth, HOST_A, "gen-1")).toBe("ok");
+		// Another generation is untouched by this generation's eviction.
+		expect(sessions.validate(tokens[15], HOST_A, "gen-1")).toBe("ok");
 		expect(sessions.issue(HOST_B, "gen-2")).toBeTypeOf("string");
+	});
+
+	it("a reopen replaces the browser's own session instead of stacking an orphan", () => {
+		// Every "Open Preview" redeems its own grant and the browser overwrites its
+		// single cookie — the superseded record can never be presented again, so it
+		// must not age out toward the cap. Reopens converge to one record per tab.
+		const { sessions } = clocked();
+		let browserCookie: string | null = null;
+		for (let index = 0; index < 10; index += 1) {
+			// Each open carries the browser's *current* cookie — the one its jar
+			// holds — and replaces it.
+			const next = sessions.issue(HOST_A, "gen-1", browserCookie);
+			if (browserCookie !== null) {
+				expect(sessions.validate(browserCookie, HOST_A, "gen-1")).toBe("unknown");
+			}
+			expect(sessions.validate(next, HOST_A, "gen-1")).toBe("ok");
+			expect(sessions.size).toBe(1);
+			browserCookie = next;
+		}
+		// A supersede token from another host or generation is just ignored — the
+		// bootstrap already proved the cookie belongs to this host+generation, and
+		// dropping someone else's live session would be the worse bug.
+		const other = sessions.issue(HOST_B, "gen-2");
+		expect(sessions.size).toBe(2);
+		sessions.issue(HOST_A, "gen-1", other);
+		expect(sessions.validate(other, HOST_B, "gen-2")).toBe("ok");
+		expect(sessions.size).toBe(3);
 	});
 
 	it("revoking a generation invalidates its sessions and closes its live upgrades", () => {

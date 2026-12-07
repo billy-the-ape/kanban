@@ -406,12 +406,16 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 		const destination = normalizePurposePath(
 			isSafeInternalRedirectPath(redeemed.purposePath) ? redeemed.purposePath : "/",
 		);
-		const token = this.sessions.issue(target.hostname, target.generationId);
-		if (token === null) {
-			response.writeHead(429, { ...noStore, "Content-Type": "text/plain; charset=utf-8" });
-			response.end("kanban preview gateway: too many sessions for this preview; close some tabs and retry.\n");
-			return;
-		}
+		// Reopening the preview replaces *this browser's* session rather than
+		// stacking a record the browser has already orphaned (it keeps exactly one
+		// cookie, and the grant was consumed to get here — refusing at a cap would
+		// be an unrecoverable 429). `issue` evicts the generation's stalest session
+		// if it is at the bound, so repeated opens can never lock the operator out.
+		const token = this.sessions.issue(
+			target.hostname,
+			target.generationId,
+			readPreviewSessionCookie(headerValue(request.headers.cookie)),
+		);
 		response.writeHead(303, {
 			...noStore,
 			Location: destination,

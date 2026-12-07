@@ -30,6 +30,7 @@ import {
 	stripCookieNames,
 	upstreamOriginFor,
 } from "../../../src/preview/preview-gateway-proxy";
+import { MAX_SESSIONS_PER_GENERATION } from "../../../src/preview/preview-gateway-sessions";
 import {
 	gatewayRequest,
 	type RecordingUpstream,
@@ -595,6 +596,58 @@ describe("preview gateway proxy (live TLS listener)", () => {
 		} finally {
 			await cookieUpstream.close();
 		}
+	});
+
+	it("a repeating operator is never locked out of the bootstrap lane: the cap evicts, never 429s", async () => {
+		// The defect this closes: every "Open Preview" redeems its own one-time
+		// grant, the browser keeps exactly one cookie (each prior record orphaned),
+		// and the grant was consumed before any session decision — so a cap that
+		// *refused* turned 17 ordinary opens into an unrecoverable 429.
+		const bootstrapOnce = async (cookie?: string) => {
+			const access = await gateway.service.requestAccess({
+				workspaceId: "ws-1",
+				taskId: "task-1",
+				policy: "local-bypass",
+			});
+			if (!access.ok || access.grant === null) {
+				throw new Error(`access refused: ${access.reason ?? "unknown"}`);
+			}
+			const response = await gatewayRequest({
+				port: gateway.port,
+				ca: gateway.ca,
+				hostname,
+				path: "/__kanban/bootstrap",
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded", ...(cookie ? { cookie } : {}) },
+				body: `grant=${access.grant}`,
+			});
+			const setCookie = response.headers["set-cookie"];
+			const raw = Array.isArray(setCookie) ? (setCookie[0] ?? "") : (setCookie ?? "");
+			return {
+				status: response.status,
+				session: /__Host-kanban_preview_session=([^;]+)/.exec(raw)?.[1] ?? null,
+			};
+		};
+		// One browser reopening the preview twenty times: the cookie replaces, the
+		// records converge to a single row — no orphan pile-up toward the cap.
+		let cookie: string | undefined;
+		for (let index = 0; index < 20; index += 1) {
+			const opened = await bootstrapOnce(cookie);
+			expect(opened.status).toBe(303);
+			expect(opened.session).not.toBeNull();
+			cookie = `${PREVIEW_GATEWAY_SESSION_COOKIE}=${opened.session}`;
+		}
+		expect(gateway.service.sessions.size).toBe(1);
+		// Cookie-less bootstraps past the cap (stale cookies ignored, many clients):
+		// still bounded state, still never a refusal, and the newest session works.
+		let lastSession: string | null = null;
+		for (let index = 0; index < MAX_SESSIONS_PER_GENERATION + 2; index += 1) {
+			const opened = await bootstrapOnce();
+			expect(opened.status).toBe(303);
+			lastSession = opened.session;
+		}
+		expect(gateway.service.sessions.size).toBeLessThanOrEqual(MAX_SESSIONS_PER_GENERATION);
+		expect(gateway.service.sessions.validate(lastSession, hostname, "gen-live")).toBe("ok");
 	});
 
 	it("answers a retired generation with a refusal, and refuses again after (the host is gone)", async () => {

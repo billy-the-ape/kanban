@@ -19,7 +19,7 @@ import { PREVIEW_GATEWAY_OWNED_COOKIE_NAMES, PREVIEW_GATEWAY_SESSION_COOKIE } fr
 export const PREVIEW_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 /** An untouched session expires early: nobody should be able to sit and wait on one. */
 export const PREVIEW_SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
-/** Bound the sessions per generation so a reload loop cannot grow state forever. */
+/** Bound the sessions per generation so a reload loop cannot grow state forever — by *evicting* the stalest, never by refusing an operator at the cap. */
 export const MAX_SESSIONS_PER_GENERATION = 16;
 /** Bound the concurrent upgraded connections per generation. */
 export const MAX_LIVE_UPGRADES_PER_GENERATION = 4;
@@ -92,11 +92,37 @@ export class PreviewGatewaySessions {
 		return this.byToken.size;
 	}
 
-	issue(hostname: string, generationId: string): string | null {
-		// Bound the table first, so a refused issue (over the cap) never adds state.
+	/**
+	 * Mint a session. Always succeeds: the per-generation cap bounds memory by
+	 * evicting that generation's *stalest* record, never by turning legitimate
+	 * repeated "Open Preview" use into a refusal. Refusing at the cap was a hard
+	 * lockout: each "Open Preview" redeems its own one-time grant, the browser
+	 * keeps exactly one cookie (so every superseded record is already orphaned),
+	 * and the bootstrap grant is consumed before any session decision — a 429
+	 * there could not be retried around until the orphans aged out.
+	 *
+	 * `supersedeToken` — the session cookie the redeeming request already carries
+	 * — reaps the record *this* browser is about to orphan: when it validates for
+	 * the same hostname and generation, its record is dropped before the new one
+	 * is added, so reopens converge instead of stacking toward the cap.
+	 */
+	issue(hostname: string, generationId: string, supersedeToken?: string | null): string {
+		if (typeof supersedeToken === "string" && supersedeToken.length > 0) {
+			const existing = this.byToken.get(supersedeToken);
+			if (existing && existing.hostname === hostname && existing.generationId === generationId) {
+				this.byToken.delete(supersedeToken);
+			}
+		}
 		this.sweep();
-		if (this.countForGeneration(generationId) >= this.maxPerGeneration) {
-			return null;
+		while (this.countForGeneration(generationId) >= this.maxPerGeneration) {
+			const stalest = this.oldestForGeneration(generationId);
+			if (stalest === null) {
+				break; // cannot happen (count > 0 implies a candidate), defensive only
+			}
+			// An evicted session's *live sockets* are unaffected until they close
+			// or the generation retires — eviction removes only the credential, so
+			// an open tab keeps streaming while a stale cookie is no longer trusted.
+			this.byToken.delete(stalest);
 		}
 		const token = randomBytes(32).toString("hex");
 		this.byToken.set(token, {
@@ -146,6 +172,19 @@ export class PreviewGatewaySessions {
 			}
 		}
 		return count;
+	}
+
+	/** The generation's session least recently used — the eviction candidate. */
+	private oldestForGeneration(generationId: string): string | null {
+		let oldestToken: string | null = null;
+		let oldestUsed = Number.POSITIVE_INFINITY;
+		for (const [token, record] of this.byToken) {
+			if (record.generationId === generationId && record.lastUsedAt < oldestUsed) {
+				oldestToken = token;
+				oldestUsed = record.lastUsedAt;
+			}
+		}
+		return oldestToken;
 	}
 
 	revokeByGeneration(generationId: string): number {
