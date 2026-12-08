@@ -223,6 +223,7 @@ describe("useHomeSidebarAgentPanel new session action", () => {
 		reloadTaskChatSessionMutateMock.mockReset();
 		clearTaskChatSessionMutateMock.mockReset();
 		clearTaskChatSessionMutateMock.mockResolvedValue({ ok: true, summary: null });
+		stopTaskSessionMutateMock.mockResolvedValue({ ok: true, summary: null });
 		startTaskSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
 			ok: true,
 			summary: { ...createSummary("running", Date.now()), taskId, agentId: "codex" as const },

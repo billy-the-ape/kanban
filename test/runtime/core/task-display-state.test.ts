@@ -13,6 +13,7 @@ import {
 	countTasksByDisplayState,
 	createEmptyTaskCounts,
 	describePromptBlockedSession,
+	hasLiveTaskSession,
 	isPlaceholderSessionSummary,
 	mergeSessionSummaries,
 	pickNewerSessionSummary,
@@ -428,5 +429,22 @@ describe("describePromptBlockedSession", () => {
 		);
 		expect(hint).toContain("Pi is not running");
 		expect(hint).toContain("Start the run again");
+	});
+});
+
+describe("hasLiveTaskSession", () => {
+	it("treats the states that keep a process behind them as live", () => {
+		expect(hasLiveTaskSession(createSummary({ state: "running", pid: 12 }))).toBe(true);
+		// A CLI parked at its own prompt is still a process, which is why a review
+		// wait is not an ended session: the terminal runtime refuses to replace it.
+		expect(hasLiveTaskSession(createSummary({ state: "awaiting_review", pid: 12 }))).toBe(true);
+	});
+
+	it("reports nothing live once a run has ended or before it was started", () => {
+		expect(hasLiveTaskSession(createSummary({ state: "idle", pid: null }))).toBe(false);
+		expect(hasLiveTaskSession(createSummary({ state: "interrupted", pid: null }))).toBe(false);
+		expect(hasLiveTaskSession(createSummary({ state: "failed", pid: null }))).toBe(false);
+		expect(hasLiveTaskSession(null)).toBe(false);
+		expect(hasLiveTaskSession(undefined)).toBe(false);
 	});
 });

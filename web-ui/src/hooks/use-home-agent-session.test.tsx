@@ -44,9 +44,15 @@ interface HookSnapshot {
 	taskId: string | null;
 	isResetting: boolean;
 	resetSession: () => Promise<void>;
+	/** Stands in for the runtime state stream delivering a newer summary. */
+	upsertSummary: (summary: RuntimeTaskSessionSummary) => void;
 }
 
-function createSummary(taskId: string, agentId: RuntimeTaskSessionSummary["agentId"]): RuntimeTaskSessionSummary {
+function createSummary(
+	taskId: string,
+	agentId: RuntimeTaskSessionSummary["agentId"],
+	overrides: Partial<RuntimeTaskSessionSummary> = {},
+): RuntimeTaskSessionSummary {
 	return {
 		taskId,
 		state: "running",
@@ -62,6 +68,7 @@ function createSummary(taskId: string, agentId: RuntimeTaskSessionSummary["agent
 		latestHookActivity: null,
 		latestTurnCheckpoint: null,
 		previousTurnCheckpoint: null,
+		...overrides,
 	};
 }
 
@@ -231,8 +238,17 @@ function HookHarness({
 			taskId: result.taskId,
 			isResetting: result.isResetting,
 			resetSession: result.resetSession,
+			upsertSummary: upsertSessionSummary,
 		});
-	}, [onSnapshot, result.isResetting, result.panelMode, result.resetSession, result.taskId, sessionSummaries]);
+	}, [
+		onSnapshot,
+		result.isResetting,
+		result.panelMode,
+		result.resetSession,
+		result.taskId,
+		sessionSummaries,
+		upsertSessionSummary,
+	]);
 
 	return null;
 }
@@ -250,6 +266,12 @@ describe("useHomeAgentSession", () => {
 		clearTaskChatSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
 			ok: true,
 			summary: createSummary(taskId, "cline"),
+		}));
+		// The runtime's stop only signals the process, so it answers with the still
+		// live summary; exit is recorded later by the PTY handler.
+		stopTaskSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
+			ok: true,
+			summary: createSummary(taskId, "codex"),
 		}));
 		startTaskSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
 			ok: true,
@@ -975,7 +997,7 @@ describe("useHomeAgentSession", () => {
 		});
 	});
 
-	it("restarts the home terminal session in place when a new session is requested", async () => {
+	it("waits for the stopped terminal process to exit before relaunching the same home session", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 
 		await act(async () => {
@@ -1006,6 +1028,21 @@ describe("useHomeAgentSession", () => {
 			taskId: homeTaskId,
 		});
 		expect(clearTaskChatSessionMutateMock).not.toHaveBeenCalled();
+		// `stopTaskSession` only signals the process, so the recorded state is still
+		// live and the runtime would answer a start with the old summary instead of
+		// spawning. Relaunching now would leave the panel dead until a reload.
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(1);
+		expect(requireSnapshot(latestSnapshot).isResetting).toBe(false);
+
+		// The PTY exit summary releases the armed relaunch, on the same task id.
+		await act(async () => {
+			requireSnapshot(latestSnapshot).upsertSummary(
+				createSummary(homeTaskId, "codex", { state: "idle", pid: null }),
+			);
+			await createFlushPromises();
+			await createFlushPromises();
+		});
+
 		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
 		expect(startTaskSessionMutateMock).toHaveBeenLastCalledWith(
 			expect.objectContaining({
@@ -1014,15 +1051,77 @@ describe("useHomeAgentSession", () => {
 				baseRef: "main",
 			}),
 		);
-		// The synthetic id is reused on purpose: a fresh one could never be
-		// reconnected to after a page refresh, and nothing tracks the old session.
 		const restartedSnapshot = requireSnapshot(latestSnapshot);
 		expect(restartedSnapshot.taskId).toBe(homeTaskId);
-		expect(restartedSnapshot.isResetting).toBe(false);
+	});
+
+	it("relaunches a terminal home session at once when the runtime stopped no process", async () => {
+		stopTaskSessionMutateMock.mockResolvedValue({ ok: true, summary: null });
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createRuntimeConfig()}
+					currentProjectId="workspace-1"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const homeTaskId = requireTaskId(requireSnapshot(latestSnapshot).taskId);
+
+		await act(async () => {
+			await requireSnapshot(latestSnapshot).resetSession();
+			await createFlushPromises();
+			await createFlushPromises();
+		});
+
+		// Nothing was live (a hydrated record or an already-exited CLI has no process
+		// to wait for), so the reset must not stall waiting for an exit summary.
+		expect(stopTaskSessionMutateMock).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			taskId: homeTaskId,
+		});
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("reports a terminal reset the runtime refused to stop", async () => {
+		stopTaskSessionMutateMock.mockResolvedValue({ ok: false, summary: null, error: "Could not stop the session." });
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createRuntimeConfig()}
+					currentProjectId="workspace-1"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		await act(async () => {
+			await requireSnapshot(latestSnapshot).resetSession();
+			await createFlushPromises();
+		});
+
+		// A process the runtime could not stop is still live, so relaunching would be
+		// refused. Say so instead of leaving the panel silently unchanged.
+		expect(notifyErrorMock).toHaveBeenCalledWith("Could not stop the session.");
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(1);
+		expect(requireSnapshot(latestSnapshot).isResetting).toBe(false);
 	});
 
 	it("waits for an in-flight terminal launch before replacing it", async () => {
 		const firstLaunch = createDeferred<{ ok: boolean; summary: RuntimeTaskSessionSummary }>();
+		// Nothing is live to wait out here; this test is about the launch on the wire.
+		stopTaskSessionMutateMock.mockResolvedValue({ ok: true, summary: null });
 		let launchCount = 0;
 		startTaskSessionMutateMock.mockImplementation(
 			async ({ taskId }: { taskId: string }): Promise<{ ok: boolean; summary: RuntimeTaskSessionSummary }> => {

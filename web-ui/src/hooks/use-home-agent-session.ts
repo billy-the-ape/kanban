@@ -4,6 +4,7 @@
 // meaningfully changes, or when the user asks for a brand-new session.
 
 import { createHomeAgentSessionId, isHomeAgentSessionIdForWorkspace } from "@runtime-home-agent-session";
+import { hasLiveTaskSession } from "@runtime-task-display-state";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -112,14 +113,30 @@ function buildHomeAgentSessionKey(session: HomeAgentSessionIdentity): string {
 	return `${session.workspaceId}:${session.taskId}`;
 }
 
+/**
+ * Stop one home session and report what the runtime recorded afterwards.
+ * `ok: false` with no summary only means nothing was live to stop, which is a
+ * successful reset; a reported failure is different, because the process is
+ * still running and a relaunch would be refused.
+ */
+async function requestStopHomeAgentSession(
+	session: HomeAgentSessionIdentity,
+): Promise<RuntimeTaskSessionSummary | null> {
+	const response = await getRuntimeTrpcClient(session.workspaceId).runtime.stopTaskSession.mutate({
+		taskId: session.taskId,
+	});
+	if (!response.ok && response.error) {
+		throw new Error(response.error);
+	}
+	return response.summary;
+}
+
 async function stopHomeAgentSession(session: HomeAgentSessionIdentity | null): Promise<void> {
 	if (!session) {
 		return;
 	}
 	try {
-		await getRuntimeTrpcClient(session.workspaceId).runtime.stopTaskSession.mutate({
-			taskId: session.taskId,
-		});
+		await requestStopHomeAgentSession(session);
 	} catch {
 		// Ignore stop errors during cleanup.
 	}
@@ -141,6 +158,16 @@ async function clearHomeAgentChatSession(session: HomeAgentSessionIdentity): Pro
 	return response.summary;
 }
 
+/**
+ * True when a stopped summary still describes a process the runtime has to wait
+ * out. `pid` separates a real process from a hydrated record or a start that was
+ * queued for a model slot and never had one: those have nothing left to exit and
+ * relaunch immediately.
+ */
+function hasExitingTaskProcess(summary: RuntimeTaskSessionSummary | null): summary is RuntimeTaskSessionSummary {
+	return hasLiveTaskSession(summary) && summary.pid !== null;
+}
+
 export function useHomeAgentSession({
 	currentProjectId,
 	runtimeProjectConfig,
@@ -154,6 +181,9 @@ export function useHomeAgentSession({
 	const homeDescriptorByWorkspaceRef = useRef(new Map<string, HomeAgentWorkspaceDescriptor>());
 	const desiredTaskIdByWorkspaceRef = useRef(new Map<string, string>());
 	const startedSessionKeysRef = useRef(new Set<string>());
+	// Session keys whose new-session reset stopped the process and is waiting for
+	// the exit summary before launching again. See the terminal launch effect.
+	const pendingRelaunchKeysRef = useRef(new Set<string>());
 	const pendingStartsRef = useRef(new Map<string, PendingHomeAgentStart>());
 	const previousClineSessionContextVersionByWorkspaceRef = useRef(new Map<string, number>());
 	const nextStartRequestIdRef = useRef(0);
@@ -242,12 +272,12 @@ export function useHomeAgentSession({
 
 			homeDescriptorByWorkspaceRef.current.delete(currentProjectId);
 			desiredTaskIdByWorkspaceRef.current.delete(currentProjectId);
-			startedSessionKeysRef.current.delete(
-				buildHomeAgentSessionKey({
-					workspaceId: currentProjectId,
-					taskId: previousTaskId,
-				}),
-			);
+			const discardedSessionKey = buildHomeAgentSessionKey({
+				workspaceId: currentProjectId,
+				taskId: previousTaskId,
+			});
+			startedSessionKeysRef.current.delete(discardedSessionKey);
+			pendingRelaunchKeysRef.current.delete(discardedSessionKey);
 			pruneWorkspaceHomeAgentSessions(setSessionSummaries, currentProjectId, null);
 			void stopHomeAgentSession({
 				workspaceId: currentProjectId,
@@ -267,12 +297,12 @@ export function useHomeAgentSession({
 			return;
 		}
 
-		startedSessionKeysRef.current.delete(
-			buildHomeAgentSessionKey({
-				workspaceId: currentProjectId,
-				taskId: previousTaskId,
-			}),
-		);
+		const previousSessionKey = buildHomeAgentSessionKey({
+			workspaceId: currentProjectId,
+			taskId: previousTaskId,
+		});
+		startedSessionKeysRef.current.delete(previousSessionKey);
+		pendingRelaunchKeysRef.current.delete(previousSessionKey);
 		void stopHomeAgentSession({
 			workspaceId: currentProjectId,
 			taskId: previousTaskId,
@@ -347,6 +377,18 @@ export function useHomeAgentSession({
 		if (pendingStartsRef.current.has(sessionKey)) {
 			return;
 		}
+
+		// A new-session reset cannot relaunch as soon as its stop call returns:
+		// `stopTaskSession` only signals the process, so the summary is still live,
+		// and the runtime refuses to replace a live session - it answers with the old
+		// summary and spawns nothing, which would leave this panel dead until reload.
+		// A manual Stop → Start avoids the same trap because its button waits for the
+		// summary, so the reset waits too. The wait costs no timer: this effect already
+		// re-runs on every summary update, and the exit summary is what gets here.
+		if (pendingRelaunchKeysRef.current.has(sessionKey) && hasLiveTaskSession(sessionSummaries[session.taskId])) {
+			return;
+		}
+		pendingRelaunchKeysRef.current.delete(sessionKey);
 
 		const requestId = nextStartRequestIdRef.current + 1;
 		nextStartRequestIdRef.current = requestId;
@@ -447,7 +489,19 @@ export function useHomeAgentSession({
 			if (pendingStart) {
 				await pendingStart;
 			}
-			await stopHomeAgentSession(session);
+			const stopped = await requestStopHomeAgentSession(session);
+			if (stopped) {
+				// Keep the local record aligned with the runtime, which just stopped the
+				// process; it is also the state the launch effect waits on.
+				upsertSessionSummary(stopped);
+			}
+			// Arm the relaunch instead of asking for a session now, because the old CLI
+			// is still exiting and a start issued against a live session is answered with
+			// the old summary rather than a new process. If the exit summary never arrives,
+			// the next click stops nothing live and takes the immediate path.
+			if (hasExitingTaskProcess(stopped)) {
+				pendingRelaunchKeysRef.current.add(sessionKey);
+			}
 			// The relaunched terminal carries no resume flag, so the agent CLI opens
 			// its own new conversation rather than continuing the discarded one.
 			startedSessionKeysRef.current.delete(sessionKey);
@@ -469,6 +523,7 @@ export function useHomeAgentSession({
 			desiredTaskIdByWorkspaceRef.current.clear();
 			homeDescriptorByWorkspaceRef.current.clear();
 			startedSessionKeysRef.current.clear();
+			pendingRelaunchKeysRef.current.clear();
 			pendingStartsRef.current.clear();
 			previousClineSessionContextVersionByWorkspaceRef.current.clear();
 		};

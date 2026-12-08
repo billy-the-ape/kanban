@@ -27,6 +27,28 @@ export const PAUSED_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = 
 ]);
 
 /**
+ * Session states that still describe a live process.
+ *
+ * The terminal runtime refuses to replace a session recorded in one of these
+ * states while its process handle exists: starting again answers with the
+ * existing summary and spawns nothing. `stopTaskSession` only signals the
+ * process, so the state leaves this set later, in the PTY exit handler. Any
+ * caller that stops a session and immediately wants a new one must therefore
+ * wait for that transition instead of issuing the start right away.
+ */
+export const LIVE_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set(["running", "awaiting_review"]);
+
+export function isLiveTaskSessionState(state: RuntimeTaskSessionState): boolean {
+	return LIVE_TASK_SESSION_STATES.has(state);
+}
+
+export function hasLiveTaskSession(
+	summary: Pick<RuntimeTaskSessionSummary, "state"> | null | undefined,
+): summary is RuntimeTaskSessionSummary {
+	return summary !== null && summary !== undefined && isLiveTaskSessionState(summary.state);
+}
+
+/**
  * Hook event that marks a session queued behind a model-capacity slot.
  *
  * A queued Cline turn keeps `running` while it waits; an initial Pi start that
