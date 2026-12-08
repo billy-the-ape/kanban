@@ -4856,6 +4856,33 @@ export const PREVIEW_MAX_LIMIT_CPUS = 16;
 export const PREVIEW_MAX_LIMIT_MEMORY_MB = 32_768;
 export const PREVIEW_MAX_LIMIT_PIDS = 8192;
 
+// ER-05: the service and prep contract. Bounds only — the *rules* live in
+// `inspectPreviewProfile` (see the note on `runtimePreviewResourceLimitsSchema`),
+// so a profile that holds one out-of-range number is still readable enough to be
+// refused with a message that names the field.
+/** How many sidecars one generation may ask for. Each is a full container. */
+export const PREVIEW_MAX_SERVICES = 4;
+export const PREVIEW_MAX_SERVICE_ENV_ENTRIES = 32;
+export const PREVIEW_MIN_SERVICE_PORT = 1;
+export const PREVIEW_MAX_SERVICE_PORT = 65535;
+export const PREVIEW_DEFAULT_SERVICE_READINESS_TIMEOUT_MS = 60_000;
+export const PREVIEW_MIN_SERVICE_READINESS_TIMEOUT_MS = 1_000;
+export const PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS = 600_000;
+export const PREVIEW_DEFAULT_SETUP_STEP_TIMEOUT_MS = 300_000;
+export const PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS = 1_000;
+export const PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS = 900_000;
+/** Retained service data is quota-bound: a task may not fill the host's disk. */
+export const PREVIEW_DEFAULT_DATA_RETENTION_MB = 1_024;
+export const PREVIEW_MIN_DATA_RETENTION_MB = 64;
+export const PREVIEW_MAX_DATA_RETENTION_MB = 20_480;
+export const PREVIEW_MAX_DEPENDENCY_ROOTS = 16;
+export const PREVIEW_MAX_TOOLCHAINS = 8;
+/** Bounded launch timeline: cache hit/miss, service, migration, seed, readiness. */
+export const PREVIEW_MAX_PROGRESS_ENTRIES = 64;
+export const PREVIEW_MAX_SERVICE_ID_LENGTH = 32;
+/** How many prepared dependency trees one task keeps before the oldest is dropped. */
+export const PREVIEW_DEPS_MAX_TREES_PER_TASK = 2;
+
 /**
  * One development environment variable. Secrets are stored as references only:
  * a plain value is written to disk, a secret reference is resolved at launch by
@@ -4907,6 +4934,112 @@ export const runtimePreviewResourceLimitsSaveSchema = z.object({
 export type RuntimePreviewResourceLimitsSave = z.infer<typeof runtimePreviewResourceLimitsSaveSchema>;
 
 /**
+ * ER-05: how the preview gets its `node_modules`.
+ *
+ * `roots` names the install scopes the dev server needs (`.` plus nested projects such as
+ * `web-ui`); `toolchains` names what the runner image provides (`node22`) and is part of the cache
+ * identity, so a tree built for one ABI is never handed to a container built for another.
+ * `prepare` is the install policy on top of `KANBAN_WORKTREE_DEPS_INSTALL`: `cache_only` restores a
+ * snapshot and says so when there is none, and `off` grants nothing beyond what the worktree
+ * already has.
+ *
+ * Deep-partial on purpose, exactly like the resource limits above: a stored value has to stay
+ * **readable** so it can be refused with a reason naming its field, because a profile whose parse
+ * failed reads as *absent* — which would let one half-written service entry delete the operator's
+ * whole preview configuration on the next unrelated project-config save. Every rule about these
+ * shapes therefore lives in `inspectPreviewProfile` (`src/preview/preview-profile.ts`), which the
+ * settings save and a launch share.
+ */
+export const runtimePreviewDependencyPolicySchema = z.object({
+	roots: z.array(z.string()).optional(),
+	toolchains: z.array(z.string()).optional(),
+	prepare: z.enum(["auto", "cache_only", "off"]).optional(),
+});
+export type RuntimePreviewDependencyPolicy = z.infer<typeof runtimePreviewDependencyPolicySchema>;
+
+/**
+ * ER-05: one disposable sidecar service (a database, a queue) that lives on the generation's own
+ * private network for the lifetime of one launch.
+ *
+ * There is deliberately **no host, URL, or endpoint field**: a service is reachable only by its
+ * service name inside the generation network, so no live production endpoint can be supplied here.
+ * `credentials` names the user and database the runner generates an ephemeral password for; that
+ * password never appears in a profile, an ownership record, a status response, or a log line.
+ */
+export const runtimePreviewServiceDataSchema = z.object({
+	/** Where the service's data lives inside its container (a volume, never the worktree). */
+	mountPath: z.string().optional(),
+	/** `ephemeral` is destroyed with the generation; `retained` survives Stop only. */
+	mode: z.enum(["ephemeral", "retained"]).optional(),
+	/** Quota bound for retained data, in MB. Ignored for `ephemeral`. */
+	retentionMb: z.number().int().nullable().optional(),
+});
+export type RuntimePreviewServiceData = z.infer<typeof runtimePreviewServiceDataSchema>;
+
+/**
+ * Readiness is an exec inside the service container whose exit code is the answer (`pg_isready`,
+ * `redis-cli ping`): the app image cannot be expected to speak the service's protocol, and an HTTP
+ * probe would judge the application rather than the dependency it depends on.
+ */
+export const runtimePreviewServiceReadinessSchema = z.object({
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	timeoutMs: z.number().int().optional(),
+});
+export type RuntimePreviewServiceReadiness = z.infer<typeof runtimePreviewServiceReadinessSchema>;
+
+export const runtimePreviewServiceSchema = z.object({
+	/** Slug that doubles as the in-network hostname and the env-var prefix. */
+	id: z.string().optional(),
+	image: z.string().optional(),
+	/** Empty means the image's own entrypoint. */
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	/** The TCP port the app connects to. Null means "no port" (a file-only service). */
+	port: z.number().int().nullable().optional(),
+	readiness: runtimePreviewServiceReadinessSchema.optional(),
+	env: z.array(runtimePreviewEnvEntrySchema).optional(),
+	data: runtimePreviewServiceDataSchema.nullable().optional(),
+	credentials: z
+		.object({
+			username: z.string().optional(),
+			database: z.string().optional(),
+			/** Env-name prefix for the generated trio; defaults to the uppercased id. */
+			prefix: z.string().nullable().optional(),
+			/**
+			 * Client URL scheme (`postgresql`, `redis`, `mysql`) for the generated `<PREFIX>_URL`
+			 * and, on the first credentialed service, `DATABASE_URL`. Only a scheme: the host is
+			 * always the in-network service name, so no live endpoint can be expressed here.
+			 */
+			urlScheme: z.string().nullable().optional(),
+		})
+		.nullable()
+		.optional(),
+});
+export type RuntimePreviewService = z.infer<typeof runtimePreviewServiceSchema>;
+
+/**
+ * ER-05: one approved setup command. It is exec'd directly (never through a shell), and `runsOn`
+ * decides which container runs it: the app's own image and mounts, or exec'd inside the named
+ * service, where the service's client tools live.
+ */
+export const runtimePreviewSetupStepSchema = z.object({
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	timeoutMs: z.number().int().optional(),
+	runsOn: z.enum(["app", "service"]).optional(),
+	serviceId: z.string().nullable().optional(),
+});
+export type RuntimePreviewSetupStep = z.infer<typeof runtimePreviewSetupStepSchema>;
+
+/** Ordered setup contract: migrate, then seed, after every service is ready and before the app starts. */
+export const runtimePreviewSetupSchema = z.object({
+	migrate: runtimePreviewSetupStepSchema.nullable().optional(),
+	seed: runtimePreviewSetupStepSchema.nullable().optional(),
+});
+export type RuntimePreviewSetup = z.infer<typeof runtimePreviewSetupSchema>;
+
+/**
  * The stored project profile. Every field is present after normalization;
  * `applicationPort` null means "use the profile default".
  */
@@ -4928,6 +5061,10 @@ export const runtimePreviewProfileSchema = z.object({
 	writablePaths: z.array(z.string()),
 	env: z.array(runtimePreviewEnvEntrySchema),
 	limits: runtimePreviewResourceLimitsSchema,
+	/** ER-05: the prep and service contract. Present after normalization. */
+	dependencies: runtimePreviewDependencyPolicySchema,
+	services: z.array(runtimePreviewServiceSchema),
+	setup: runtimePreviewSetupSchema,
 });
 export type RuntimePreviewProfile = z.infer<typeof runtimePreviewProfileSchema>;
 
@@ -4947,6 +5084,12 @@ export const runtimePreviewProfileSaveSchema = z.object({
 	writablePaths: z.array(z.string()).optional(),
 	env: z.array(runtimePreviewEnvEntrySchema).optional(),
 	limits: runtimePreviewResourceLimitsSaveSchema.optional(),
+	// ER-05. `null` clears each back to its documented default (no services, no prep),
+	// the same signal `applicationPort` uses; `undefined` leaves what is stored alone,
+	// so a settings save that names two fields never silently deletes a service.
+	dependencies: runtimePreviewDependencyPolicySchema.nullable().optional(),
+	services: z.array(runtimePreviewServiceSchema).nullable().optional(),
+	setup: runtimePreviewSetupSchema.nullable().optional(),
 });
 export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
 
@@ -4984,6 +5127,10 @@ export const runtimePreviewEffectiveProfileSchema = z.object({
 	readinessTimeoutMs: z.number().int(),
 	image: z.string(),
 	writablePaths: z.array(z.string()),
+	/** ER-05: what the launch will prepare and start alongside the dev server. */
+	dependencies: runtimePreviewDependencyPolicySchema,
+	services: z.array(runtimePreviewServiceSchema),
+	setup: runtimePreviewSetupSchema,
 	limits: z.object({
 		cpus: z.number(),
 		memoryMb: z.number().int(),
@@ -5016,6 +5163,13 @@ export const runtimePreviewStageSchema = z.enum([
 	"worktree_ready",
 	"mounts_planned",
 	"secrets_resolved",
+	// ER-05: the prep/service stages. Only reached by a profile that declares them.
+	"dependencies_preparing",
+	"dependencies_ready",
+	"services_starting",
+	"services_ready",
+	"migrating",
+	"seeding",
 	"container_starting",
 	"readiness_waiting",
 	"ready",
@@ -5031,6 +5185,41 @@ export const runtimePreviewIssueSchema = z.object({
 });
 export type RuntimePreviewIssue = z.infer<typeof runtimePreviewIssueSchema>;
 
+/**
+ * ER-05: one entry in the launch timeline. `stage` is the same vocabulary as `stage`
+ * so a pane can group entries, and `message` is operator text that has been through
+ * the same redaction as the logs — never a credential, a command line, or an env value.
+ */
+export const runtimePreviewProgressEntrySchema = z.object({
+	stage: runtimePreviewStageSchema,
+	message: z.string(),
+	at: z.number(),
+});
+export type RuntimePreviewProgressEntry = z.infer<typeof runtimePreviewProgressEntrySchema>;
+
+/** ER-05: how one dependency root got its tree. Mirrors the worktree dependency layer's vocabulary. */
+export const runtimePreviewDependencyStatusSchema = z.object({
+	root: z.string(),
+	// The dependency layer's own vocabulary, deliberately not a second enum: a source the layer can
+	// never report would leave the pane rendering a state no launch produces, and a source it adds
+	// without touching this list fails to compile here instead of reporting "skipped".
+	source: z.enum(["cache", "install", "already-present", "skipped", "failed", "off", "unprepared"]),
+	detail: z.string().nullable(),
+	cacheKey: z.string().nullable(),
+});
+export type RuntimePreviewDependencyStatus = z.infer<typeof runtimePreviewDependencyStatusSchema>;
+
+/** ER-05: what one sidecar is doing right now. */
+export const runtimePreviewServiceStatusSchema = z.object({
+	id: z.string(),
+	image: z.string(),
+	state: z.enum(["pending", "starting", "ready", "failed", "released"]),
+	detail: z.string().nullable(),
+	/** True when this service keeps data between launches. */
+	retained: z.boolean(),
+});
+export type RuntimePreviewServiceStatus = z.infer<typeof runtimePreviewServiceStatusSchema>;
+
 export const runtimePreviewFailureSchema = z.object({
 	kind: z.enum([
 		"disabled",
@@ -5043,6 +5232,11 @@ export const runtimePreviewFailureSchema = z.object({
 		"exit",
 		"cancelled",
 		"ownership",
+		// ER-05: the dependency store, a sidecar, and a setup command each fail for
+		// their own reasons, and an operator reading "launch" learns nothing.
+		"dependencies",
+		"service",
+		"setup",
 	]),
 	stage: runtimePreviewStageSchema,
 	message: z.string(),
@@ -5091,6 +5285,18 @@ export const runtimePreviewStatusResponseSchema = z.object({
 	blockers: z.array(z.string()),
 	/** Validation problems in the stored/effective profile (reported, never guessed). */
 	profileIssues: z.array(runtimePreviewIssueSchema),
+	/**
+	 * ER-05: the bounded launch timeline — cache hit/miss, service startup, migration,
+	 * seed, readiness — newest last. It is what tells an operator a warm launch took the
+	 * cache path without an install, and which step a failed launch died in.
+	 */
+	progress: z.array(runtimePreviewProgressEntrySchema),
+	/** ER-05: per-dependency-root outcome (cache / install / already present / skipped). */
+	dependencies: z.array(runtimePreviewDependencyStatusSchema),
+	/** ER-05: per-service state, in the order the launch brings them up. */
+	services: z.array(runtimePreviewServiceStatusSchema),
+	/** ER-05: MB quota the task's retained service data is bound by (declared, not measured). */
+	retainedQuotaMb: z.number().int().nullable(),
 	/** True when the effective profile changed since the live generation started. */
 	staleProfile: z.boolean(),
 	/**
@@ -5136,6 +5342,23 @@ export const runtimePreviewEffectiveProfileRequestSchema = z.object({
 	taskId: z.string().min(1),
 });
 export type RuntimePreviewEffectiveProfileRequest = z.infer<typeof runtimePreviewEffectiveProfileRequestSchema>;
+
+// ER-05: the explicit data reset. A *mutation*, and a narrow one: it removes only the
+// retained service data this task owns, it refuses while a generation is live (the data a
+// running dev server is using is not "resettable"), and it never touches another task's
+// volumes — which is what makes two copies of one service-backed profile independent.
+export const runtimePreviewResetDataResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Volumes removed by this call. */
+	removed: z.number().int().nonnegative(),
+	/** True when something could not be proven removed, so the caller keeps the evidence. */
+	blocked: z.boolean(),
+	reason: z.string().nullable(),
+	retainedQuotaMb: z.number().int().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewResetDataResponse = z.infer<typeof runtimePreviewResetDataResponseSchema>;
 
 // ER-02: the one-time bootstrap grant for a ready generation. The response's
 // `grant` must be POSTed once to `bootstrapUrl` (the exact preview host); it is

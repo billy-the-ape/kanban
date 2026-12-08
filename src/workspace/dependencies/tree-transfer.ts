@@ -168,13 +168,34 @@ export interface TreeTransferOptions {
  * fatal: every failure degrades to a plain copy, and only a real I/O failure
  * throws.
  */
+/**
+ * A transfer whose source directory no longer exists.
+ *
+ * `transferTree` is called for every output of every restored tree, so the same error arrives at a
+ * launch that has a published snapshot, a cache-only host, and a cold-start path. Only the first
+ * caller should treat it as a miss; the rest should see a failure, and telling those cases apart needs
+ * something stronger than a message.
+ */
+export class MissingDependencyTreeError extends Error {
+	readonly code = "ENOENT" as const;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "MissingDependencyTreeError";
+	}
+}
+
 export async function transferTree(options: TreeTransferOptions): Promise<TreeTransferStats> {
 	const strategy = options.strategy ?? "link";
 	const skip = options.skipDirectoryNames;
 	const stats = emptyStats();
 	const sourceStat = await lstat(options.from).catch(() => null);
 	if (sourceStat === null) {
-		throw new Error(`Dependency tree source is missing: ${options.from}`);
+		// Tagged so a caller that has to distinguish "this cache entry is gone" from "the host could
+		// not read it" can do so on the *error*, not by matching a sentence. `readDependencyEntry`
+		// already refused an entry whose outputs vanished, so a missing source here means another
+		// process removed it between that check and this copy — a miss, not a broken cache.
+		throw new MissingDependencyTreeError(`Dependency tree source is missing: ${options.from}`);
 	}
 	const visitedDirectories = new Set<string>(options.visitedDirectories ?? []);
 	const sourceRoot = await realpath(options.from).catch(() => null);

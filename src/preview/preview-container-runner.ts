@@ -29,6 +29,8 @@ import { join } from "node:path";
 
 import {
 	buildContainerCreateCommand,
+	buildContainerExecCommand,
+	buildContainerFollowLogsArgs,
 	buildContainerFollowLogsCommand,
 	buildContainerInspectStateCommand,
 	buildContainerListByTokenCommand,
@@ -44,18 +46,26 @@ import {
 	buildNetworkListCommand,
 	buildNetworkRemoveCommand,
 	buildPreviewProbeUrl,
+	buildRetainedVolumeListCommand,
+	buildServiceCreateCommand,
+	buildSetupRunCommand,
+	buildVolumeCreateCommand,
+	buildVolumeInspectCommand,
+	buildVolumeRemoveCommand,
 	isRootlessEngineAnswer,
 	type PreviewContainerEngine,
 	type PreviewEngineCommand,
 	parseContainerStateLine,
 	parseIdNameStateLines,
 	parseNetworkNames,
+	parseVolumeNames,
 } from "./preview-container-argv";
 import type { PreviewOwnershipRecord } from "./preview-ownership";
 import { getPreviewStatePath } from "./preview-ownership";
 import {
 	PREVIEW_CONTAINER_PREFIX,
 	PREVIEW_NETWORK_PREFIX,
+	PREVIEW_VOLUME_PREFIX,
 	type PreviewAvailability,
 	type PreviewCommandInput,
 	type PreviewCommandResult,
@@ -63,9 +73,16 @@ import {
 	type PreviewLaunchRequest,
 	type PreviewOrphanOutcome,
 	type PreviewProbeResult,
+	type PreviewProvisionEvents,
 	type PreviewReleaseResult,
+	type PreviewRetainedDataResult,
 	type PreviewRunner,
+	type PreviewServiceHandle,
+	type PreviewServiceRequest,
+	type PreviewSetupStepRequest,
+	type PreviewSetupStepResult,
 	type PreviewStartedHandle,
+	type PreviewVolumeRef,
 } from "./preview-runner";
 
 const ENGINE_COMMAND_TIMEOUT_MS = 15_000;
@@ -80,6 +97,10 @@ const ENGINE_PROBE_TIMEOUT_MS = 10_000;
 const ENGINE_CREATE_TIMEOUT_MS = 10 * 60_000;
 /** Dev servers get a real shutdown window before the engine escalates to SIGKILL. */
 const DEFAULT_STOP_GRACE_SECONDS = 10;
+/** How often a service's readiness exec is retried while it comes up. */
+const SERVICE_READINESS_INTERVAL_MS = 500;
+/** Setup output is reported to the operator, so it is bounded like a log tail. */
+const SETUP_OUTPUT_LIMIT = 8_000;
 const MAX_COMMAND_OUTPUT_BYTES = 512_000;
 /** An env file only lives between `create` and the engine reading it. */
 const STALE_ENV_FILE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -329,6 +350,21 @@ export async function writePreviewEnvFile(
 
 function singleLine(stdout: string): string {
 	return stdout.split("\n")[0]?.trim() ?? "";
+}
+
+/**
+ * A setup command's answer, in the shape the lifecycle reports. Output is the *combined* stream and
+ * the tail of it: a migration that failed printed why, and that print is the actionable half — the
+ * exit summary is only useful when nothing was captured.
+ */
+function setupStepResult(result: PreviewCommandResult): PreviewSetupStepResult {
+	const combined = `${result.stdout}${result.stderr.length > 0 ? `\n${result.stderr}` : ""}`.trim();
+	return {
+		ok: result.error === null && !result.timedOut && result.exitCode === 0,
+		exitCode: result.exitCode,
+		output: combined.length > SETUP_OUTPUT_LIMIT ? combined.slice(combined.length - SETUP_OUTPUT_LIMIT) : combined,
+		timedOut: result.timedOut,
+	};
 }
 
 function commandFailure(result: PreviewCommandResult, action: string): string {
@@ -796,9 +832,346 @@ export class PreviewContainerRunner implements PreviewRunner {
 	}
 
 	/**
-	 * Release exactly what this generation owns: the engine objects are found by
-	 * their ownership label, never by the ids in memory alone, and a network is
-	 * only removed when this feature named it.
+	 * ER-05: bring the declared services up, one at a time, each waited for before the next begins.
+	 *
+	 * Ordering is the profile's, and it is a real dependency: a profile whose migration tool needs a
+	 * database says so by putting the database first. Everything here is labelled with the generation's
+	 * ownership token, so a failure half-way through leaves the *existing* release lane (stop,
+	 * reconcile, shutdown) able to remove the partial set — a provisioned-but-unused database is a
+	 * leak this feature has to be able to prove away, not a container an operator finds in `ps`.
+	 */
+	async provisionServices(
+		input: {
+			scope: { workspaceId: string; workspacePath: string; taskId: string };
+			generationId: string;
+			ownershipToken: string;
+			networkName: string;
+			services: readonly PreviewServiceRequest[];
+			limits: { cpus: number; memoryMb: number; pids: number };
+		},
+		events: PreviewProvisionEvents,
+	): Promise<PreviewServiceHandle[]> {
+		const engine = this.requireEngine();
+		const handles: PreviewServiceHandle[] = [];
+		for (const service of input.services) {
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
+			const labels = {
+				workspaceId: input.scope.workspaceId,
+				taskId: input.scope.taskId,
+				generationId: input.generationId,
+				ownershipToken: input.ownershipToken,
+				engine,
+			};
+			if (service.volumeName !== null) {
+				await this.ensureVolume(engine, service, labels, events);
+			}
+			const containerId = await this.createServiceContainer(engine, service, { ...input, labels }, events.signal);
+			this.openAttached({
+				command: engine,
+				args: buildContainerFollowLogsArgs(containerId),
+				env: this.env,
+				signal: events.signal,
+				onLine: (line) => {
+					if (!events.signal.aborted) {
+						events.onLog(`[${service.id}] ${line}`);
+					}
+				},
+				onClose: () => undefined,
+			});
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
+			const started = await this.runCommand({
+				...buildContainerStartCommand(engine, containerId),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+				signal: events.signal,
+			});
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
+			if (started.error !== null || started.exitCode !== 0) {
+				throw new Error(commandFailure(started, `starting the preview service ${service.id}`));
+			}
+			await this.waitForServiceReady(engine, containerId, service, events);
+			handles.push({
+				id: service.id,
+				containerName: service.containerName,
+				image: service.image,
+				host: service.host,
+				port: service.port,
+				volumeName: service.volumeName,
+				retainedVolume: service.retainedVolume,
+			});
+		}
+		return handles;
+	}
+
+	/**
+	 * Create a service's volume unless it already exists.
+	 *
+	 * A **retained** volume is created again on the launch after a Stop, so "volume already exists"
+	 * is the expected answer and must not fail the launch. Probing with `inspect` first would race a
+	 * concurrent launch of the same task (which the per-task lifecycle chain prevents, but not across
+	 * processes), so the order is create-then-explain: a failed create is only accepted when a
+	 * follow-up `inspect` proves the volume is there.
+	 */
+	private async ensureVolume(
+		engine: PreviewContainerEngine,
+		service: PreviewServiceRequest,
+		labels: Parameters<typeof buildVolumeCreateCommand>[1]["labels"],
+		events: PreviewProvisionEvents,
+	): Promise<void> {
+		if (service.volumeName === null) {
+			return;
+		}
+		const created = await this.runCommand({
+			...buildVolumeCreateCommand(engine, {
+				name: service.volumeName,
+				labels,
+				retained: service.retainedVolume,
+			}),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			signal: events.signal,
+		});
+		if (created.error !== null || created.exitCode !== 0) {
+			const existing = await this.runCommand({
+				...buildVolumeInspectCommand(engine, service.volumeName),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+			});
+			if (existing.error === null && existing.exitCode === 0 && singleLine(existing.stdout) === service.volumeName) {
+				return;
+			}
+			throw new Error(commandFailure(created, `creating the preview service volume ${service.volumeName}`));
+		}
+	}
+
+	private async createServiceContainer(
+		engine: PreviewContainerEngine,
+		service: PreviewServiceRequest,
+		input: {
+			scope: { workspaceId: string; workspacePath: string; taskId: string };
+			generationId: string;
+			ownershipToken: string;
+			networkName: string;
+			limits: { cpus: number; memoryMb: number; pids: number };
+			labels: Parameters<typeof buildServiceCreateCommand>[1]["labels"];
+		},
+		signal: AbortSignal,
+	): Promise<string> {
+		// A service's generated password must not appear in `ps` or in engine inspect output, so it
+		// goes through the same private env file as the app container and is removed the moment the
+		// container exists.
+		const envFile = await this.writeEnvFile(service.env, `${input.generationId}-${service.id}`);
+		try {
+			const created = await this.runCommand({
+				...buildServiceCreateCommand(engine, {
+					containerName: service.containerName,
+					networkName: input.networkName,
+					image: service.image,
+					labels: input.labels,
+					volumeName: service.volumeName,
+					volumeMountPath: service.volumeMountPath,
+					envFile: envFile.path,
+					containerHome: "/home/preview",
+					limits: input.limits,
+					stopGraceSeconds: this.stopGraceSeconds,
+					command: service.command,
+					args: service.args,
+				}),
+				env: this.env,
+				timeoutMs: ENGINE_CREATE_TIMEOUT_MS,
+				// `create` pulls the service image, and a cancelled launch must kill that pull rather
+				// than run it to completion while the caller waits to release a half-built generation.
+				signal,
+			});
+			if (created.error !== null || created.exitCode !== 0) {
+				throw new Error(commandFailure(created, `creating the preview service container ${service.id}`));
+			}
+			const containerId = singleLine(created.stdout);
+			if (containerId.length === 0) {
+				throw new Error(`The engine created no container for the preview service ${service.id}.`);
+			}
+			return containerId;
+		} finally {
+			await envFile.dispose().catch(() => undefined);
+		}
+	}
+
+	/**
+	 * Wait for a service with **its own** readiness command, exec'd inside its container.
+	 *
+	 * An HTTP probe cannot be used here: the app image would have to speak the database's protocol, and
+	 * judging the *application* is not what "the dependency is up" means. Any non-zero exit is retried
+	 * (a database still initializing exits non-zero), and the deadline is the profile's.
+	 */
+	private async waitForServiceReady(
+		engine: PreviewContainerEngine,
+		containerId: string,
+		service: PreviewServiceRequest,
+		events: PreviewProvisionEvents,
+	): Promise<void> {
+		const deadline = this.now() + service.readinessTimeoutMs;
+		let lastError: string | null = null;
+		while (this.now() < deadline) {
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
+			const probe = await this.runCommand({
+				...buildContainerExecCommand(engine, containerId, service.readinessCommand, service.readinessArgs),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+				signal: events.signal,
+			});
+			if (events.signal.aborted) {
+				throw launchCancelled();
+			}
+			if (probe.exitCode === 0) {
+				return;
+			}
+			lastError =
+				(probe.stderr.trim() || probe.stdout.trim() || probe.error || `exit code ${probe.exitCode}`)
+					.split("\n")
+					.slice(-1)[0]
+					?.trim() ?? null;
+			await this.waitForServiceProbe();
+		}
+		throw new Error(
+			`The preview service ${service.id} did not answer ${service.readinessCommand} within ${service.readinessTimeoutMs} ms${
+				lastError ? ` (last answer: ${lastError})` : ""
+			}.`,
+		);
+	}
+
+	private async waitForServiceProbe(): Promise<void> {
+		await new Promise((resolve) => {
+			const timer = setTimeout(resolve, SERVICE_READINESS_INTERVAL_MS);
+			timer.unref?.();
+		});
+	}
+
+	/**
+	 * ER-05: run one approved setup command (a migration or a seed) to completion.
+	 *
+	 * Both shapes are covered here: a one-shot container built from the app's image and mounts, or an
+	 * exec inside a service container where that image's client tools live. The command's own output is
+	 * returned for the launch log, bounded and redacted by the caller, because "the seed failed" without
+	 * the database's complaint is not an actionable failure.
+	 */
+	async runSetupStep(
+		request: PreviewSetupStepRequest,
+		events: PreviewProvisionEvents,
+	): Promise<PreviewSetupStepResult> {
+		const engine = this.requireEngine();
+		if (events.signal.aborted) {
+			throw launchCancelled();
+		}
+		if (request.execInContainer !== null) {
+			const result = await this.runCommand({
+				...buildContainerExecCommand(engine, request.execInContainer, request.command, request.args),
+				env: this.env,
+				timeoutMs: request.timeoutMs,
+				signal: events.signal,
+			});
+			return setupStepResult(result);
+		}
+		const labels = {
+			workspaceId: request.scope.workspaceId,
+			taskId: request.scope.taskId,
+			generationId: request.generationId,
+			ownershipToken: request.ownershipToken,
+			engine,
+		};
+		// The step's env holds the generated credentials, so it uses the same private file as the
+		// app container and is disposed as soon as the container exists.
+		const envFile = await this.writeEnvFile(request.env, request.containerName);
+		try {
+			const result = await this.runCommand({
+				...buildSetupRunCommand(engine, {
+					containerName: request.containerName,
+					networkName: request.networkName,
+					image: request.image,
+					labels,
+					mounts: request.mounts,
+					envFile: envFile.path,
+					workdir: request.workdir,
+					containerHome: "/home/preview",
+					limits: request.limits,
+					user: this.user,
+					useUserNamespace: engine === "podman",
+					command: request.command,
+					args: request.args,
+				}),
+				env: this.env,
+				timeoutMs: request.timeoutMs,
+				signal: events.signal,
+			});
+			return setupStepResult(result);
+		} finally {
+			await envFile.dispose().catch(() => undefined);
+		}
+	}
+
+	/**
+	 * ER-05: remove retained service data for a workspace, or for one task inside it.
+	 *
+	 * Only volumes this feature named are removed, and an engine that cannot answer is reported as
+	 * `blocked` rather than as "nothing retained": the difference is whether project cleanup may delete
+	 * a worktree, and a listing that failed is not a listing that came back empty.
+	 */
+	async removeRetainedServiceData(scope: {
+		workspaceId: string;
+		taskId?: string;
+	}): Promise<PreviewRetainedDataResult> {
+		// Which engine holds the data is not recorded per volume, so every engine this host offers is
+		// asked; one that cannot be driven is reported as blocked rather than as "nothing retained".
+		const engines = await this.enginesForOrphanScan(this.resolvedEngine);
+		if (engines.usable.length === 0) {
+			return {
+				removed: 0,
+				blocked: true,
+				reason: engines.unusable.join("; ") || "no container engine is usable on this host",
+			};
+		}
+		let removed = 0;
+		for (const engine of engines.usable) {
+			const listed = await this.runCommand({
+				...buildRetainedVolumeListCommand(engine, scope),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+			});
+			if (listed.error !== null || listed.exitCode !== 0) {
+				return { removed, blocked: true, reason: commandFailure(listed, "listing retained preview volumes") };
+			}
+			for (const name of parseVolumeNames(listed.stdout)) {
+				if (!name.startsWith(PREVIEW_VOLUME_PREFIX)) {
+					continue;
+				}
+				const removedOne = await this.runCommand({
+					...buildVolumeRemoveCommand(engine, name),
+					env: this.env,
+					timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+				});
+				if (removedOne.error !== null || (removedOne.exitCode !== 0 && !isNotFoundFailure(removedOne))) {
+					return {
+						removed,
+						blocked: true,
+						reason: commandFailure(removedOne, `removing retained volume ${name}`),
+					};
+				}
+				removed += 1;
+			}
+		}
+		return { removed, blocked: false, reason: null };
+	}
+
+	/**
+	 * Release exactly what this generation owns: the engine objects are found by their ownership
+	 * label, never by the ids in memory alone, and a network is only removed when this feature named it.
 	 */
 	async release(handle: PreviewStartedHandle): Promise<PreviewReleaseResult> {
 		// The engine recorded when the objects were created, not the one this process resolved.
@@ -883,6 +1256,41 @@ export class PreviewContainerRunner implements PreviewRunner {
 			});
 			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
 				return { released: false, reason: commandFailure(removed, `removing preview network ${name}`) };
+			}
+		}
+		return await this.releaseVolumes(engine, handle.volumes ?? []);
+	}
+
+	/**
+	 * ER-05: remove the volumes this generation was allowed to delete.
+	 *
+	 * A **retained** volume is never touched here — surviving Stop is the whole point of the mode, and
+	 * only an explicit reset or project cleanup may remove it. Every name comes from the generation's
+	 * own record and must carry this feature's volume prefix: a name that does not is refused rather
+	 * than removed, because `volume rm` on a database somebody else created is not recoverable, and an
+	 * empty listing after `volume remove` is exactly how a wrong answer would look like success.
+	 */
+	private async releaseVolumes(
+		engine: PreviewContainerEngine,
+		volumes: readonly PreviewVolumeRef[],
+	): Promise<PreviewReleaseResult> {
+		for (const volume of volumes) {
+			if (volume.retained) {
+				continue;
+			}
+			if (!volume.name.startsWith(PREVIEW_VOLUME_PREFIX)) {
+				return {
+					released: false,
+					reason: `The record names a volume (${volume.name}) outside this feature's volume namespace, so it was not removed.`,
+				};
+			}
+			const removed = await this.runCommand({
+				...buildVolumeRemoveCommand(engine, volume.name),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (removed.error !== null || (removed.exitCode !== 0 && !isNotFoundFailure(removed))) {
+				return { released: false, reason: commandFailure(removed, `removing preview volume ${volume.name}`) };
 			}
 		}
 		return { released: true, reason: null };
@@ -1003,6 +1411,13 @@ export class PreviewContainerRunner implements PreviewRunner {
 					containers: found.length,
 				};
 			}
+		}
+		// ER-05: an orphaned generation's ephemeral service volumes go with it (retained ones stay, and
+		// the reset/project-cleanup lanes own those). Without this, a crashed launch leaves an
+		// unlabelled-in-memory database volume behind on every retry.
+		const volumes = await this.releaseVolumes(engine, record.volumes ?? []);
+		if (!volumes.released) {
+			return { blocked: volumes.reason, containers: found.length };
 		}
 		return { blocked: null, containers: found.length };
 	}

@@ -54,6 +54,9 @@ const profile: RuntimePreviewEffectiveProfile = {
 	env: [],
 	writablePaths: ["tmp"],
 	limits: { cpus: 1.5, memoryMb: 1024, pids: 128 },
+	dependencies: { roots: [], toolchains: [], prepare: "auto" },
+	services: [],
+	setup: { migrate: null, seed: null },
 };
 
 const createInput = {

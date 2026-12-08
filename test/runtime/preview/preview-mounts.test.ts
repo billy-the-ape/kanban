@@ -11,22 +11,29 @@ import {
 	planPreviewMounts,
 } from "../../../src/preview/preview-mounts";
 
+const baseProfile: RuntimePreviewEffectiveProfile = {
+	enabled: true,
+	directory: ".",
+	command: "npm",
+	args: ["run", "dev"],
+	applicationPort: PREVIEW_DEFAULT_APPLICATION_PORT,
+	entryPath: "/",
+	readinessPath: "/",
+	readinessTimeoutMs: 30_000,
+	image: "node:22-slim",
+	writablePaths: [],
+	limits: { cpus: 1, memoryMb: 1024, pids: 256 },
+	env: [],
+	// ER-05: an ER-04 profile in test clothing. The mount planner has to treat a profile with no
+	// services, no setup steps, and nothing to prepare as exactly the single-app environment it was
+	// before ER-05, so most mount tests keep these values instead of inventing services.
+	dependencies: { roots: [], toolchains: [], prepare: "auto" },
+	services: [],
+	setup: { migrate: null, seed: null },
+};
+
 function profileWith(overrides: Partial<RuntimePreviewEffectiveProfile>): RuntimePreviewEffectiveProfile {
-	return {
-		enabled: true,
-		directory: ".",
-		command: "npm",
-		args: ["run", "dev"],
-		applicationPort: PREVIEW_DEFAULT_APPLICATION_PORT,
-		entryPath: "/",
-		readinessPath: "/",
-		readinessTimeoutMs: 30_000,
-		image: "node:22-slim",
-		writablePaths: [],
-		limits: { cpus: 1, memoryMb: 1024, pids: 256 },
-		env: [],
-		...overrides,
-	};
+	return { ...baseProfile, ...overrides };
 }
 
 async function issueText(issues: { field: string; message: string }[]): Promise<string> {

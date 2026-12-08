@@ -218,6 +218,24 @@ export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: stri
 export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<PreviewWorkspaceDrainResult> {
 	const service = getTaskPreviewService(scope);
 	const result = await service.stopAll();
+	// ER-05: retained service data belongs to the project that declared it. Removing the project has to
+	// reach data whose generation ended long ago, or every deleted project leaves a named volume with a
+	// database in it forever — attributable to nothing, and invisible to every later cleanup lane. A
+	// drain that proved nothing keeps the data too: same rule as the worktrees.
+	if (!result.ownershipUnknown) {
+		try {
+			const retained = await service.removeWorkspaceRetainedData();
+			result.retainedData = retained
+				? { removed: retained.removed, blocked: retained.blocked, reason: retained.reason }
+				: null;
+		} catch (error) {
+			result.retainedData = {
+				removed: 0,
+				blocked: true,
+				reason: error instanceof Error ? error.message : String(error),
+			};
+		}
+	}
 	// ER-02: belt and braces — every proven release retires its own hostname, and
 	// workspace disposal additionally sweeps anything this workspace still holds
 	// on the gateway (a hostname whose release could not be proven stays, with

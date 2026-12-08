@@ -253,6 +253,7 @@ import {
 	runtimePreviewProfileGetResponseSchema,
 	runtimePreviewProfileSaveRequestSchema,
 	runtimePreviewProfileSaveResponseSchema,
+	runtimePreviewResetDataResponseSchema,
 	runtimePreviewStatusResponseSchema,
 	runtimePreviewTaskOverrideGetResponseSchema,
 	runtimePreviewTaskOverrideSaveRequestSchema,
@@ -1491,6 +1492,16 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewActionResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.previewApi.restart(ctx.workspaceScope, input);
+			}),
+		// ER-05: the only preview mutation that can destroy anything. Retained service data has no
+		// automatic expiry, so this is the explicit lane that removes it — and the service refuses it
+		// while a generation is live, because an app connected to a database that vanishes underneath
+		// it reads as a broken app, not as a reset.
+		resetTaskEnvironmentData: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewResetDataResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.resetData(ctx.workspaceScope, input);
 			}),
 		// ER-02: the only way a browser gets a preview session: a mutation from an
 		// already-authenticated board request, bound to that access lane. It never

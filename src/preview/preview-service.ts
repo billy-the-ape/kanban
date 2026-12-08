@@ -18,19 +18,33 @@ import { randomUUID } from "node:crypto";
 import {
 	PREVIEW_DEFAULT_LOG_LINES,
 	PREVIEW_MAX_LOG_LINES,
+	PREVIEW_MAX_PROGRESS_ENTRIES,
 	type RuntimeBoardColumnId,
 	type RuntimeBoardData,
 	type RuntimePreviewActionResponse,
+	type RuntimePreviewDependencyStatus,
 	type RuntimePreviewEffectiveProfile,
 	type RuntimePreviewFailure,
 	type RuntimePreviewIssue,
 	type RuntimePreviewLogsResponse,
 	type RuntimePreviewProfile,
+	type RuntimePreviewProgressEntry,
+	type RuntimePreviewResetDataResponse,
+	type RuntimePreviewServiceStatus,
 	type RuntimePreviewStage,
 	type RuntimePreviewState,
 	type RuntimePreviewStatusResponse,
 	type RuntimePreviewTaskOverride,
 } from "../core/api-contract";
+import { resolveAllowInstall } from "../workspace/dependencies/ensure-worktree-dependencies";
+import {
+	type PreviewDependencyPreparation,
+	type PreviewDependencySource,
+	preparePreviewDependencies,
+	previewDependencyEnvironmentSignature,
+	prunePreviewDependencyTrees,
+	publishPreviewDependencySnapshots,
+} from "./preview-dependencies";
 import type { PreviewGatewayBridge } from "./preview-gateway-contract";
 import type { PreviewMountPlan } from "./preview-mounts";
 import { planPreviewMounts } from "./preview-mounts";
@@ -51,8 +65,23 @@ import {
 	PREVIEW_NETWORK_PREFIX,
 	type PreviewLaunchRequest,
 	type PreviewRunner,
+	type PreviewServiceHandle,
+	type PreviewServiceRequest,
 	type PreviewStartedHandle,
+	type PreviewVolumeRef,
 } from "./preview-runner";
+import {
+	buildPreviewServiceCredentials,
+	buildPreviewServiceNaming,
+	buildPreviewServicePassword,
+	buildPreviewSetupContainerName,
+	type PreviewServiceCredentialBinding,
+	planPreviewDependencies,
+	planPreviewServices,
+	planPreviewSetupSteps,
+	previewGeneratedSecretValues,
+	previewRetainedQuotaMb,
+} from "./preview-services";
 
 /** How long a status read may reuse the worktree/board context it already has. */
 const STATUS_CONTEXT_TTL_MS = 2_000;
@@ -120,6 +149,22 @@ interface PreviewRuntime {
 	logsTruncated: boolean;
 	abort: AbortController;
 	released: boolean;
+	/**
+	 * ER-05: the bounded launch timeline. `stage` alone cannot answer "did the warm launch take the
+	 * cache path?" or "which step failed?", and a launch that has to be explained by reading 500 log
+	 * lines is not diagnosable from the pane.
+	 */
+	progress: RuntimePreviewProgressEntry[];
+	/** ER-05: per-dependency-root outcome, newest launch order. */
+	dependencies: RuntimePreviewDependencyStatus[];
+	/** ER-05: per-service state, in the order the profile declares them. */
+	services: RuntimePreviewServiceStatus[];
+	/** ER-05: sidecars this generation brought up, in the order they were provisioned. */
+	serviceHandles: PreviewServiceHandle[];
+	/** ER-05: volumes this generation created; retained ones survive Stop by design. */
+	volumes: PreviewVolumeRef[];
+	/** ER-05: the declared quota bounding this task's retained service data, if any. */
+	retainedQuotaMb: number | null;
 }
 
 interface PreviewStatusContext {
@@ -143,6 +188,11 @@ export interface PreviewWorkspaceDrainResult {
 	 * ones no record named.
 	 */
 	ownershipUnknown: boolean;
+	/**
+	 * ER-05: what project cleanup did to retained service data. Absent for a drain that refused to
+	 * touch it, because the ownership state proved nothing.
+	 */
+	retainedData?: { removed: number; blocked: boolean; reason: string | null } | null;
 }
 
 export interface PreviewCleanupOutcome {
@@ -204,6 +254,30 @@ function buildFailure(
 	return { kind, stage, message, at };
 }
 
+/**
+ * The dependency layer and the status contract use the same words for the same outcomes; this is the
+ * one place that maps between them, so a new source in either vocabulary fails to compile rather than
+ * reporting "skipped" for something that never happened.
+ */
+function previewDependencyStatusSource(source: PreviewDependencySource): RuntimePreviewDependencyStatus["source"] {
+	switch (source) {
+		case "cache":
+			return "cache";
+		case "install":
+			return "install";
+		case "already-present":
+			return "already-present";
+		case "skipped":
+			return "skipped";
+		case "failed":
+			return "failed";
+		case "off":
+			return "off";
+		case "unprepared":
+			return "unprepared";
+	}
+}
+
 /** Only a task with a prepared worktree can be previewed (Backlog/Trash cannot). */
 const ELIGIBLE_COLUMN_IDS: ReadonlySet<RuntimeBoardColumnId> = new Set<RuntimeBoardColumnId>([
 	"in_progress",
@@ -233,6 +307,14 @@ export class TaskPreviewService {
 	private readonly chains = new Map<string, Promise<unknown>>();
 	/** Values to redact from this task's logs, including resolved secret references. */
 	private readonly secretValues = new Map<string, string[]>();
+	/**
+	 * ER-05: snapshots a launch installed, held back until that launch reaches readiness.
+	 *
+	 * Publishing is deliberately *not* part of the preparation call: a generation that died in a
+	 * migration or a seed leaves a half-built tree behind, and publishing that would make it the entry
+	 * every later task restores. Keyed by task because release and failure lanes must be able to drop it.
+	 */
+	private readonly pendingPublishes = new Map<string, PreviewDependencyPreparation["pendingPublishes"]>();
 
 	constructor(private readonly deps: TaskPreviewServiceDeps) {
 		this.now = deps.now ?? (() => Date.now());
@@ -286,6 +368,13 @@ export class TaskPreviewService {
 			runtime?.gatewayUrl ?? "-",
 			runtime?.gatewayError ?? "-",
 			context.fingerprint,
+			// ER-05: the timeline and the two per-item tables are part of what a cached snapshot may not
+			// freeze — a launch that moves from cache hit to seeding must not keep answering with the
+			// status object it had while it was still preparing dependencies.
+			runtime?.progress.length ?? 0,
+			runtime?.progress.at(-1)?.at ?? "-",
+			runtime?.services.map((service) => `${service.id}:${service.state}`).join(",") || "-",
+			runtime?.dependencies.map((unit) => `${unit.root}:${unit.source}`).join(",") || "-",
 		].join("|");
 		const cached = this.snapshots.get(taskId);
 		if (cached && cached.key === key) {
@@ -307,6 +396,13 @@ export class TaskPreviewService {
 			readyAt: runtime?.readyAt ?? null,
 			exitReason: runtime?.exitReason ?? null,
 			failure: runtime?.failure ?? null,
+			// ER-05: the launch timeline and the two per-item tables the pane needs to answer
+			// "was this warm or cold, and which step failed". Reads never prepare anything: this is the
+			// state the explicit launch already wrote.
+			progress: [...(runtime?.progress ?? [])],
+			dependencies: [...(runtime?.dependencies ?? [])],
+			services: [...(runtime?.services ?? [])],
+			retainedQuotaMb: runtime?.retainedQuotaMb ?? null,
 			// ER-02: the clean per-generation gateway origin once reserved, plus the
 			// reason a ready generation has none. Reads never reserve anything.
 			gatewayUrl: runtime?.gatewayUrl ?? null,
@@ -396,6 +492,98 @@ export class TaskPreviewService {
 			}
 			return await this.startInner(taskId);
 		});
+	}
+
+	/**
+	 * ER-05: the explicit data reset, and the only lane that may remove retained service data.
+	 *
+	 * Two rules make this safe to expose as a button. It refuses while a generation is live: data a
+	 * running dev server has open is not resettable, and removing it under the app would leave a
+	 * connected database that no longer exists. And it removes only what this feature named and
+	 * labelled, scoped to *this* task — so resetting one copy of a service-backed profile cannot touch
+	 * another task's database, which is the isolation two copies of one profile depend on.
+	 */
+	async resetTaskData(taskId: string): Promise<RuntimePreviewResetDataResponse> {
+		return await this.runExclusive(taskId, async () => {
+			const runtime = this.runtimes.get(taskId) ?? null;
+			const retainedQuotaMb = runtime?.retainedQuotaMb ?? null;
+			if (runtime && !runtime.released && runtime.state !== "stopped" && runtime.state !== "failed") {
+				return {
+					ok: false,
+					taskId,
+					removed: 0,
+					blocked: true,
+					reason:
+						"The preview environment is still running: stop it before resetting its data, or the app keeps a database that no longer exists.",
+					retainedQuotaMb,
+				};
+			}
+			const stored = await readPreviewOwnershipState(buildPreviewOwnershipId(this.deps.workspaceId, taskId));
+			if (stored.record) {
+				return {
+					ok: false,
+					taskId,
+					removed: 0,
+					blocked: true,
+					reason: `Generation ${stored.record.generationId} still owns this task's preview resources; stop it first.`,
+					retainedQuotaMb,
+				};
+			}
+			const runner = await this.deps.getRunner();
+			if (!runner) {
+				return {
+					ok: false,
+					taskId,
+					removed: 0,
+					blocked: true,
+					reason: "No preview runner is configured, so retained service data cannot be reached.",
+					retainedQuotaMb,
+				};
+			}
+			if (!runner.removeRetainedServiceData) {
+				return {
+					ok: false,
+					taskId,
+					removed: 0,
+					blocked: true,
+					reason: `The ${runner.displayName} runner has no retained service data to reset.`,
+					retainedQuotaMb,
+				};
+			}
+			const result = await runner.removeRetainedServiceData({ workspaceId: this.deps.workspaceId, taskId });
+			// A reset also drops the trees this task prepared for itself: they are its own copy of a
+			// dependency snapshot, and the shared cache keeps its entries for every other task.
+			await prunePreviewDependencyTrees(this.deps.workspaceId, taskId).catch(() => undefined);
+			return {
+				ok: !result.blocked,
+				taskId,
+				removed: result.removed,
+				blocked: result.blocked,
+				reason: result.reason,
+				retainedQuotaMb,
+			};
+		});
+	}
+
+	/**
+	 * ER-05: project cleanup. Retained service data belongs to the project that declared it, so removing
+	 * a project has to reach data whose generation ended long ago — otherwise every deleted project
+	 * leaves a named volume holding a database forever, with no lane able to attribute it to anything.
+	 */
+	async removeWorkspaceRetainedData(): Promise<RuntimePreviewResetDataResponse | null> {
+		const runner = await this.deps.getRunner();
+		if (!runner?.removeRetainedServiceData) {
+			return null;
+		}
+		const result = await runner.removeRetainedServiceData({ workspaceId: this.deps.workspaceId });
+		return {
+			ok: !result.blocked,
+			taskId: "*",
+			removed: result.removed,
+			blocked: result.blocked,
+			reason: result.reason,
+			retainedQuotaMb: null,
+		};
 	}
 
 	// --- cleanup lanes ------------------------------------------------------
@@ -647,6 +835,18 @@ export class TaskPreviewService {
 			logsTruncated: false,
 			abort: new AbortController(),
 			released: false,
+			progress: [],
+			dependencies: [],
+			services: planPreviewServices(context.profile).map((service) => ({
+				id: service.id,
+				image: service.image,
+				state: "pending" as const,
+				detail: null,
+				retained: service.data?.mode === "retained",
+			})),
+			serviceHandles: [],
+			volumes: [],
+			retainedQuotaMb: previewRetainedQuotaMb(planPreviewServices(context.profile)),
 		};
 		this.runtimes.set(taskId, runtime);
 		this.snapshots.delete(taskId);
@@ -822,6 +1022,10 @@ export class TaskPreviewService {
 			image: record.image,
 			internalPort: record.internalPort,
 			startedAt: record.startedAt,
+			// ER-05: the volumes have to travel with a handle rebuilt from a record, or a crash between
+			// provisioning and readiness leaves an ephemeral database volume that no later lane deletes.
+			// A retained volume is carried as retained, so the release lane walks past it by design.
+			volumes: (record.volumes ?? []).map((volume) => ({ name: volume.name, retained: volume.retained })),
 		};
 	}
 
@@ -856,16 +1060,43 @@ export class TaskPreviewService {
 		const containerName = buildPreviewContainerName(this.deps.workspaceId, taskId, runtime.generationId);
 		const networkName = buildPreviewNetworkName(this.deps.workspaceId, taskId, runtime.generationId);
 		const ownershipId = buildPreviewOwnershipId(this.deps.workspaceId, taskId);
+
+		// ER-05: what the generation will own is written down *before* it is created, and that ordering
+		// is the whole point. A database provisioned without a record is an engine object no later lane
+		// can prove, so the planned volumes and services are in the record before the first service
+		// container exists — release, restart, task cleanup, project removal and startup reconciliation
+		// all read them from there.
+		const services = planPreviewServices(profile);
+		const servicePlan = this.planServiceGeneration(runtime, services);
 		await this.writeOwnershipRecord(ownershipId, runtime, runner, profile, {
 			backendId: null,
 			phase: "launching",
 			containerName,
 			networkName,
 			worktreePath: plan.worktreePath,
+			volumes: servicePlan.volumes,
+			retainedQuotaMb: runtime.retainedQuotaMb,
 		});
 
 		if (runtime.abort.signal.aborted) {
 			throw new PreviewLaunchError("cancelled", "The preview launch was cancelled before it started.");
+		}
+
+		// --- ER-05: dependency preparation (host-side, before any engine object) ---
+		const dependencyMounts = await this.prepareDependencies(runtime, context, profile, runner, plan.containerRoot);
+
+		// --- ER-05: sidecars, then the approved setup steps, then the app ---
+		let appServiceEnv: Record<string, string> = {};
+		if (servicePlan.requests.length > 0) {
+			appServiceEnv = await this.provisionServices(runtime, runner, servicePlan, networkName, context);
+		}
+		for (const planned of planPreviewSetupSteps(profile)) {
+			await this.runSetupStep(runtime, runner, profile, planned, {
+				plan,
+				networkName,
+				appEnv: { ...operatorEnv, ...appServiceEnv },
+				dependencyMounts,
+			});
 		}
 
 		runtime.stage = "container_starting";
@@ -876,7 +1107,11 @@ export class TaskPreviewService {
 			plan,
 			containerName,
 			networkName,
-			operatorEnv,
+			// The generated service env is applied *after* the operator's entries and before the
+			// runner-owned values: a profile cannot shadow where a service points (the validator refuses
+			// those names outright), and the runner's own PATH/HOME/PORT still outrank everything.
+			operatorEnv: { ...operatorEnv, ...appServiceEnv },
+			extraMounts: dependencyMounts,
 		});
 		// `launch` is where the long engine work happens (the image pull is part of `create`), and
 		// cancellation reaches it by killing the child, so a cancelled launch must read as a
@@ -926,13 +1161,437 @@ export class TaskPreviewService {
 			containerName,
 			networkName,
 			worktreePath: plan.worktreePath,
+			volumes: servicePlan.volumes,
+			retainedQuotaMb: runtime.retainedQuotaMb,
 		});
 		this.snapshots.delete(taskId);
 
 		await this.waitForReadiness(runtime, runner, handle, profile);
+		// ER-05: a snapshot is published only now. A launch that died in a migration or a seed left a
+		// half-built tree in the worktree, and publishing that would make every later task restore a
+		// tree this launch proved nothing about.
+		await this.publishDependencies(runtime);
 		// ER-02: the hostname exists only for a *ready* generation — a generation
 		// that never reached readiness never had a browser-reachable door to open.
 		await this.reserveGatewayHost(runtime);
+	}
+
+	// --- ER-05: dependency, service, and setup phases -------------------------
+
+	/**
+	 * The per-generation plan for every declared service: names, generated credentials, and the env
+	 * each side reads.
+	 *
+	 * Credentials are generated *here*, once, per generation, and never persisted: the ownership record
+	 * says which volume and container names exist, not what password unlocks them. Two tasks on one
+	 * profile therefore get different names, different volumes, and different passwords from the same
+	 * profile text, which is what makes "seed both, mutate one, verify the other is unaffected" true
+	 * rather than merely likely.
+	 */
+	private planServiceGeneration(
+		runtime: PreviewRuntime,
+		services: ReturnType<typeof planPreviewServices>,
+	): {
+		requests: PreviewServiceRequest[];
+		volumes: PreviewVolumeRef[];
+		bindings: PreviewServiceCredentialBinding[];
+	} {
+		const requests: PreviewServiceRequest[] = [];
+		const volumes: PreviewVolumeRef[] = [];
+		const bindings: PreviewServiceCredentialBinding[] = [];
+		let primary = true;
+		for (const service of services) {
+			const retained = service.data?.mode === "retained";
+			const naming = buildPreviewServiceNaming({
+				workspaceId: this.deps.workspaceId,
+				taskId: runtime.taskId,
+				generationId: runtime.generationId,
+				serviceId: service.id,
+				retained,
+			});
+			const password = service.credentials ? buildPreviewServicePassword() : "";
+			const binding = service.credentials ? buildPreviewServiceCredentials(service, password, primary) : null;
+			if (binding !== null) {
+				bindings.push(binding);
+				if (binding.databaseUrl !== null) {
+					primary = false;
+				}
+			}
+			if (service.data && naming.volumeName.length > 0) {
+				volumes.push({ name: naming.volumeName, retained });
+			}
+			requests.push({
+				id: service.id,
+				image: service.image,
+				command: service.command,
+				args: service.args,
+				port: service.port,
+				containerName: naming.containerName,
+				host: naming.containerName,
+				volumeName: service.data ? naming.volumeName : null,
+				volumeMountPath: service.data ? service.data.mountPath : null,
+				retainedVolume: retained,
+				env: {
+					...(service.env ?? [])
+						.filter((entry) => entry.kind === "plain")
+						.reduce<Record<string, string>>((acc, entry) => ({ ...acc, [entry.name]: entry.value }), {}),
+					...(binding?.serviceEnv ?? {}),
+				},
+				readinessCommand: service.readiness.command,
+				readinessArgs: service.readiness.args,
+				readinessTimeoutMs: service.readiness.timeoutMs,
+			});
+		}
+		return { requests, volumes, bindings };
+	}
+
+	/**
+	 * Bring the services up in declaration order and return the env the app is launched with.
+	 *
+	 * Every failure path here (or a cancellation) leaves the *provisioned so far* set owned by this
+	 * generation, which the caller's failure handling releases through the ownership record written
+	 * before the first container existed — the acceptance case "a failed partial launch releases
+	 * provisional resources".
+	 */
+	private async provisionServices(
+		runtime: PreviewRuntime,
+		runner: PreviewRunner,
+		plan: {
+			requests: PreviewServiceRequest[];
+			volumes: PreviewVolumeRef[];
+			bindings: PreviewServiceCredentialBinding[];
+		},
+		networkName: string,
+		context: PreviewStatusContext,
+	): Promise<Record<string, string>> {
+		if (!runner.provisionServices) {
+			throw new PreviewLaunchError(
+				"configuration",
+				`The ${runner.displayName} runner cannot start the services this profile declares; the profile names ${plan.requests
+					.map((service) => service.id)
+					.join(", ")}, which needs a container runner.`,
+			);
+		}
+		// Generated passwords join the redaction set the operator's secret references already use, so
+		// a dev server that prints its own DATABASE_URL on boot cannot leak them into a status read.
+		this.addSecretValues(runtime.taskId, previewGeneratedSecretValues(plan.bindings));
+		for (const service of plan.requests) {
+			this.setServiceState(runtime, service.id, "starting", null);
+		}
+		runtime.stage = "services_starting";
+		runtime.volumes = plan.volumes;
+		this.snapshots.delete(runtime.taskId);
+		this.appendProgress(
+			runtime,
+			"services_starting",
+			`starting ${plan.requests.length} service(s) on the generation network: ${plan.requests
+				.map((service) => `${service.id} (${service.image})`)
+				.join(", ")}`,
+		);
+		let handles: PreviewServiceHandle[];
+		try {
+			handles = await runner.provisionServices(
+				{
+					scope: {
+						workspaceId: this.deps.workspaceId,
+						workspacePath: this.deps.workspacePath,
+						taskId: runtime.taskId,
+					},
+					generationId: runtime.generationId,
+					ownershipToken: runtime.ownershipToken,
+					networkName,
+					services: plan.requests,
+					limits: context.profile?.limits ?? { cpus: 1, memoryMb: 1024, pids: 256 },
+				},
+				{
+					signal: runtime.abort.signal,
+					onLog: (line) => this.appendLogLine(runtime, line),
+				},
+			);
+		} catch (error) {
+			for (const service of plan.requests) {
+				this.setServiceState(runtime, service.id, "failed", error instanceof Error ? error.message : String(error));
+			}
+			this.snapshots.delete(runtime.taskId);
+			if (runtime.abort.signal.aborted) {
+				throw new PreviewLaunchError("cancelled", "The preview launch was cancelled while a service was starting.");
+			}
+			throw new PreviewLaunchError(
+				"service",
+				`A preview service failed to come up: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		runtime.serviceHandles = handles;
+		runtime.stage = "services_ready";
+		for (const handle of handles) {
+			this.setServiceState(
+				runtime,
+				handle.id,
+				"ready",
+				handle.port === null
+					? null
+					: `${handle.host}:${handle.port}${handle.retainedVolume ? " (retained data)" : ""}`,
+			);
+		}
+		this.appendProgress(
+			runtime,
+			"services_ready",
+			`${handles.length} service(s) ready${handles.length > 0 ? `: ${handles.map((handle) => handle.id).join(", ")}` : ""}.`,
+		);
+		this.snapshots.delete(runtime.taskId);
+		const appEnv: Record<string, string> = {};
+		for (const binding of plan.bindings) {
+			Object.assign(appEnv, binding.appEnv);
+		}
+		return appEnv;
+	}
+
+	/**
+	 * Run one approved setup step (a migration, a seed) and report it on the timeline.
+	 *
+	 * A non-zero exit is a launch failure, not a warning: an app started against an unmigrated or
+	 * unseeded database looks "ready" to the readiness probe and shows an operator a broken page, which
+	 * is worse than a failed launch that says which command failed.
+	 */
+	private async runSetupStep(
+		runtime: PreviewRuntime,
+		runner: PreviewRunner,
+		profile: RuntimePreviewEffectiveProfile,
+		planned: {
+			id: "migrate" | "seed";
+			step: {
+				command: string;
+				args: string[];
+				timeoutMs: number;
+				runsOn: "app" | "service";
+				serviceId: string | null;
+			};
+		},
+		input: {
+			plan: PreviewMountPlan;
+			networkName: string;
+			appEnv: Record<string, string>;
+			dependencyMounts: ReadonlyArray<{ source: string; target: string; access: "write" }>;
+		},
+	): Promise<void> {
+		if (!runner.runSetupStep) {
+			throw new PreviewLaunchError(
+				"configuration",
+				`The ${runner.displayName} runner cannot run this profile's ${planned.id} step; setup commands need a container runner.`,
+			);
+		}
+		if (runtime.abort.signal.aborted) {
+			throw new PreviewLaunchError("cancelled", "The preview launch was cancelled before it ran the setup steps.");
+		}
+		const runsOnService = planned.step.runsOn === "service";
+		const container = runsOnService
+			? (runtime.serviceHandles.find((handle) => handle.id === planned.step.serviceId)?.containerName ?? null)
+			: null;
+		if (runsOnService && container === null) {
+			throw new PreviewLaunchError(
+				"setup",
+				`The ${planned.id} step asked to run inside service "${planned.step.serviceId ?? ""}", which is not running.`,
+			);
+		}
+		runtime.stage = planned.id === "migrate" ? "migrating" : "seeding";
+		this.snapshots.delete(runtime.taskId);
+		this.appendProgress(
+			runtime,
+			runtime.stage,
+			`${planned.id}: ${planned.step.command} ${planned.step.args.join(" ")}`,
+		);
+		const result = await runner.runSetupStep(
+			{
+				name: planned.id,
+				containerName: buildPreviewSetupContainerName({
+					workspaceId: this.deps.workspaceId,
+					taskId: runtime.taskId,
+					generationId: runtime.generationId,
+					step: planned.id,
+				}),
+				generationId: runtime.generationId,
+				image: profile.image,
+				command: planned.step.command,
+				args: planned.step.args,
+				workdir:
+					profile.directory === "."
+						? input.plan.containerRoot
+						: `${input.plan.containerRoot}/${profile.directory}`,
+				mounts: [...input.plan.mounts, ...input.dependencyMounts],
+				networkName: input.networkName,
+				ownershipToken: runtime.ownershipToken,
+				scope: {
+					workspaceId: this.deps.workspaceId,
+					workspacePath: this.deps.workspacePath,
+					taskId: runtime.taskId,
+				},
+				env: input.appEnv,
+				limits: profile.limits,
+				timeoutMs: planned.step.timeoutMs,
+				execInContainer: container,
+			},
+			{ signal: runtime.abort.signal, onLog: (line) => this.appendLogLine(runtime, line) },
+		);
+		for (const line of result.output.split("\n").slice(-PREVIEW_MAX_LOG_LINES)) {
+			if (line.trim().length > 0) {
+				this.appendLogLine(runtime, `[${planned.id}] ${line}`);
+			}
+		}
+		if (runtime.abort.signal.aborted) {
+			throw new PreviewLaunchError(
+				"cancelled",
+				`The preview launch was cancelled while it was running ${planned.id}.`,
+			);
+		}
+		if (!result.ok) {
+			const tail = result.output.trim().split("\n").slice(-3).join(" ");
+			throw new PreviewLaunchError(
+				"setup",
+				`The ${planned.id} step failed${
+					result.timedOut ? " (it timed out)" : ` with exit code ${result.exitCode ?? "null"}`
+				}${tail.length > 0 ? `: ${tail}` : "."}`,
+			);
+		}
+		this.appendProgress(runtime, runtime.stage, `${planned.id} completed.`);
+		this.snapshots.delete(runtime.taskId);
+	}
+
+	/**
+	 * ER-05: prepare the profile's dependency roots and report the cache outcome.
+	 *
+	 * The two facts the acceptance criteria ask about are reported here rather than inferred from how
+	 * long the launch took: whether any root read a cache entry, and whether anything was installed.
+	 * A skipped root (installs turned off) is a *reported* miss, not a silent one, and only a failed
+	 * root fails the launch.
+	 */
+	private async prepareDependencies(
+		runtime: PreviewRuntime,
+		context: PreviewStatusContext,
+		profile: RuntimePreviewEffectiveProfile,
+		runner: PreviewRunner,
+		containerRoot: string,
+	): Promise<Array<{ source: string; target: string; access: "write" }>> {
+		const dependencies = planPreviewDependencies(profile);
+		if (dependencies.prepare === "off") {
+			runtime.dependencies = dependencies.roots.map((root) => ({
+				root,
+				source: "off" as const,
+				detail: "The profile switched dependency preparation off.",
+				cacheKey: null,
+			}));
+			this.appendProgress(runtime, "dependencies_ready", "dependency preparation is off for this profile.");
+			return [];
+		}
+		runtime.stage = "dependencies_preparing";
+		this.snapshots.delete(runtime.taskId);
+		const preparation = await preparePreviewDependencies({
+			workspaceId: this.deps.workspaceId,
+			taskId: runtime.taskId,
+			worktreePath: context.worktree.path,
+			repoPath: this.deps.workspacePath,
+			dependencies,
+			containerRoot,
+			runnerEnvironment: previewDependencyEnvironmentSignature({
+				runnerId: runner.id,
+				engine: runner.engineName ?? null,
+				toolchains: dependencies.toolchains,
+			}),
+			// `KANBAN_WORKTREE_DEPS_INSTALL=off` is honoured here too: a preview must not run a
+			// project's lifecycle scripts on a host whose operator turned installs off.
+			allowInstall: resolveAllowInstall() && dependencies.prepare !== "cache_only",
+			signal: runtime.abort.signal,
+		});
+		runtime.dependencies = preparation.units.map((unit) => ({
+			root: unit.root,
+			source: previewDependencyStatusSource(unit.source),
+			detail: unit.reason,
+			cacheKey: unit.cacheKey,
+		}));
+		for (const unit of preparation.units) {
+			this.appendProgress(
+				runtime,
+				"dependencies_preparing",
+				`${unit.root}: ${unit.source}${unit.reason ? ` — ${unit.reason}` : ""} (${unit.durationMs}ms)`,
+			);
+		}
+		this.appendProgress(
+			runtime,
+			"dependencies_ready",
+			preparation.cacheHit && !preparation.installed
+				? "warm launch: dependencies came from the cache, with no install or download."
+				: preparation.installed
+					? `cold launch: installed ${preparation.units.filter((unit) => unit.source === "install").length} root(s); the snapshot is published once the environment is ready.`
+					: "nothing to prepare for this profile.",
+		);
+		this.pendingPublishes.set(runtime.taskId, preparation.pendingPublishes);
+		this.snapshots.delete(runtime.taskId);
+		if (!preparation.ok) {
+			throw new PreviewLaunchError("dependencies", preparation.error ?? "Dependency preparation failed.");
+		}
+		return preparation.mounts;
+	}
+
+	/**
+	 * Publish what this launch installed, after it reached readiness.
+	 *
+	 * Kept separate from the preparation call so a failed or cancelled launch cannot publish, and
+	 * best-effort by design: a publish that loses the per-key race only means another launch got there
+	 * first, which is a win, not a reason to fail a ready environment.
+	 */
+	private async publishDependencies(runtime: PreviewRuntime): Promise<void> {
+		const pending = this.pendingPublishes.get(runtime.taskId) ?? [];
+		this.pendingPublishes.delete(runtime.taskId);
+		if (pending.length === 0) {
+			return;
+		}
+		const published = await publishPreviewDependencySnapshots(pending).catch(() => 0);
+		await prunePreviewDependencyTrees(this.deps.workspaceId, runtime.taskId).catch(() => undefined);
+		if (published > 0) {
+			this.appendProgress(
+				runtime,
+				"ready",
+				`published ${published} dependency snapshot(s); later launches of these lockfiles start warm.`,
+			);
+			for (const unit of runtime.dependencies) {
+				if (unit.source === "install") {
+					unit.detail = `${unit.detail ?? ""} Published.`.trim();
+				}
+			}
+			this.snapshots.delete(runtime.taskId);
+		}
+	}
+
+	private appendProgress(runtime: PreviewRuntime, stage: RuntimePreviewStage, message: string): void {
+		const redacted = redactPreviewLogLine(message, this.secretValues.get(runtime.taskId));
+		if (runtime.progress.length >= PREVIEW_MAX_PROGRESS_ENTRIES) {
+			runtime.progress.splice(0, runtime.progress.length - PREVIEW_MAX_PROGRESS_ENTRIES + 1);
+		}
+		runtime.progress.push({ stage, message: redacted, at: this.now() });
+		this.appendLogLine(runtime, `kanban preview: ${redacted}`);
+	}
+
+	private setServiceState(
+		runtime: PreviewRuntime,
+		id: string,
+		state: RuntimePreviewServiceStatus["state"],
+		detail: string | null,
+	): void {
+		const existing = runtime.services.find((service) => service.id === id);
+		if (existing) {
+			existing.state = state;
+			existing.detail = detail;
+			return;
+		}
+		runtime.services.push({ id, image: "", state, detail, retained: false });
+	}
+
+	/** Add values this generation's plan produced that must never reach a log line. */
+	private addSecretValues(taskId: string, values: readonly string[]): void {
+		const existing = this.secretValues.get(taskId) ?? [];
+		this.secretValues.set(taskId, [
+			...existing,
+			...values.filter((value) => value.length >= MIN_REDACTED_SECRET_LENGTH && !existing.includes(value)),
+		]);
 	}
 
 	/**
@@ -1066,6 +1725,10 @@ export class TaskPreviewService {
 		}
 		await removePreviewOwnership(ownershipId);
 		this.secretValues.delete(taskId);
+		// ER-05: a generation that never reached readiness keeps nothing. Its held-back snapshot is
+		// dropped with it, because publishing a tree whose launch failed would make it the entry every
+		// later task restores.
+		this.pendingPublishes.delete(taskId);
 		// ER-02: the hostname, grants, sessions, and live upgrades leave with the
 		// proven release — Stop, Restart, task cleanup, project removal, and shutdown
 		// all reach this line, and none of them may leave a door open behind the
@@ -1092,6 +1755,9 @@ export class TaskPreviewService {
 			containerName: string;
 			networkName: string;
 			worktreePath: string;
+			/** ER-05: written before the first container exists, so a crash still owns them. */
+			volumes?: PreviewVolumeRef[];
+			retainedQuotaMb?: number | null;
 		},
 	): Promise<void> {
 		await writePreviewOwnership({
@@ -1110,6 +1776,20 @@ export class TaskPreviewService {
 			internalPort: profile.applicationPort,
 			worktreePath: state.worktreePath,
 			phase: state.phase,
+			volumes: (state.volumes ?? []).map((volume) => ({ name: volume.name, retained: volume.retained })),
+			services: planPreviewServices(profile).map((service) => ({
+				id: service.id,
+				image: service.image,
+				containerName: buildPreviewServiceNaming({
+					workspaceId: this.deps.workspaceId,
+					taskId: runtime.taskId,
+					generationId: runtime.generationId,
+					serviceId: service.id,
+					retained: service.data?.mode === "retained",
+				}).containerName,
+				retained: service.data?.mode === "retained",
+			})),
+			retainedQuotaMb: state.retainedQuotaMb ?? null,
 			startedAt: runtime.startedAt,
 			updatedAt: this.now(),
 		});
@@ -1166,8 +1846,10 @@ export class TaskPreviewService {
 		containerName: string;
 		networkName: string;
 		operatorEnv: Record<string, string>;
+		/** ER-05: task-owned dependency trees, mounted over the roots they belong to. */
+		extraMounts?: ReadonlyArray<{ source: string; target: string; access: "read" | "write" }>;
 	}): PreviewLaunchRequest {
-		const { taskId, runtime, profile, plan, containerName, networkName, operatorEnv } = input;
+		const { taskId, runtime, profile, plan, containerName, networkName, operatorEnv, extraMounts } = input;
 		const runnerOwned = buildPreviewRunnerOwnedEnv({
 			workspaceId: this.deps.workspaceId,
 			taskId,
@@ -1191,7 +1873,7 @@ export class TaskPreviewService {
 			profile,
 			worktreePath: plan.worktreePath,
 			containerWorktreeRoot: plan.containerRoot,
-			mounts: plan.mounts,
+			mounts: [...plan.mounts, ...(extraMounts ?? [])],
 			env: buildPreviewLaunchEnv(operatorEnv, runnerOwned),
 			limits: profile.limits,
 			internalPort: profile.applicationPort,

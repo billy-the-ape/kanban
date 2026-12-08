@@ -888,3 +888,236 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(legacyState.record?.engine ?? null).toBeNull();
 	});
 });
+
+// --- ER-05: services, setup steps, retained data, and the reset lane ----------
+
+/**
+ * A profile with one credentialed database sidecar and the ordered setup contract. Everything a
+ * launch plan needs is declared here, so the lifecycle tests below observe provisioning, setup,
+ * storage, and reset as engine-level facts on the fixture runner.
+ */
+function er05Profile(dataMode: "ephemeral" | "retained" = "retained"): RuntimePreviewProfile {
+	return {
+		...getDefaultPreviewProfile(),
+		enabled: true,
+		command: "node",
+		args: ["server.mjs"],
+		image: "node:22-slim",
+		applicationPort: 4173,
+		services: [
+			{
+				id: "db",
+				image: "postgres:16",
+				port: 5432,
+				readiness: { command: "pg_isready", args: ["-q", "-U", "postgres"] },
+				data: {
+					mountPath: "/var/lib/postgresql/data",
+					mode: dataMode,
+					// The validator refuses a quota on an ephemeral volume: it dies with the generation.
+					retentionMb: dataMode === "retained" ? 256 : null,
+				},
+				credentials: { username: "app", database: "appdb", urlScheme: "postgresql" },
+			},
+		],
+		setup: {
+			migrate: { command: "node", args: ["migrate.mjs"] },
+			seed: { command: "node", args: ["seed.mjs"] },
+		},
+	};
+}
+
+describe("TaskPreviewService ER-05 lifecycle", () => {
+	let harness: Harness;
+
+	beforeEach(async () => {
+		process.env.KANBAN_PREVIEW_STATE_DIR = await mkdtemp(join(tmpdir(), "kanban-preview-er05-"));
+		harness = await createHarness();
+		harness.setProfile(er05Profile());
+		harness.setBoard(boardWith(["t1", "t2"], "in_progress"));
+	});
+
+	afterEach(async () => {
+		await harness.runner.dispose();
+		delete process.env.KANBAN_PREVIEW_STATE_DIR;
+		await rm(harness.stateDir, { recursive: true, force: true });
+	});
+
+	it("provisions the declared service, runs migrate then seed, and gives the app generated credentials", async () => {
+		const worktree = await harness.ensureWorktree("t1");
+		await writeWorktreeBody(worktree, "t1 body");
+
+		const started = await harness.service.start("t1");
+		console.dir({ failure: started.failure, state: started.state }, { depth: 6 });
+		expect(started.ok).toBe(true);
+		expect(started.state).toBe("ready");
+
+		// The service is provisioned on the generation's network under its own name, probed with the
+		// image's own client, and mounted on a named volume.
+		const provisioned = harness.runner.provisionedServices;
+		expect(provisioned).toHaveLength(1);
+		expect(provisioned[0]?.id).toBe("db");
+		// The runner reaches the service by its container name on the private network; the app reaches
+		// it by the in-network service name (asserted below via DB_HOST).
+		expect(provisioned[0]?.host).toBe(provisioned[0]?.containerName);
+		expect(provisioned[0]?.readinessCommand).toBe("pg_isready");
+		expect(provisioned[0]?.volumeName).toBeTruthy();
+
+		// The ordered contract: migrate strictly before seed, and only what the profile declared.
+		expect(harness.runner.ranSetupSteps.map((step) => step.name)).toEqual(["migrate", "seed"]);
+
+		// The app sees the generated trio and the client URL; the host is always the service name.
+		const launch = harness.runner.lastLaunchFor("t1");
+		expect(launch?.env.DB_HOST).toBe("db");
+		expect(launch?.env.DB_USER).toBe("app");
+		expect(launch?.env.DB_DATABASE).toBe("appdb");
+		expect(launch?.env.DB_PASSWORD).toBeTruthy();
+		expect(launch?.env.DATABASE_URL).toContain("@db:5432/appdb");
+
+		// The ownership record was written *before* the first service container existed, and it names
+		// the volume the generation owns.
+		const stored = await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`);
+		expect(stored.record?.volumes?.map((volume) => volume.name)).toContain(provisioned[0]?.volumeName);
+		expect(stored.record?.retainedQuotaMb).toBe(256);
+		// ...and the generated password is nowhere in the record or the log stream.
+		expect(JSON.stringify(stored.record)).not.toContain(launch?.env.DB_PASSWORD ?? "");
+		harness.runner.emitLog(started.generationId ?? "", `booting with DB_PASSWORD=${launch?.env.DB_PASSWORD}`);
+		const logs = harness.service.getRecentLogs("t1");
+		expect(logs.lines.join("\n")).not.toContain(launch?.env.DB_PASSWORD ?? "");
+		expect(logs.lines.join("\n")).toContain("[redacted]");
+
+		await harness.service.stop("t1");
+	});
+
+	it("gives two tasks on one profile independent service storage", async () => {
+		await harness.ensureWorktree("t1");
+		await harness.ensureWorktree("t2");
+		const first = await harness.service.start("t1");
+		const second = await harness.service.start("t2");
+		expect(first.state).toBe("ready");
+		expect(second.state).toBe("ready");
+
+		const firstVolume = harness.runner.provisionedServices.find((service) => service.id === "db");
+		const secondVolume = harness.runner.provisionedServices[1];
+		// Same profile text, different names and different volumes: that is the isolation.
+		expect(firstVolume?.volumeName).toBeTruthy();
+		expect(secondVolume?.volumeName).toBeTruthy();
+		expect(firstVolume?.volumeName).not.toBe(secondVolume?.volumeName);
+		expect(firstVolume?.containerName).not.toBe(secondVolume?.containerName);
+
+		// Seed both, mutate one, and the other is unaffected — the acceptance case for shared profiles.
+		harness.runner.mutateServiceData(firstVolume?.volumeName ?? "", "t1-mutated");
+		expect(harness.runner.readServiceData(firstVolume?.volumeName ?? "")).toBe("t1-mutated");
+		expect(harness.runner.readServiceData(secondVolume?.volumeName ?? "")).toBe("seeded");
+
+		await harness.service.stop("t1");
+		await harness.service.stop("t2");
+	});
+
+	it("refuses a data reset while the generation is live", async () => {
+		await harness.ensureWorktree("t1");
+		await harness.service.start("t1");
+
+		const reset = await harness.service.resetTaskData("t1");
+		expect(reset.ok).toBe(false);
+		expect(reset.blocked).toBe(true);
+		expect(reset.reason).toMatch(/still running|stop it/i);
+		// The refused reset touched nothing: the retained volume is still there with its data.
+		const volume = harness.runner.provisionedServices[0]?.volumeName ?? "";
+		expect(harness.runner.liveVolumeNames).toContain(volume);
+		expect(harness.runner.readServiceData(volume)).toBe("seeded");
+
+		await harness.service.stop("t1");
+	});
+
+	it("a reset after Stop removes only that task's retained data", async () => {
+		await harness.ensureWorktree("t1");
+		await harness.ensureWorktree("t2");
+		await harness.service.start("t1");
+		await harness.service.start("t2");
+		const t1Volume = harness.runner.provisionedServices[0]?.volumeName ?? "";
+		const t2Volume = harness.runner.provisionedServices[1]?.volumeName ?? "";
+		expect(t1Volume).not.toBe(t2Volume);
+		await harness.service.stop("t1");
+		await harness.service.stop("t2");
+
+		const reset = await harness.service.resetTaskData("t1");
+		expect(reset.ok).toBe(true);
+		expect(reset.removed).toBe(1);
+		// Only the asking task's data went: the sibling's database is untouched.
+		expect(harness.runner.removedVolumeNames).toEqual([t1Volume]);
+		expect(harness.runner.readServiceData(t2Volume)).toBe("seeded");
+		expect(harness.runner.readServiceData(t1Volume)).toBeNull();
+	});
+
+	it("project cleanup removes the retained data the profiles declared", async () => {
+		await harness.ensureWorktree("t1");
+		await harness.ensureWorktree("t2");
+		await harness.service.start("t1");
+		await harness.service.start("t2");
+		await harness.service.stop("t1");
+		await harness.service.stop("t2");
+		expect(harness.runner.liveVolumeNames).toHaveLength(2);
+
+		const removed = await harness.service.removeWorkspaceRetainedData();
+		expect(removed?.ok).toBe(true);
+		expect(removed?.removed).toBe(2);
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+		expect(harness.runner.retainedRemovalScopes).toEqual([{ workspaceId: WORKSPACE_ID, taskId: null }]);
+	});
+
+	it("a failed setup step fails the launch, drops the ephemeral volume, and leaves no ownership record", async () => {
+		harness.setProfile(er05Profile("ephemeral"));
+		harness.runner.options.setupExitCodes = { migrate: 1 };
+		await harness.ensureWorktree("t1");
+
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("setup");
+		// The app never started, and the failed launch released everything it touched: an ephemeral
+		// volume is destroyed with the generation, and the ownership record is gone.
+		expect(harness.runner.launchCount).toBe(0);
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+		expect(harness.runner.releaseCount).toBeGreaterThanOrEqual(1);
+	});
+
+	it("a Stop during migration cancels the launch and removes the partial resources", async () => {
+		harness.setProfile(er05Profile("ephemeral"));
+		harness.runner.options.setupBlocksUntilAborted = "migrate";
+		await harness.ensureWorktree("t1");
+		const migrationStarted = new Promise<void>((resolve) => {
+			harness.runner.options.onSetupBlocked = resolve;
+		});
+
+		const launching = harness.service.start("t1");
+		await migrationStarted;
+		const stopped = await harness.service.stop("t1");
+		await launching;
+
+		expect(stopped.state).toBe("stopped");
+		// The cancelled launch is a cancellation, not a broken environment: nothing is left behind.
+		expect(harness.runner.launchCount).toBe(0);
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+
+		// An explicit retry creates consistent state: the same profile launches cleanly afterwards.
+		delete harness.runner.options.setupBlocksUntilAborted;
+		const retried = await harness.service.start("t1");
+		expect(retried.state).toBe("ready");
+		expect(harness.runner.launchCount).toBe(1);
+		await harness.service.stop("t1");
+	});
+
+	it("a timed-out seed fails the launch the same way a non-zero exit does", async () => {
+		harness.setProfile(er05Profile("ephemeral"));
+		harness.runner.options.setupTimedOut = "seed";
+		await harness.ensureWorktree("t1");
+
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("setup");
+		expect(harness.runner.launchCount).toBe(0);
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
+	});
+});

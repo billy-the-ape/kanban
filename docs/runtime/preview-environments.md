@@ -947,6 +947,115 @@ by `npm run dev:full`, which behaves exactly as before when they are absent. `KA
 `KANBAN_WORKTREES_HOME_DIR` are inert once unset, `KANBAN_DEV_SERVER_ORIGINS` only matters in
 development, and the demo project lives under a state root nothing else reads.
 
+## Dependency reuse and disposable dev services (ER-05)
+
+An ER-04 profile can now declare what a launch *needs* before the app starts: dependency roots to
+warm from a cache, disposable sidecar services on the generation's private network, and ordered
+migration/seed commands. The ER-04 profile (no services, no dependencies) keeps behaving exactly as
+before; every ER-05 field is optional and defaults to "nothing extra".
+
+### The profile contract
+
+Three new profile fields, all validated by the same `inspectPreviewProfile` pass that already guards
+ER-04 profiles:
+
+- **`dependencies`** — `roots` (worktree-relative install scopes; `"."` is the repo root),
+  `toolchains` (the Node majors the runner image provides), and `prepare`
+  (`auto | cache_only | off`). The Kanban profile ships `roots: [".", "web-ui"]`,
+  `toolchains: ["node22"]`, `prepare: "auto"`.
+- **`services`** — up to `PREVIEW_MAX_SERVICES` (4) sidecars. Each has an `id` (the slug doubles as
+  the in-network hostname and the env-var prefix), an `image`, an optional `port` (`null` =
+  file-only), a `readiness` exec (`pg_isready`, `redis-cli ping`, …), optional plain `env`, a
+  `data` policy (`ephemeral` — destroyed with the generation — or `retained`, quota-bound between 64
+  MB and 20 GB), and optional `credentials` (username/database; the runner generates the password).
+  **There is deliberately no host, URL, or endpoint field**: a service is reachable only by its name
+  inside the generation network, so a profile cannot point a "database" at a live endpoint.
+- **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
+  shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
+  every service ready → migrate → seed → app.
+
+### Dev-only environment overrides
+
+The profile's `env` entries still reach the app, which is how an app declares a dev-only override
+like `API_URL` pointing at its own sidecar. The validator refuses only what would let a profile
+*lie about where its own declared services live*: names reserved by the plan (the generated
+`<PREFIX>_HOST/_PORT/_USER/_PASSWORD/_DATABASE/_URL` trio, `DATABASE_URL`, and the well-known client
+variables of each declared service) are rejected at save time with the offending name. Ordinary
+overrides are never blocked.
+
+### The dependency cache
+
+Preparation runs host-side, before any engine object exists, and reuses the worktree dependency
+layer's detection, fingerprinting, and snapshot store:
+
+- **Cache identity** is the manifests and lockfiles plus the package manager, platform/arch,
+  Node major — and the **runner**: engine, runner id, and the profile's declared toolchains. A tree
+  built for one ABI is never handed to a container built for another; a changed lockfile is a safe
+  miss. A vanished cache entry is also a miss (the launch installs), never a failure.
+- **Task-owned writable storage**: a restored tree lives under the preview state dir
+  (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
+  belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
+  recreated, never dereferenced. Each task keeps at most `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2) trees;
+  eviction is oldest-first and never touches another task's tree.
+- **Publish after readiness**: a snapshot is published only once the environment is ready, so a
+  launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
+- **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
+  an empty userconfig — a private registry `_authToken` can neither be used nor copied into a
+  snapshot), `HUSKY=0`, and no corepack auto-pin. A trusted registry can be pinned with
+  `KANBAN_PREVIEW_REGISTRY`; only `https://` URLs without embedded credentials are honored, and a
+  refused value is reported, not silently ignored.
+- **`KANBAN_WORKTREE_DEPS_INSTALL=off` is honored**: with installs off (or `prepare: cache_only`),
+  a cache miss is reported as a miss with the reason and the fix — the launch is not pretending to
+  be warm.
+
+### Services, credentials, and retained data
+
+- The ownership record is written **before** the first service container exists and names the
+  planned volumes and services, so release, restart, task cleanup, project removal, and startup
+  reconciliation all work from it. A failed partial launch releases what came up; an ephemeral
+  volume is destroyed with its generation.
+- Generated passwords are per-generation, never persisted (not in the profile, ownership record,
+  status responses, or logs — they join the redaction set), and the app env is composed *after* the
+  operator's entries so a profile cannot shadow where a service points.
+- **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
+  thing `data.mode: retained` means. Retained data is removed only by the explicit reset
+  (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
+  live and is scoped to one task) or by project cleanup, which removes the retained data of every
+  generation the profiles declared.
+- The status response carries the launch report the acceptance asks for: progress entries
+  (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
+  cache key, duration), per-service states, and the retained quota.
+
+### Adapting a real app (the operator guide)
+
+1. Pick the service image(s) and declare them with an explicit `readiness` command that exists in
+   that image (`pg_isready -q -U postgres` for `postgres:*`, `redis-cli ping` for `redis:*`).
+2. Declare `dependencies.roots` for every lockfile-owning directory and `toolchains` for the Node
+   major the image provides.
+3. Write `setup.migrate`/`setup.seed` as deterministic commands against the app image or the service
+   container (`runsOn: "service"`), using only synthetic data. Seed steps must not need network
+   access beyond what the profile already allows.
+4. Point the app at the sidecar with a dev-only `env` entry (e.g. `API_URL`) or the generated
+   `<PREFIX>_URL`/`DATABASE_URL`; never hard-code a host in the image.
+5. For a database you want to keep across restarts, set `data.mode: retained` with a
+   `retentionMb` you can justify; otherwise leave it `ephemeral`. Document that "Reset data" is the
+   only way to discard retained data short of deleting the project.
+
+### Cache size and eviction
+
+The shared snapshot cache (`<state root>/dep-cache/entries`) is bounded by the worktree dependency
+layer's existing pruning; preview trees add a per-task cap (2) with oldest-first eviction. Publish
+replaces an entry only by renaming the stale one aside, so a concurrent restore always sees either
+the whole old entry or the whole new one. Runner/network prerequisites are unchanged from ER-01:
+a container engine on PATH and the private generation network.
+
+### Rollback
+
+Set `services: []` and `setup: {}` (or delete the `preview` key entirely) and the profile is an
+ER-04 profile again: launches skip dependency preparation and service provisioning, and retained
+volumes can be discarded with the project or with `resetTaskEnvironmentData`. `KANBAN_PREVIEW_REGISTRY`
+is only read during preview installs.
+
 ## Verification
 
 | Suite | Covers |

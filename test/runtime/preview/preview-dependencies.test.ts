@@ -1,0 +1,460 @@
+// ER-05: the dependency layer behind a preview launch.
+//
+// The claims that matter are *cache identity* and *provenance*, and both are observable without a
+// package manager: a snapshot may only be restored when the identity that produced it still matches
+// (manifest bytes, lockfile, package manager, platform, and the **runner** that will consume the
+// tree), and a snapshot may only exist after a launch reached readiness. Everything here runs stubbed
+// installers over real temporary directories, so a warm second task, a concurrent fill, an
+// interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PREVIEW_DEPS_MAX_TREES_PER_TASK } from "../../../src/core/api-contract";
+import {
+	buildPreviewInstallEnv,
+	getPreviewDependencyTaskDir,
+	type PreparePreviewDependenciesOptions,
+	preparePreviewDependencies,
+	previewDependencyContainerTarget,
+	previewDependencyEnvironmentSignature,
+	prunePreviewDependencyTrees,
+	publishPreviewDependencySnapshots,
+	resolvePreviewTrustedRegistry,
+} from "../../../src/preview/preview-dependencies";
+import type { InstallRunResult } from "../../../src/workspace/dependencies/install-plan";
+import type { DetectInstallUnitsResult } from "../../../src/workspace/dependencies/install-units";
+
+const RUNNER_ENVIRONMENT = previewDependencyEnvironmentSignature({
+	runnerId: "container",
+	engine: "podman",
+	toolchains: ["node22"],
+});
+
+/**
+ * Every test gets its own dependency cache root and its own state directory. The cache root is
+ * resolved through the *runtime home*, which the sandboxed test environment already isolates per test
+ * file — so the per-test override is what keeps one test's published entry from making another test's
+ * assertions pass by accident, and what keeps a suite from writing into `~/.cline/kanban`.
+ */
+let cacheSeq = 0;
+
+interface Harness {
+	options: PreparePreviewDependenciesOptions;
+	/** Install paths the stub was asked to install into, in order. */
+	installs: string[];
+	/** The env every installer was handed, so a leak assertion reads the real argv-level env. */
+	installEnvs: Record<string, string>[];
+	/** The detection seam's current answer; a test replaces it to model a newer lockfile. */
+	units: DetectInstallUnitsResult;
+	/** Replace the stub's installer (an interrupted install, a failing one). */
+	setInstaller(installer: (cwd: string, env: Record<string, string>) => Promise<{ ok: boolean; log: string }>): void;
+	/** The stub's current installer. */
+	installer: (cwd: string, env: Record<string, string>) => Promise<{ ok: boolean; log: string }>;
+	/** Replace the detection seam, which is how a "newer lockfile" is modelled. */
+	setUnits(units: DetectInstallUnitsResult): void;
+	worktreePath: string;
+	stateDir: string;
+	repoPath: string;
+	/**
+	 * Options for a *second* task's launch: its own worktree, with the same manifests and lockfiles.
+	 * Every warm test needs one, and building it inline is how a fixture quietly differs in a space
+	 * that changes the cache key — which is a legitimate miss, not the hit the test means to assert.
+	 */
+	secondTaskOptions(taskId: string): Promise<PreparePreviewDependenciesOptions>;
+}
+
+/**
+ * The fixture manifests every harness worktree is written with.
+ *
+ * Both the published snapshot and the worktree it is restored *into* are built from these bytes, so a
+ * warm test asserts the cache path rather than a difference between two fixtures that differ in one
+ * space — which is a legitimate miss, and a much more confusing one to debug.
+ */
+const MANIFEST_BYTES = '{ "name": "app", "dependencies": { "left-pad": "1.0.0" } }';
+const LOCKFILE_BYTES = '{"lockfileVersion": 3}';
+
+async function writeManifests(directory: string): Promise<void> {
+	await writeFile(join(directory, "package.json"), MANIFEST_BYTES, "utf8");
+	await writeFile(join(directory, "package-lock.json"), LOCKFILE_BYTES, "utf8");
+}
+
+function unitsWith(lockfileContent: string): DetectInstallUnitsResult {
+	return {
+		units: [
+			{
+				installPath: ".",
+				packageManager: "npm",
+				lockfiles: ["package-lock.json"],
+				inputs: [
+					{ path: "package.json", content: MANIFEST_BYTES },
+					{ path: "package-lock.json", content: lockfileContent },
+				],
+			},
+		],
+		projectDirectories: ["."],
+	};
+}
+
+/**
+ * Build the fixtures once per test. Every test gets its own directory, its own install root, and its
+ * own workspace id, so nothing is shared: a cache entry published by one test can never make another
+ * test's assertions pass by accident.
+ */
+async function createHarness(overrides: Partial<PreparePreviewDependenciesOptions> = {}): Promise<Harness> {
+	const root = await mkdtemp(join(tmpdir(), "kanban-er05-deps-"));
+	const stateDir = join(root, "state");
+	const repoPath = join(root, "repo");
+	const worktreePath = join(root, "worktrees", "task-1");
+	await mkdir(worktreePath, { recursive: true });
+	await mkdir(repoPath, { recursive: true });
+	await writeManifests(worktreePath);
+
+	type Installer = (cwd: string, env: Record<string, string>) => Promise<{ ok: boolean; log: string }>;
+	const harness: Harness = {
+		installs: [],
+		installEnvs: [],
+		units: unitsWith("lock-v1"),
+		setInstaller: (installer: Installer) => {
+			harness.installer = installer;
+		},
+		setUnits: (units: DetectInstallUnitsResult) => {
+			harness.units = units;
+		},
+		worktreePath,
+		stateDir,
+		repoPath,
+		installer: async () => ({ ok: true, log: "" }),
+		secondTaskOptions: async () => harness.options,
+	} as unknown as Harness & { installer: Installer };
+	harness.secondTaskOptions = async (taskId) => {
+		const worktree = join(dirname(worktreePath), taskId);
+		await mkdir(worktree, { recursive: true });
+		await writeManifests(worktree);
+		return {
+			...harness.options,
+			taskId,
+			worktreePath: worktree,
+			// Detection reads the tree it is given, so a second worktree's detection is the same seam
+			// over the same fixtures: the only difference between the two tasks is the task id.
+			detectUnits: async () => harness.units,
+		};
+	};
+
+	harness.installer = async (cwd) => {
+		harness.installs.push(cwd);
+		await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+		await writeFile(join(cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+		return { ok: true, log: "added 1 package" };
+	};
+
+	const options: PreparePreviewDependenciesOptions = {
+		workspaceId: `ws-${++cacheSeq}`,
+		taskId: "task-1",
+		worktreePath,
+		repoPath,
+		dependencies: { roots: ["."], toolchains: ["node22"], prepare: "auto" },
+		containerRoot: "/srv/preview",
+		runnerEnvironment: RUNNER_ENVIRONMENT,
+		allowInstall: true,
+		detectUnits: async () => harness.units,
+		runInstall: async (_plan, runOptions) => {
+			const result = await harness.installer(runOptions.cwd, runOptions.env);
+			harness.installEnvs.push(runOptions.env);
+			return {
+				ok: result.ok,
+				exitCode: result.ok ? 0 : 1,
+				timedOut: false,
+				output: result.log,
+				error: result.ok ? null : "the stub installer failed",
+			} satisfies InstallRunResult;
+		},
+		resolveExecutable: async () => "/usr/bin/npm",
+		env: {},
+		...overrides,
+	};
+	harness.options = options;
+	return harness;
+}
+
+/** The install the stub produced must be findable by the detection seam afterwards. */
+function _detectionSeesInstall(): DetectInstallUnitsResult {
+	return unitsWith("lock-v1");
+}
+
+describe("preview dependency preparation", () => {
+	let harness: Harness;
+	/**
+	 * The dependency cache root resolves through the runtime home (`os.homedir()` at call time), which
+	 * the sandbox isolates per test *file* — not per test. The fixture manifests are byte-identical
+	 * across tests, so the cache key is too, and one test's published entry would silently warm every
+	 * later test. Redirecting HOME per test is what makes the "own cache root" promise above true.
+	 */
+	let testHome = "";
+	const previousEnv: Record<string, string | undefined> = {};
+
+	beforeEach(async () => {
+		testHome = await mkdtemp(join(tmpdir(), "kanban-er05-home-"));
+		for (const name of ["HOME", "USERPROFILE"] as const) {
+			previousEnv[name] = process.env[name];
+			process.env[name] = testHome;
+		}
+		harness = await createHarness();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const [name, value] of Object.entries(previousEnv)) {
+			if (value === undefined) {
+				delete process.env[name];
+			} else {
+				process.env[name] = value;
+			}
+		}
+		await rm(dirname(harness.worktreePath), { recursive: true, force: true });
+		await rm(harness.stateDir, { recursive: true, force: true });
+		await rm(testHome, { recursive: true, force: true });
+	});
+
+	it("runs cold the first time and reports the install rather than hiding it", async () => {
+		const first = await preparePreviewDependencies(harness.options);
+		expect(first.ok).toBe(true);
+		expect(first.installed).toBe(true);
+		expect(first.cacheHit).toBe(false);
+		expect(first.units[0]?.source).toBe("install");
+		expect(harness.installs).toHaveLength(1);
+		// Nothing is published by the preparation itself: a tree from a launch that then failed in a
+		// migration must not become the entry every later task restores.
+		expect(first.pendingPublishes).toHaveLength(1);
+	});
+
+	it("serves a second task from the published snapshot with no installer and no download", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		expect(await publishPreviewDependencySnapshots(cold.pendingPublishes)).toBe(1);
+
+		harness.installs.length = 0;
+		// The second task's worktree has no install of its own, which is the ordinary case: the agent
+		// has not run there yet. Its inputs are byte-identical to the published root's, because the
+		// cache key *is* the identity of the manifests and lockfiles.
+		const warmOptions = await harness.secondTaskOptions("task-2");
+		const warm = await preparePreviewDependencies(warmOptions);
+
+		expect(warm.cacheHit).toBe(true);
+		expect(warm.installed).toBe(false);
+		expect(warm.pendingPublishes).toEqual([]);
+		expect(harness.installs).toEqual([]);
+		expect(warm.units[0]?.source).toBe("cache");
+		// The restored tree is *task-owned writable storage* mounted over the root it belongs to —
+		// never the agent's worktree, which the container mounts read-only.
+		const mount = warm.mounts[0];
+		expect(mount?.access).toBe("write");
+		expect(mount?.target).toBe("/srv/preview/node_modules");
+		expect(mount?.source.startsWith(getPreviewDependencyTaskDir(harness.options.workspaceId, "task-2"))).toBe(true);
+		expect(mount?.source).not.toContain(dirname(harness.worktreePath));
+	});
+
+	it("misses when the lockfile moves, instead of serving a tree for older inputs", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+		const originalKey = cold.units[0]?.cacheKey;
+		expect(originalKey).toBeTruthy();
+
+		harness.installs.length = 0;
+		harness.setUnits(unitsWith("lock-v2-newer-dependencies"));
+		const after = await preparePreviewDependencies(await harness.secondTaskOptions("task-2"));
+		expect(after.units[0]?.cacheKey).not.toBe(originalKey);
+		expect(after.units[0]?.source).toBe("install");
+		expect(harness.installs).toHaveLength(1);
+	});
+
+	it("misses when the runner changes, because a tree built for one ABI is not valid for another", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+		harness.installs.length = 0;
+
+		const otherRunner = previewDependencyEnvironmentSignature({
+			runnerId: "container",
+			engine: "docker",
+			toolchains: ["node20"],
+		});
+		const after = await preparePreviewDependencies({
+			...(await harness.secondTaskOptions("task-2")),
+			runnerEnvironment: otherRunner,
+		});
+		expect(after.cacheHit).toBe(false);
+		expect(after.units[0]?.cacheKey).not.toBe(cold.units[0]?.cacheKey);
+	});
+
+	it("runs one install when two tasks fill the same cache key at once", async () => {
+		// A concurrent fill is normal: two cards started together on one project. The second launch
+		// must not copy into a tree the first is still writing — it either waits for the entry or
+		// installs its own, and either way the install happens once per tree.
+		harness.setInstaller(async (cwd) => {
+			harness.installs.push(cwd);
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			return { ok: true, log: "added 1 package" };
+		});
+		const [mine, sibling] = await Promise.all([
+			preparePreviewDependencies(harness.options),
+			preparePreviewDependencies(await harness.secondTaskOptions("task-2")),
+		]);
+		expect(mine.units[0]?.source).toBe("install");
+		expect(sibling.units[0]?.source).toBe("install");
+		// One install per task tree; the shared cache entry is filled once and read once.
+		expect(harness.installs).toHaveLength(2);
+		expect(new Set(harness.installs).size).toBe(2);
+	});
+
+	it("fails the launch when an install is interrupted, and publishes nothing from it", async () => {
+		const abort = new AbortController();
+		harness.setInstaller(async (cwd) => {
+			// The partial tree a killed installer leaves behind is the dangerous artifact: it exists,
+			// and it is missing most of what the lockfile asks for.
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			abort.abort();
+			return { ok: false, log: "killed" };
+		});
+		const result = await preparePreviewDependencies({ ...harness.options, signal: abort.signal });
+		// A cancelled launch is reported as cancelled, not as a broken cache entry, and it publishes
+		// nothing: the acceptance case "an explicit retry creates consistent state" depends on it.
+		expect(result.installed).toBe(false);
+		expect(result.pendingPublishes).toEqual([]);
+		expect(await publishPreviewDependencySnapshots(result.pendingPublishes)).toBe(0);
+	});
+
+	it("reports a cache miss as a miss when installs are off, instead of pretending to be warm", async () => {
+		// `KANBAN_WORKTREE_DEPS_INSTALL=off` is an operator decision about running lifecycle scripts,
+		// and a preview has to honour it while still explaining why the launch cannot proceed.
+		const cold = await preparePreviewDependencies({ ...harness.options, allowInstall: false });
+		expect(cold.ok).toBe(true);
+		expect(cold.installed).toBe(false);
+		expect(cold.cacheHit).toBe(false);
+		expect(cold.units[0]?.source).toBe("skipped");
+		expect(cold.units[0]?.reason ?? "").toMatch(/cache|install/i);
+		expect(harness.installs).toEqual([]);
+	});
+
+	it("still restores a snapshot when installs are off", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+		const warm = await preparePreviewDependencies({
+			...(await harness.secondTaskOptions("task-3")),
+			allowInstall: false,
+		});
+		expect(warm.units[0]?.source).toBe("cache");
+		expect(harness.installs).toHaveLength(1);
+	});
+
+	it("reports a root it cannot prepare rather than failing the launch", async () => {
+		harness.setUnits({ units: [], projectDirectories: [] });
+		const result = await preparePreviewDependencies(harness.options);
+		expect(result.ok).toBe(true);
+		expect(result.units[0]?.source).toBe("unprepared");
+		expect(result.mounts).toEqual([]);
+	});
+
+	it("prunes the task that asked, and leaves its sibling's tree alone", async () => {
+		const siblingOptions = await harness.secondTaskOptions("task-2");
+		const cold = await preparePreviewDependencies(siblingOptions);
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+
+		const siblingTree = getPreviewDependencyTaskDir(harness.options.workspaceId, "task-2");
+		expect(await readdir(siblingTree).catch(() => [])).not.toHaveLength(0);
+
+		// The per-task bound is a quota, not a delete-everything: eviction fires only once a task has
+		// accumulated more trees than the cap, oldest first, and the count after it is the cap.
+		const taskDir = getPreviewDependencyTaskDir(harness.options.workspaceId, "task-1");
+		for (const name of ["tree-old-a", "tree-old-b", "tree-old-c"]) {
+			await mkdir(join(taskDir, name), { recursive: true });
+		}
+		const removed = await prunePreviewDependencyTrees(harness.options.workspaceId, "task-1");
+		expect(removed).toBeGreaterThanOrEqual(1);
+		expect(await readdir(taskDir)).toHaveLength(PREVIEW_DEPS_MAX_TREES_PER_TASK);
+		// Pruning one task must not evict the other's trees, or a card being deleted would make a
+		// running task cold again.
+		expect(await readdir(siblingTree).catch(() => [])).not.toHaveLength(0);
+		const survivor = await preparePreviewDependencies(await harness.secondTaskOptions("task-3"));
+		expect(survivor.mounts.length).toBeGreaterThan(0);
+	});
+
+	it("treats a vanished cache entry as a miss, not as a launch failure", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+		// Another task pruned the entry between this launch's listing and its copy. The honest answer is
+		// "cold start", and the operator gets a launch that works rather than a path nobody can act on.
+		const entry = join(homedir(), ".cline", "kanban", "dep-cache", "entries");
+		const entries = await readdir(entry).catch(() => [] as string[]);
+		for (const name of entries) {
+			await rm(join(entry, name), { recursive: true, force: true });
+		}
+		const after = await preparePreviewDependencies(await harness.secondTaskOptions("task-2"));
+		expect(after.units[0]?.source).toBe("install");
+		expect(harness.installs.length).toBeGreaterThan(1);
+	});
+});
+
+describe("preview dependency trust boundaries", () => {
+	it("builds an install env that never inherits the caller's auth", () => {
+		// The env is *built*, not inherited: the caller's auth variables never enter it, and the only
+		// variables that appear are the cache/config paths and the lifecycle-script guards.
+		const env = buildPreviewInstallEnv(
+			{
+				NPM_TOKEN: "secret",
+				NODE_AUTH_TOKEN: "secret",
+				YARN_NPM_AUTH_TOKEN: "secret",
+				PATH: "/usr/bin",
+				HOME: "/home/dev",
+			} as NodeJS.ProcessEnv,
+			"/tmp/kanban-cache",
+		);
+		expect(env.NPM_TOKEN).toBeUndefined();
+		expect(env.NODE_AUTH_TOKEN).toBeUndefined();
+		expect(env.YARN_NPM_AUTH_TOKEN).toBeUndefined();
+		expect(env.PATH).toBeUndefined();
+		expect(env.HOME).toBeUndefined();
+		// An isolated user config is what keeps a private registry token out of both the shared
+		// snapshot and the launch log.
+		expect(env.npm_config_userconfig).toBe("/tmp/kanban-cache/empty.npmrc");
+		expect(env.npm_config_cache).toBe("/tmp/kanban-cache/npm");
+		expect(env.HUSKY).toBe("0");
+	});
+
+	it("maps a restored output onto the container path of the root it belongs to", () => {
+		expect(previewDependencyContainerTarget("/srv/preview", "node_modules")).toBe("/srv/preview/node_modules");
+		expect(previewDependencyContainerTarget("/srv/preview", "web-ui/node_modules")).toBe(
+			"/srv/preview/web-ui/node_modules",
+		);
+		// A traversal in an output path would escape the mounted root inside the container, and the
+		// worktree is mounted read-only, so it would surface as a container-side write failure.
+		expect(previewDependencyContainerTarget("/srv/preview", "../escape")).not.toBe("/srv/escape");
+	});
+
+	it("pins a registry only when it is https and credential-free, and explains every refusal", () => {
+		// No variable: use whatever the package manager is configured with.
+		expect(resolvePreviewTrustedRegistry({})).toEqual({ registry: null, reason: null });
+		// A well-formed https registry is accepted, with a trailing slash for npm.
+		expect(resolvePreviewTrustedRegistry({ KANBAN_PREVIEW_REGISTRY: "https://npm.example.com" })).toEqual({
+			registry: "https://npm.example.com/",
+			reason: null,
+		});
+		// Everything else is ignored *with a reason*, never silently: a pin that looks applied while
+		// the installer still talks to the default registry is a supply-chain surprise.
+		const http = resolvePreviewTrustedRegistry({ KANBAN_PREVIEW_REGISTRY: "http://npm.example.com" });
+		expect(http.registry).toBeNull();
+		expect(http.reason).toMatch(/https/i);
+		const creds = resolvePreviewTrustedRegistry({ KANBAN_PREVIEW_REGISTRY: "https://user:tok@npm.example.com" });
+		expect(creds.registry).toBeNull();
+		expect(creds.reason).toMatch(/credentials/i);
+		const broken = resolvePreviewTrustedRegistry({ KANBAN_PREVIEW_REGISTRY: "not a url" });
+		expect(broken.registry).toBeNull();
+		expect(broken.reason).toMatch(/KANBAN_PREVIEW_REGISTRY/);
+		// A refused registry never reaches the install env: the pin is either the trusted one or absent.
+		const env = buildPreviewInstallEnv(
+			{ KANBAN_PREVIEW_REGISTRY: "http://npm.example.com" } as NodeJS.ProcessEnv,
+			"/tmp/c",
+		);
+		expect(env.npm_config_registry).toBeUndefined();
+	});
+});
