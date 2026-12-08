@@ -216,6 +216,66 @@ describe("usePreviewEnvironment (ER-03)", () => {
 		expect(latest?.status?.state).toBe("starting");
 	});
 
+	it("polls while a launch is pending, even though the cached status says stopped", async () => {
+		// The Start-from-stopped case. `preview.startTaskEnvironment` is held open by
+		// `TaskPreviewService.start()` through the image pull and the readiness wait, so nothing answers
+		// for minutes, and the status the pane still holds under that click is `stopped` — a state the
+		// polling rule calls unpollable. Narrowed to the cached state alone, the pane showed "Stopped" for
+		// the whole launch: no stage line, no log updates, `previewMayBeStopped` false, so Stop stayed
+		// disabled and never read **Cancel startup** — the cancel path was unreachable from the pane that
+		// started the launch.
+		api.getTaskStatus.mockResolvedValue(makePreviewStatus({ state: "stopped", generationId: null }));
+		const pending = deferred<{
+			ok: boolean;
+			taskId: string;
+			state: "starting";
+			generationId: string;
+			changed: boolean;
+			blockers: string[];
+		}>();
+		api.startTaskEnvironment.mockReturnValue(pending.promise);
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+
+		const openedWith = api.getTaskStatus.mock.calls.length;
+		const logsOpenedWith = api.getTaskLogs.mock.calls.length;
+		let launch: Promise<unknown> | null = null;
+		await act(async () => {
+			launch = latest?.start() ?? null;
+			await Promise.resolve();
+		});
+		expect(latest?.pendingActions).toContain("start");
+
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(4_000);
+		});
+
+		// Still no answer, still `stopped`, and yet the pane is following its own launch.
+		expect(latest?.pendingActions).toContain("start");
+		expect(latest?.status?.state).toBe("stopped");
+		expect(api.getTaskStatus.mock.calls.length).toBeGreaterThan(openedWith + 1);
+		expect(api.getTaskLogs.mock.calls.length).toBeGreaterThan(logsOpenedWith + 1);
+
+		// Once the launch answers, the widened rule is spent: a stopped environment goes back to being
+		// re-checked when the operator revisits the pane, not every tick.
+		await act(async () => {
+			pending.resolve({
+				ok: true,
+				taskId: "task-1",
+				state: "starting",
+				generationId: "g1",
+				changed: true,
+				blockers: [],
+			});
+			await launch;
+		});
+		vi.clearAllMocks();
+		api.getTaskStatus.mockResolvedValue(makePreviewStatus({ state: "stopped", generationId: null }));
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(10_000);
+		});
+		expect(api.getTaskStatus).not.toHaveBeenCalled();
+	});
+
 	it("never fires a second launch while the first is in flight", async () => {
 		const pending = deferred<{
 			ok: boolean;

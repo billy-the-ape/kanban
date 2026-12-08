@@ -516,10 +516,19 @@ Two consequences worth knowing while debugging:
 - A pane that is not the view on screen reads nothing at all. The detail view keeps it
   mounted (so an authorized frame survives a trip to the changes view) but CSS-hidden,
   and the hook refuses to poll while hidden or while the document is backgrounded.
-- Polling is fast only while a generation is transitional (`starting`, `stopping`). An
-  idle or ready generation is re-checked when the operator comes back to the tab, not on
-  a timer, so a status that looks stale after a minute is the pane behaving correctly,
-  and **Re-check** is the manual version of the same read.
+- Polling is fast while a generation is transitional (`starting`, `stopping`) **or while this
+  pane has a launch outstanding**. The launch clause is not redundant with the state clause:
+  `preview.startTaskEnvironment` is held open by `TaskPreviewService.start()` through the image pull
+  and the readiness wait, so the mutation's answer — and the first fresh status with it — can be
+  minutes away, while the status still cached under a Start-from-stopped click is `stopped`, a state
+  the state rule alone calls unpollable. Narrow the timer to the cached state and the pane shows
+  "Stopped" for the whole launch: no stage line, no log updates, and `previewMayBeStopped` false, so
+  Stop stays disabled and never reads **Cancel startup** — the cancel becomes unreachable from the
+  very pane that started the launch. Restart from `ready` mirrors it (the pane keeps claiming
+  "Running"). Only launches widen the rule; a stop is quick and its own mutation lands the new state.
+  Otherwise an idle or ready generation is re-checked when the operator comes back to the tab, not on
+  a timer, so a status that looks stale after a minute is the pane behaving correctly, and **Re-check**
+  is the manual version of the same read.
 - A read that fails **keeps showing the last good answer** beside its error: all five
   reads pass `retainDataOnError`. This is not cosmetic — `pollMs` is derived from the status
   *state*, so a failed status read that discarded its data turned the interval off for good,
@@ -741,11 +750,12 @@ reason, the frame URL and its capabilities, secret-reference display, override s
 the anchor carry the frame's name and `no-referrer`, a non-HTTPS target is refused, a blocked
 popup is reported), `web-ui/src/hooks/use-preview-environment.test.tsx` (reads and **no**
 mutation while the pane is merely open, nothing at all while hidden, a re-check on revisit,
-polling bound to transitional states, a duplicate Start refused client-side),
+polling bound to transitional states *and* to a launch this pane started,
+a duplicate Start refused client-side),
 `web-ui/src/components/detail-panels/preview-panel.test.tsx` (disabled Start reasons, one
 launch per click, Stop/Restart/Retry, the sandbox and Permissions Policy on the frame,
 authorize-then-mount ordering, no frame on a gateway error, the frame dropped with the
-generation, the same frame across the expand toggle, override save/reset),
+generation, a launch started from a stopped card made cancellable by what the pane itself polls, the same frame across the expand toggle, override save/reset),
 `web-ui/src/components/shared/preview-profile-settings.test.tsx` (project defaults surface,
 refusals naming their field, and **no** field for gateway addressing or trust),
 `web-ui/src/components/shared/preview-environment-primitives.test.tsx` (the environment-entry

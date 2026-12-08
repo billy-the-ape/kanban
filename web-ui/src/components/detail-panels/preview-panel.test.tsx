@@ -193,6 +193,9 @@ beforeEach(() => {
 afterEach(() => {
 	act(() => root.unmount());
 	container.remove();
+	// One test drives the polling interval with fake timers; that must not leak into the next file's
+	// or test's real-timer assumptions.
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.clearAllMocks();
 });
@@ -343,6 +346,71 @@ describe("PreviewPanel: explicit lifecycle (ER-03 acceptance)", () => {
 		});
 		await flush();
 		expect(byAttr("data-preview-start")?.textContent).toContain("Start environment");
+	});
+
+	it("cancels a launch it started from a stopped card, using only what the pane polls", async () => {
+		// The composition the round-6 pair of tests still missed: the panel refuses to show a cancel the
+		// *hook* has not made visible. Start was pressed on a `stopped` card, so the last status the pane
+		// holds is a non-transient one, which the polling rule alone calls unpollable — while the start
+		// mutation stays open for the whole pull and readiness wait. Narrow the timer to the cached state
+		// and the pane sits on "Stopped" for minutes: no stage line, no log updates, `previewMayBeStopped`
+		// false, so Stop is disabled and reads "Stop environment", never **Cancel startup**. Only the
+		// runtime's own status read (which the widened interval performs) turns it into a cancel.
+		vi.useFakeTimers();
+		try {
+			api.getTaskStatus
+				.mockResolvedValueOnce(statusResponse({ state: "stopped", generationId: null, gatewayUrl: null }))
+				.mockResolvedValue(
+					statusResponse({ state: "starting", generationId: "gen-1", stage: "container_starting" }),
+				);
+			let resolveStart: ((value: unknown) => void) | null = null;
+			api.startTaskEnvironment.mockImplementation(
+				() =>
+					new Promise((resolve) => {
+						resolveStart = resolve;
+					}),
+			);
+			await renderPanel();
+			await flush();
+			expect(byAttr("data-preview-stage")?.textContent ?? "").not.toContain("Started the environment");
+			expect(byAttr("data-preview-stop")?.textContent).toContain("Stop environment");
+			expect(byAttr("data-preview-stop")?.hasAttribute("disabled")).toBe(true);
+
+			click(byAttr("data-preview-start"));
+			await flush();
+			// Nothing has come back yet, exactly as during a cold image pull.
+			expect(byAttr("data-preview-start")?.textContent).toContain("Starting…");
+			expect(byAttr("data-preview-stop")?.hasAttribute("disabled")).toBe(true);
+
+			// The interval the launch itself earned fires: the pane learns the truth without a click.
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(2_000);
+			});
+
+			expect(api.getTaskStatus.mock.calls.length).toBeGreaterThan(1);
+			expect(byAttr("data-preview-stage")?.textContent).toContain("Started the environment");
+			const stop = byAttr("data-preview-stop");
+			expect(stop?.textContent).toContain("Cancel startup");
+			expect(stop?.hasAttribute("disabled")).toBe(false);
+			click(stop);
+			await flush();
+			expect(api.stopTaskEnvironment).toHaveBeenCalledTimes(1);
+
+			act(() => {
+				resolveStart?.({
+					ok: false,
+					taskId: "task-1",
+					state: "stopped",
+					generationId: null,
+					changed: false,
+					blockers: ["the launch was cancelled"],
+				});
+			});
+			await flush();
+			expect(byAttr("data-preview-start")?.textContent).toContain("Start environment");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("renders a gateway open that threw instead of rejecting into nothing", async () => {

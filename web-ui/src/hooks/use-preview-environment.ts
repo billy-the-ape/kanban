@@ -250,9 +250,26 @@ export function usePreviewEnvironment(input: {
 		]);
 	}, [effectiveQuery, logsQuery, overrideQuery, projectProfileQuery, statusQuery]);
 
-	// Only a state the lifecycle leaves on its own deserves a timer; a stopped or
-	// ready environment is polled by revisiting the pane, not forever.
-	const pollMs = isTransientPreviewState(statusQuery.data?.state) ? PREVIEW_ACTIVE_POLL_INTERVAL_MS : null;
+	// Declared above the interval rather than beside `runAction`, because the interval has to know
+	// whether a launch is outstanding (see `launchPending` below). `inFlightRef` stays with
+	// `runAction`, which is its only reader.
+	const [pendingActions, setPendingActions] = useState<PreviewActionName[]>([]);
+
+	// Only a state the lifecycle leaves on its own deserves a timer; a stopped or ready
+	// environment is polled by revisiting the pane, not forever — *except while this pane is the
+	// reason a launch is running*. `preview.startTaskEnvironment` is held open by
+	// `TaskPreviewService.start()` through the image pull and the readiness wait, so the mutation
+	// answer (and with it the first fresh status) can be minutes away, and the status still cached
+	// under a Start-from-stopped click is `stopped`/`absent` — a state the rule above calls
+	// unpollable. Without the launch clause the pane showed "Stopped" for the whole launch: no stage
+	// line, no log updates, and `previewMayBeStopped` false, so the Stop button stayed disabled and
+	// never read **Cancel startup** — the cancel path this file exists to keep reachable was
+	// unreachable from the pane that started the launch. Restart from `ready` had the mirror
+	// problem (the pane kept claiming "Running"). Only launches widen the rule: a stop is quick and
+	// its own mutation lands the new state.
+	const launchPending = pendingActions.some((name) => PREVIEW_LAUNCH_ACTIONS.includes(name));
+	const pollMs =
+		isTransientPreviewState(statusQuery.data?.state) || launchPending ? PREVIEW_ACTIVE_POLL_INTERVAL_MS : null;
 	useInterval(
 		() => {
 			void statusQuery.refetch();
@@ -284,9 +301,7 @@ export function usePreviewEnvironment(input: {
 		void refetchAll();
 	}, [enabled, refetchAll]);
 
-	const [pendingActions, setPendingActions] = useState<PreviewActionName[]>([]);
 	const inFlightRef = useRef<PreviewActionName[]>([]);
-
 	const runAction = useCallback(
 		async (
 			kind: PreviewActionName,
