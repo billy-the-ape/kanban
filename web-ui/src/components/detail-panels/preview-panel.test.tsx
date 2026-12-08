@@ -575,6 +575,78 @@ describe("PreviewPanel: authorized frame (ER-03 × ER-02)", () => {
 		expect(submits).toHaveLength(0);
 	});
 
+	it("discards a refused Open whose generation was stopped while it was in flight", async () => {
+		// Round 6 gave a refused/thrown Open a rendered refusal, and that exposed this path: the
+		// generation effect cleared the spinner but left the request counter alone, so a late refusal
+		// for the retired generation still matched `requestId` and painted "could not authorize …
+		// Nothing was started" on a pane with no live generation, where nothing cleared it until the
+		// next Open.
+		setReads(readyStatus);
+		let resolveRefusal: ((value: ReturnType<typeof makePreviewGatewayOpen>) => void) | null = null;
+		api.openGatewayEnvironment.mockImplementationOnce(
+			() =>
+				new Promise<ReturnType<typeof makePreviewGatewayOpen>>((resolve) => {
+					resolveRefusal = resolve;
+				}),
+		);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+		expect(api.openGatewayEnvironment).toHaveBeenCalledTimes(1);
+
+		api.getTaskStatus.mockResolvedValue(statusResponse({ state: "stopped", generationId: null, gatewayUrl: null }));
+		recheck();
+		await flush();
+		expect(byTestId("preview-open-error")).toBeNull();
+
+		// The refusal for the generation that no longer exists lands afterwards.
+		await act(async () => {
+			resolveRefusal?.(makePreviewGatewayOpen({ ok: false, reason: "the gateway refused this generation." }));
+			await Promise.resolve();
+		});
+		await flush();
+
+		expect(byTestId("preview-open-error")).toBeNull();
+		expect(container.textContent).not.toContain("Nothing was started");
+		expect(container.querySelector('[role="status"]')).toBeNull();
+	});
+
+	it("discards a thrown Open whose generation was restarted while it was in flight", async () => {
+		setReads(readyStatus);
+		let rejectOpen: ((error: Error) => void) | null = null;
+		api.openGatewayEnvironment.mockImplementationOnce(
+			() =>
+				new Promise<ReturnType<typeof makePreviewGatewayOpen>>((_resolve, reject) => {
+					rejectOpen = reject;
+				}),
+		);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+
+		api.getTaskStatus.mockResolvedValue(
+			statusResponse({
+				state: "ready",
+				generationId: "gen-2",
+				stage: "ready",
+				gatewayUrl: "https://gen2.preview.example.ts.net",
+				entryPath: "/",
+			}),
+		);
+		recheck();
+		await flush();
+
+		await act(async () => {
+			rejectOpen?.(new Error("socket hang up"));
+			await Promise.resolve();
+		});
+		await flush();
+
+		// The replacement generation is on screen, unretraced by the retired request's failure.
+		expect(byTestId("preview-open-error")).toBeNull();
+		expect(container.textContent).not.toContain("socket hang up");
+	});
+
 	it("answers only the generation on screen when Restart replaces it mid-flight", async () => {
 		setReads(readyStatus);
 		let resolveStaleOpen: ((value: ReturnType<typeof makePreviewGatewayOpen>) => void) | null = null;

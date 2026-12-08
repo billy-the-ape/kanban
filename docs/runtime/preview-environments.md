@@ -592,7 +592,14 @@ document of task A under task B would be worse than an empty one). A gateway ope
 **throws** — a dropped connection, a 500, a runtime that died mid-request — is rendered as
 the refusal it is: every caller runs `void handleOpen()`, so a throw used to escape as an
 unhandled rejection with the spinner cleared and nothing on screen, which is
-indistinguishable from "nothing happened".
+indistinguishable from "nothing happened". That rendering is
+qualified by the same two guards as the refused response, and **retiring a generation invalidates
+the request outright**: the generation effect bumps `openRequestRef` itself, so a late answer for a
+generation that has gone away is dropped whether it succeeds, refuses, or throws. It used to do only
+half of that — it cleared the spinner while the request id still matched — so a late refusal drew
+*Kanban could not authorize this preview … Nothing was started* on a pane with no live generation,
+where nothing cleared it until the next Open. A refusal banner must describe the state the operator
+is looking at, so a stale failure is dropped like a stale success is.
 
 **Home** navigates the already-authorized frame to the profile's entry path (an anchor
 click into the frame's name, again no reload of the wrapper). That anchor carries

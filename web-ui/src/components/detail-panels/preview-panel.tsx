@@ -109,6 +109,10 @@ export function PreviewPanel({
 	const generationRef = useRef<string | null>(generationId);
 	const openIntentRef = useRef(false);
 	const autoOpenedGenerationRef = useRef<string | null>(null);
+	// Declared here rather than beside `handleOpen` because retiring a generation has to invalidate
+	// an Open that is still in flight, which means owning the counter that says which answer is
+	// current — see the bump below.
+	const openRequestRef = useRef(0);
 	useEffect(() => {
 		if (generationRef.current === generationId) {
 			return;
@@ -121,8 +125,14 @@ export function PreviewPanel({
 		// An Open that is still in flight belongs to the generation that just went away, so its
 		// spinner goes with it: leaving it set would have the pane report "authorizing this
 		// generation" for a generation that no longer exists, with no control able to retry.
-		// The late answer itself is discarded by the request id in `handleOpen`.
 		setIsOpenPending(false);
+		// ...and so does its *answer*. Only a newer Open bumped this counter before, so a refusal or a
+		// throw for the retired generation still matched `requestId` in `handleOpen` and wrote itself
+		// back — rendering "Kanban could not authorize this preview … Nothing was started" on a pane
+		// with no live generation, where nothing clears it until the next Open. Bumping the counter
+		// here makes that request id the single rule in both directions: a stale answer, good or bad,
+		// is dropped.
+		openRequestRef.current += 1;
 	}, [generationId]);
 
 	// The gateway answers on the network's schedule, not the operator's. A Stop (or a
@@ -132,8 +142,8 @@ export function PreviewPanel({
 	// generation that replaced it. So every state update below is qualified twice: this is
 	// still the newest request, *and* the generation it was made for is still the one on
 	// screen. (`taskId` needs no fourth check: the pane is keyed by task, so a task switch
-	// remounts this component and its state.)
-	const openRequestRef = useRef(0);
+	// remounts this component and its state.) `openRequestRef` lives above, beside the effect that
+	// invalidates an in-flight request when a generation is retired.
 	const handleOpen = useCallback(async (): Promise<void> => {
 		const requestId = openRequestRef.current + 1;
 		openRequestRef.current = requestId;
