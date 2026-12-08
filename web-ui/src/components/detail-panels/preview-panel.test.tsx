@@ -658,6 +658,44 @@ describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
 		expect(container.querySelector('button[aria-label="Use the inherited value for Writable paths"]')).not.toBeNull();
 	});
 
+	it("treats a cleared text field as inheriting again, not as an empty override", async () => {
+		const row = (label: string) =>
+			container.querySelector(`button[aria-label="Use the inherited value for ${label}"]`);
+		await renderPanel();
+		await openEnvironmentSection();
+
+		// The operator means the entry path and gives up on the command.
+		typeEachCharacter('input[aria-label="Entry path override"]', "/app");
+		typeInto('input[aria-label="Start command override"]', "pnpm");
+		expect(row("Start command")).not.toBeNull();
+		expect(row("Entry path")).not.toBeNull();
+
+		// Now they select the command and delete it — and never leave the field.
+		typeInto('input[aria-label="Start command override"]', "");
+		await flush();
+
+		// A draft holding `command: ""` still read as "Overridden" while the input fell back to the
+		// inherited placeholder, so the row looked inherited and was marked the other way, and
+		// saving handed the runtime an empty start command (a launch that either fails or starts
+		// the wrong thing). Empty means inherit, as it does elsewhere in this form.
+		expect(row("Start command")).toBeNull();
+		expect(row("Entry path")).not.toBeNull();
+		expect(inputValue('input[aria-label="Start command override"]')).toBe("");
+
+		click(byAttr("data-preview-save-override"));
+		await flush();
+		const saved = api.saveTaskOverride.mock.calls.at(-1)?.[0] as { override: Record<string, unknown> };
+		expect(saved.override).toEqual({ entryPath: "/app" });
+		expect("command" in saved.override).toBe(false);
+
+		// Clearing the last text field leaves nothing to send, so the form is no longer dirty —
+		// the same place the reset button lands, reached by deleting text instead.
+		typeInto('input[aria-label="Entry path override"]', "");
+		await flush();
+		expect(row("Entry path")).toBeNull();
+		expect(byAttr("data-preview-save-override")?.hasAttribute("disabled")).toBe(true);
+	});
+
 	it("reset-to-defaults removes the override instead of writing defaults in", async () => {
 		api.getTaskOverride.mockResolvedValue(makePreviewOverrideGet({ override: { command: "pnpm", entryPath: "/x" } }));
 		await renderPanel();

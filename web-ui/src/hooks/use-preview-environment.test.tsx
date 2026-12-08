@@ -185,6 +185,37 @@ describe("usePreviewEnvironment (ER-03)", () => {
 		expect(api.getTaskStatus.mock.calls.length).toBe(readyWith);
 	});
 
+	it("keeps polling through a failed status read instead of parking on the error", async () => {
+		api.getTaskStatus.mockResolvedValue(makePreviewStatus({ state: "starting", generationId: "g1" }));
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+		const openedWith = api.getTaskStatus.mock.calls.length;
+
+		// One transient failure while the environment is still coming up, hit on the first tick.
+		api.getTaskStatus.mockRejectedValueOnce(new Error("socket closed unexpectedly"));
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(1_600);
+		});
+
+		// The error is surfaced *beside* the last good status: `useTrpcQuery` discards `data` on a
+		// failed read unless told to keep it, and `pollMs` is derived from the status state, so
+		// discarding here switched the interval off for good — the pane sat on the error and never
+		// learned the launch had finished until the operator pressed refresh.
+		expect(latest?.error).toContain("socket closed unexpectedly");
+		expect(latest?.status?.state).toBe("starting");
+		expect(container.textContent).toContain("starting");
+		const afterError = api.getTaskStatus.mock.calls.length;
+		expect(afterError).toBeGreaterThan(openedWith);
+
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(3_200);
+		});
+
+		// Still polling, so the recovery is seen rather than waited for, and the next good read
+		// replaces the retained status instead of waiting for a click.
+		expect(api.getTaskStatus.mock.calls.length).toBeGreaterThanOrEqual(afterError + 2);
+		expect(latest?.status?.state).toBe("starting");
+	});
+
 	it("never fires a second launch while the first is in flight", async () => {
 		const pending = deferred<{
 			ok: boolean;

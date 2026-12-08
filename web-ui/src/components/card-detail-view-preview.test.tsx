@@ -353,6 +353,26 @@ describe("CardDetailView: the Preview tab (ER-03)", () => {
 		expect(container.querySelector('button[aria-label="Expand split diff view"]')).not.toBeNull();
 	});
 
+	it("keeps an expanded diff across the changes and PRs views, which share it", async () => {
+		await renderView();
+		await pressText("Expand split diff view");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).not.toBeNull();
+
+		// Changes and PRs are one lane: `DiffToolbar` owns the expand control in both, so this is
+		// the same flag and the same full-width claim. Collapsing it on a Changes <-> PRs click
+		// took an affordance the view has had for a long time.
+		await pressText("PRs");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).not.toBeNull();
+
+		await pressText("All Changes");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).not.toBeNull();
+
+		// Only the preview lane takes the width away from the diff.
+		await pressText("Preview");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).toBeNull();
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("false");
+	});
+
 	it("collapses an expanded preview on Escape before the detail view closes", async () => {
 		await renderView();
 		await pressText("Preview");

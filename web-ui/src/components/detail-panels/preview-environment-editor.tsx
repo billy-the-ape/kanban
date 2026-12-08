@@ -107,6 +107,23 @@ export function PreviewEnvironmentEditor({
 		});
 	}, []);
 
+	// One rule for every text override: **empty means inherit**, applied as the operator types
+	// rather than on blur. A draft holding `command: ""` (or an empty entry/readiness path) still
+	// reads as "Overridden" while the input falls back to the inherited placeholder, and saving it
+	// hands the runtime an empty command or path — a launch that either fails or starts the wrong
+	// thing. `clearField` keeps the partial-override contract: the key is removed, so a later change
+	// to the project default still flows through.
+	const setTextField = useCallback(
+		<K extends "directory" | "command" | "entryPath" | "readinessPath">(key: K, value: string) => {
+			if (value.trim().length === 0) {
+				clearField(key);
+				return;
+			}
+			setField(key, value);
+		},
+		[clearField, setField],
+	);
+
 	const isOverridden = useCallback(
 		(key: keyof RuntimePreviewTaskOverride) => (key === "env" ? isEnvOverridden : draft?.[key] !== undefined),
 		[draft, isEnvOverridden],
@@ -239,12 +256,7 @@ export function PreviewEnvironmentEditor({
 				>
 					<input
 						value={draft?.directory ?? ""}
-						onChange={(event) => setField("directory", event.target.value)}
-						onBlur={() => {
-							if ((draft?.directory ?? "").trim().length === 0) {
-								clearField("directory");
-							}
-						}}
+						onChange={(event) => setTextField("directory", event.target.value)}
 						placeholder={inherited.directory}
 						aria-label="Working directory override"
 						disabled={!canWrite || pending}
@@ -261,7 +273,7 @@ export function PreviewEnvironmentEditor({
 				>
 					<input
 						value={draft?.command ?? ""}
-						onChange={(event) => setField("command", event.target.value)}
+						onChange={(event) => setTextField("command", event.target.value)}
 						placeholder={inherited.command}
 						aria-label="Start command override"
 						disabled={!canWrite || pending}
@@ -326,7 +338,7 @@ export function PreviewEnvironmentEditor({
 				>
 					<input
 						value={draft?.entryPath ?? ""}
-						onChange={(event) => setField("entryPath", event.target.value)}
+						onChange={(event) => setTextField("entryPath", event.target.value)}
 						placeholder={inherited.entryPath}
 						aria-label="Entry path override"
 						disabled={!canWrite || pending}
@@ -342,7 +354,7 @@ export function PreviewEnvironmentEditor({
 				>
 					<input
 						value={draft?.readinessPath ?? ""}
-						onChange={(event) => setField("readinessPath", event.target.value)}
+						onChange={(event) => setTextField("readinessPath", event.target.value)}
 						placeholder={inherited.readinessPath}
 						aria-label="Readiness path override"
 						disabled={!canWrite || pending}

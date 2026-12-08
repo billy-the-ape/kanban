@@ -129,7 +129,20 @@ export function usePreviewEnvironment(input: {
 			})) satisfies RuntimePreviewStatusResponse,
 		[workspaceId, taskId],
 	);
-	const statusQuery = useTrpcQuery<RuntimePreviewStatusResponse>({ enabled, queryFn: statusQueryFn });
+	// `retainDataOnError` on every read, and the reason is the timer below: `useTrpcQuery`
+	// clears `data` on a failed read unless told to keep it, and `pollMs` is derived from the
+	// status state — so one transient error during a `starting`/`stopping` window would turn the
+	// interval off **for good**: the pane sat on the error and never learned the launch had
+	// finished until the operator pressed refresh. Retaining also keeps the last good status,
+	// profile and log buffer on screen (the error is still surfaced beside them) instead of
+	// dropping the pane back to "no preview profile applies" / "no output yet" / an override that
+	// silently looks inherited. Safe to retain: both PreviewPanel instances are keyed by
+	// workspace+task, so retained data can never belong to another task.
+	const statusQuery = useTrpcQuery<RuntimePreviewStatusResponse>({
+		enabled,
+		queryFn: statusQueryFn,
+		retainDataOnError: true,
+	});
 
 	const logsQueryFn = useCallback(
 		async () =>
@@ -138,7 +151,12 @@ export function usePreviewEnvironment(input: {
 			})) satisfies RuntimePreviewLogsResponse,
 		[workspaceId, taskId],
 	);
-	const logsQuery = useTrpcQuery<RuntimePreviewLogsResponse>({ enabled, queryFn: logsQueryFn, noLoading: true });
+	const logsQuery = useTrpcQuery<RuntimePreviewLogsResponse>({
+		enabled,
+		queryFn: logsQueryFn,
+		noLoading: true,
+		retainDataOnError: true,
+	});
 
 	const effectiveQueryFn = useCallback(
 		async () =>
@@ -151,6 +169,7 @@ export function usePreviewEnvironment(input: {
 		enabled,
 		queryFn: effectiveQueryFn,
 		noLoading: true,
+		retainDataOnError: true,
 	});
 
 	const overrideQueryFn = useCallback(
@@ -164,6 +183,7 @@ export function usePreviewEnvironment(input: {
 		enabled,
 		queryFn: overrideQueryFn,
 		noLoading: true,
+		retainDataOnError: true,
 	});
 
 	const projectProfileQueryFn = useCallback(
@@ -174,6 +194,7 @@ export function usePreviewEnvironment(input: {
 		enabled,
 		queryFn: projectProfileQueryFn,
 		noLoading: true,
+		retainDataOnError: true,
 	});
 
 	const refetchAll = useCallback(async () => {

@@ -893,15 +893,21 @@ export function CardDetailView({
 	// selection, the remembered changes mode untouched.
 	const handleToolbarModeChange = useCallback(
 		(next: ToolbarOptions) => {
-			// ER-03: changing lane has to release the lane being left. Only one lane may claim
-			// the full width, so an expanded preview that survives a click on All Changes keeps
-			// the column stretched with the agent panel hidden, while the preview's own collapse
-			// control is display:none with the pane — the toolbar then offers an Expand that
-			// appears to do nothing. Mirrored the other way: expanding the diff and clicking
-			// Preview left the preview full-width while its toggle still read "Expand".
+			// ER-03: changing lane has to release the lane being left, and only one lane may claim
+			// the full width. An expanded preview that survives a click on All Changes keeps the
+			// column stretched with the agent panel hidden while the preview's own collapse control is
+			// display:none with the pane — the toolbar then offers an Expand that appears to do
+			// nothing. Mirrored the other way: expanding the diff and clicking Preview left the preview
+			// full-width while its toggle still read "Expand". Staying inside a lane is never a layout
+			// reset: All Changes -> Last Turn is a mode switch.
 			if (detailView !== detailLaneOf(next)) {
 				setIsPreviewExpanded(false);
-				setIsDiffExpanded(false);
+				// The diff's expansion is released only when preview takes the width. Changes and PRs
+				// share `isDiffExpanded` (DiffToolbar owns the expand control in both modes), so
+				// collapsing it on Changes <-> PRs would regress long-standing behavior.
+				if (next === "preview") {
+					setIsDiffExpanded(false);
+				}
 			}
 			if (next === "pull_requests" || next === "preview") {
 				setDetailView(next);

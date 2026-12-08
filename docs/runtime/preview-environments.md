@@ -520,6 +520,13 @@ Two consequences worth knowing while debugging:
   idle or ready generation is re-checked when the operator comes back to the tab, not on
   a timer, so a status that looks stale after a minute is the pane behaving correctly,
   and **Re-check** is the manual version of the same read.
+- A read that fails **keeps showing the last good answer** beside its error: all five
+  reads pass `retainDataOnError`. This is not cosmetic — `pollMs` is derived from the status
+  *state*, so a failed status read that discarded its data turned the interval off for good,
+  and the pane sat on the error and never noticed the launch had finished. It also stops a
+  transient failure from rendering an override as inherited, a profile as absent, or a live
+  log as "no output yet". Retention is safe because `PreviewPanel` is keyed by workspace+task,
+  so a retained answer can never belong to another task.
 
 **Start environment** is the first click that can allocate anything, and it is the
 primary action exactly when the environment is stopped. When a launch would be refused
@@ -608,12 +615,15 @@ tree and its own key, so the framed app keeps its route, its scroll position, it
 socket, and anything typed into a form. A visible **Collapse** control stays on screen
 (both the diff and the preview can claim full width, but never at the same time), Escape
 collapses the preview before anything else claims the key, and focus returns to the toggle
-on collapse because the frame — not the board — may own focus after expanding. Changing lane with
-the toolbar **releases the claim of the lane being left**: an expanded preview that survived a click
-on All Changes kept the column stretched with the agent panel hidden while its own collapse control
-was hidden along with the pane (nothing on screen could undo it), and an expanded diff carried into
-Preview made the preview full-width while its toggle still read Expand. Moving between diff modes is
-not a lane change, so switching All Changes/Last Turn keeps the layout the operator chose. On mobile
+on collapse because the frame — not the board — may own focus after expanding. Changing lanes with
+the toolbar **releases preview's claim** (an expanded preview that survived a click on All Changes
+kept the column stretched with the agent panel hidden while its own collapse control was hidden along
+with the pane, so nothing on screen could undo it), and releases the **diff's** claim only when
+preview is the lane being *entered* — Changes and PRs deliberately share one diff expansion (the same
+`DiffToolbar` owns the control in both views), so an expanded diff survives Changes ↔ PRs the way it
+always has, and only Preview takes the width away. An expanded diff carried into Preview used to make
+the preview full-width while its toggle still read Expand. Moving between diff modes is not a lane
+change, so switching All Changes/Last Turn keeps the layout the operator chose. On mobile
 the tab bar steps aside while the preview is expanded and the collapse control stays put. On a
 phone the preview lane is also the only pane allowed to be a sibling: the chat/diff/files stack is
 hidden along with it, because a `flex-1` box whose three children are hidden still claims half the
@@ -628,7 +638,11 @@ arguments, application port, entry path, readiness path and timeout, writable pa
 development environment entries. The two list fields (arguments, writable paths) keep the
 operator's raw text while they type and parse it when the field is left or the save happens —
 re-parsing every keystroke eats the separator that proves the next word is a new part, so
-`run dev` could otherwise only arrive by paste. Per-field **Use default** and a full **Reset to defaults**
+`run dev` could otherwise only arrive by paste. The plain text fields (working directory, start
+command, entry path, readiness path) treat **empty as inherit** and apply it while typing, not on
+blur: a draft holding `command: ""` still reads as *Overridden* while its input falls back to the
+inherited placeholder, and saving it hands the runtime an empty command or path — a launch that
+either fails or starts the wrong thing. Per-field **Use default** and a full **Reset to defaults**
 write the override away (`override: null`) rather than copying defaults into it, which is
 what keeps "inherited" honest later. Two rules carried over from ER-01 are visible here:
 
