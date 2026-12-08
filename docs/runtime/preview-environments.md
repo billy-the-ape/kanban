@@ -969,7 +969,10 @@ ER-04 profiles:
   `data` policy (`ephemeral` — destroyed with the generation — or `retained`, quota-bound between 64
   MB and 20 GB), and optional `credentials` (username/database; the runner generates the password).
   **There is deliberately no host, URL, or endpoint field**: a service is reachable only by its name
-  inside the generation network, so a profile cannot point a "database" at a live endpoint.
+  inside the generation network, so a profile cannot point a "database" at a live endpoint. The
+  runner registers that name as a `--network-alias` on the service container, which is how Docker
+  and podman resolve it (they resolve user-defined-network names by container name or alias, never
+  by the container's own `--hostname`).
 - **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
   shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
   every service ready → migrate → seed → app.
@@ -1013,15 +1016,17 @@ layer's detection, fingerprinting, and snapshot store:
 - The ownership record is written **before** the first service container exists and names the
   planned volumes and services, so release, restart, task cleanup, project removal, and startup
   reconciliation all work from it. A failed partial launch releases what came up; an ephemeral
-  volume is destroyed with its generation.
+  volume is destroyed with its generation — including on a Stop of a ready generation, whose live
+  release lane reads the volumes off the started handle.
 - Generated passwords are per-generation, never persisted (not in the profile, ownership record,
   status responses, or logs — they join the redaction set), and the app env is composed *after* the
   operator's entries so a profile cannot shadow where a service points.
 - **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
   thing `data.mode: retained` means. Retained data is removed only by the explicit reset
   (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
-  live and is scoped to one task) or by project cleanup, which removes the retained data of every
-  generation the profiles declared.
+  live and is scoped to one task) or by **project removal**, which is the one drain lane that passes
+  `removeRetainedData`. A Kanban shutdown runs the same drain without it: restarting Kanban never
+  discards a task's database.
 - The status response carries the launch report the acceptance asks for: progress entries
   (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
   cache key, duration), per-service states, and the retained quota.

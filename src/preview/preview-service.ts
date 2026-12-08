@@ -1149,7 +1149,10 @@ export class TaskPreviewService {
 			}
 			throw error;
 		}
-		runtime.handle = handle;
+		// The handle the release lane reads: it carries the volumes this generation created, or a
+		// Stop would leave every ephemeral service volume behind (the runner releases volumes from
+		// the handle, and the launch request knows nothing about the sidecars).
+		runtime.handle = { ...handle, volumes: servicePlan.volumes };
 		if (runtime.abort.signal.aborted) {
 			// Stopped while the engine was creating the container.
 			throw new PreviewLaunchError("cancelled", "The preview launch was cancelled while it started.");
@@ -1444,7 +1447,16 @@ export class TaskPreviewService {
 			);
 		}
 		if (!result.ok) {
-			const tail = result.output.trim().split("\n").slice(-3).join(" ");
+			// The tail of a failed step lands in the failure message, which the status response and the
+			// UI surface *without* the log lane's redaction pass — so a step that echoes its own env on
+			// error would otherwise publish the generated password. Redact here, not only in the logs.
+			const secrets = this.secretValues.get(runtime.taskId);
+			const tail = result.output
+				.trim()
+				.split("\n")
+				.slice(-3)
+				.map((line) => redactPreviewLogLine(line, secrets))
+				.join(" ");
 			throw new PreviewLaunchError(
 				"setup",
 				`The ${planned.id} step failed${

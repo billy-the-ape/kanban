@@ -17,6 +17,7 @@ import {
 	buildNetworkListCommand,
 	buildPreviewLabels,
 	buildPreviewProbeUrl,
+	buildServiceCreateCommand,
 	PREVIEW_PROBE_SCRIPT,
 	parseIdNameStateLines,
 } from "../../../src/preview/preview-container-argv";
@@ -261,6 +262,30 @@ describe("preview container argv", () => {
 		expect(args).not.toContain("-p");
 		expect(args).not.toContain("--publish");
 		expect(args.at(-1)).toBe(createInput.networkName);
+	});
+
+	it("gives the service container the network alias the app resolves it by", () => {
+		// Docker and podman resolve user-defined-network names by container name or network alias —
+		// never by the container's `--hostname`, which every service in a generation shares. Without
+		// the alias the generated `<PREFIX>_HOST` (the service's profile id) names nothing.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: [],
+		});
+		const aliasIndex = args.indexOf("--network-alias");
+		expect(aliasIndex).toBeGreaterThan(-1);
+		expect(args[aliasIndex + 1]).toBe("db");
 	});
 
 	it("probes readiness from inside the private network, never from the host", () => {

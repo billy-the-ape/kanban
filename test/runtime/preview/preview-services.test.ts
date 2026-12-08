@@ -21,6 +21,7 @@ import {
 	buildPreviewSetupContainerName,
 	getDefaultPreviewDependencyPolicy,
 	isReservedPreviewServiceEnvName,
+	isSafePreviewContainerPath,
 	planPreviewDependencies,
 	planPreviewServices,
 	planPreviewSetupSteps,
@@ -28,6 +29,17 @@ import {
 	previewRetainedQuotaMb,
 	previewServiceEnvPrefix,
 } from "../../../src/preview/preview-services";
+
+/**
+ * Fail loudly instead of asserting non-null: the plan always produces these values, and a test
+ * that silently passed `undefined` through would assert nothing.
+ */
+function requirePlanned<T>(value: T | null | undefined): T {
+	if (value === null || value === undefined) {
+		throw new Error("expected the plan to produce a value here");
+	}
+	return value;
+}
 
 const postgres: RuntimePreviewProfile["services"][number] = {
 	id: "postgres",
@@ -150,8 +162,8 @@ describe("buildPreviewServiceNaming", () => {
 describe("buildPreviewServiceCredentials", () => {
 	it("binds the generated trio to the service and the app, and gives the first service DATABASE_URL", () => {
 		const [pg, cache] = planPreviewServices(profileWith([postgres, redis]));
-		const first = buildPreviewServiceCredentials(pg ?? pg!, "pw1", true);
-		const second = buildPreviewServiceCredentials(cache ?? cache!, "pw2", false);
+		const first = buildPreviewServiceCredentials(requirePlanned(pg), "pw1", true);
+		const second = buildPreviewServiceCredentials(requirePlanned(cache), "pw2", false);
 		expect(first?.serviceEnv).toMatchObject({
 			POSTGRES_USER: "app",
 			POSTGRES_PASSWORD: "pw1",
@@ -169,8 +181,8 @@ describe("buildPreviewServiceCredentials", () => {
 
 	it("never puts a generated password anywhere but the env it is meant for", () => {
 		const [pg] = planPreviewServices(profileWith([postgres]));
-		const binding = buildPreviewServiceCredentials(pg ?? pg!, "sup3rs3cr3tvalue", true);
-		expect(previewGeneratedSecretValues([binding ?? binding!])).toEqual(["sup3rs3cr3tvalue"]);
+		const binding = buildPreviewServiceCredentials(requirePlanned(pg), "sup3rs3cr3tvalue", true);
+		expect(previewGeneratedSecretValues([requirePlanned(binding)])).toEqual(["sup3rs3cr3tvalue"]);
 		// The service container is told the credentials but never where the app thinks the service is:
 		// that would let a profile's env steer the service to another host.
 		expect(binding?.serviceEnv.POSTGRES_HOST).toBeUndefined();
@@ -184,11 +196,11 @@ describe("buildPreviewServiceCredentials", () => {
 
 	it("uses the id as the env prefix unless the profile renamed it", () => {
 		const [planned] = planPreviewServices(profileWith([{ id: "read-replica", image: "postgres:17", port: 5432 }]));
-		expect(previewServiceEnvPrefix(planned ?? planned!)).toBe("READ_REPLICA");
+		expect(previewServiceEnvPrefix(requirePlanned(planned))).toBe("READ_REPLICA");
 		const [renamed] = planPreviewServices(
 			profileWith([{ id: "pg", image: "postgres:17", port: 5432, credentials: { prefix: "PRIMARY" } }]),
 		);
-		expect(previewServiceEnvPrefix(renamed ?? renamed!)).toBe("PRIMARY");
+		expect(previewServiceEnvPrefix(requirePlanned(renamed))).toBe("PRIMARY");
 	});
 });
 
@@ -256,5 +268,30 @@ describe("planPreviewSetupSteps", () => {
 			setup: { seed: { command: "node", args: ["seed.mjs"] } },
 		} as RuntimePreviewProfile);
 		expect(steps.map((step) => step.id)).toEqual(["seed"]);
+	});
+});
+
+describe("isSafePreviewContainerPath", () => {
+	it("accepts absolute mount paths and refuses traversal or relative paths", () => {
+		expect(isSafePreviewContainerPath("/var/lib/postgresql/data")).toBe(true);
+		expect(isSafePreviewContainerPath("/data")).toBe(true);
+		expect(isSafePreviewContainerPath("/")).toBe(true);
+		expect(isSafePreviewContainerPath("data")).toBe(false);
+		expect(isSafePreviewContainerPath("../etc")).toBe(false);
+		expect(isSafePreviewContainerPath("/data/../etc")).toBe(false);
+		// Empty segments are not path segments.
+		expect(isSafePreviewContainerPath("/data//etc")).toBe(false);
+	});
+
+	it("does not backtrack exponentially on a long non-matching path", () => {
+		// The nested-quantifier shape `(?:[A-Za-z0-9._-]+\/?)*` explores an exponential number of
+		// segment splits when the match fails at the end, and `mountPath` is profile-supplied input:
+		// one long value would freeze profile validation (and every launch that reads the profile).
+		const poison = `/${"a".repeat(200)}!`;
+		const startedAt = Date.now();
+		expect(isSafePreviewContainerPath(poison)).toBe(false);
+		expect(Date.now() - startedAt).toBeLessThan(1000);
+		// A valid long path still matches.
+		expect(isSafePreviewContainerPath(`/${"a".repeat(500)}/b`)).toBe(true);
 	});
 });

@@ -190,11 +190,16 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 
 				// ER-01: removing the project removes every task worktree it owns, so
 				// its previews are drained first; a task whose preview could not be
-				// proven released keeps its worktree.
-				const previewCleanup = await stopPreviewsForWorkspace({
-					workspaceId: body.projectId,
-					workspacePath: projectToRemove.repoPath,
-				}).catch((error: unknown) => {
+				// proven released keeps its worktree. This is the one lane allowed to
+				// discard retained service data: the operator has said the project is
+				// going away, and no later lane can attribute the volumes to anything.
+				const previewCleanup = await stopPreviewsForWorkspace(
+					{
+						workspaceId: body.projectId,
+						workspacePath: projectToRemove.repoPath,
+					},
+					{ removeRetainedData: true },
+				).catch((error: unknown) => {
 					deps.warn(
 						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
 					);

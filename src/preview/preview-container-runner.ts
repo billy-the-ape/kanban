@@ -972,6 +972,9 @@ export class PreviewContainerRunner implements PreviewRunner {
 				...buildServiceCreateCommand(engine, {
 					containerName: service.containerName,
 					networkName: input.networkName,
+					// The app is handed the service's profile id as its host (`<PREFIX>_HOST`), and the
+					// network resolves names by alias — not by the container's own hostname.
+					networkAlias: service.id,
 					image: service.image,
 					labels: input.labels,
 					volumeName: service.volumeName,

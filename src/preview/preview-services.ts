@@ -46,8 +46,14 @@ const SERVICE_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 const CREDENTIAL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_PREFIX_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const URL_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*$/;
-/** Absolute POSIX path inside a service image, for a volume mount. */
-const CONTAINER_PATH_PATTERN = /^\/(?:[A-Za-z0-9._-]+\/?)*$/;
+/** Absolute POSIX path inside a service image, for a volume mount.
+ *
+ * Written so every iteration boundary is forced (a run must end at `/` or at the string end): the
+ * obvious `(?:[A-Za-z0-9._-]+\/?)*` shape has nested quantifiers, and profile-supplied values are
+ * attacker-influenceable input — one long non-matching `mountPath` would freeze validation with
+ * exponential backtracking.
+ */
+const CONTAINER_PATH_PATTERN = /^\/(?:[A-Za-z0-9._-]+(?:\/|$))*$/;
 
 /**
  * Environment names this feature owns as soon as a profile declares services.

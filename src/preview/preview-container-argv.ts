@@ -210,6 +210,13 @@ export function buildRetainedVolumeListCommand(
 export interface PreviewServiceCreateInput {
 	containerName: string;
 	networkName: string;
+	/**
+	 * The name the app resolves the service by (its profile `id`). Docker and podman resolve
+	 * user-defined-network names by container name *or network alias*, never by the container's own
+	 * `--hostname` — and every service in a generation would share one hostname anyway. Without this
+	 * alias the generated `<PREFIX>_HOST` would name something the network does not know.
+	 */
+	networkAlias: string;
 	image: string;
 	labels: PreviewLabelInput;
 	volumeName: string | null;
@@ -248,6 +255,8 @@ export function buildServiceCreateCommand(
 		...labelFlagsWithExtra(input.labels),
 		"--network",
 		input.networkName,
+		"--network-alias",
+		input.networkAlias,
 		// No `--publish`/`--expose`: like the app, a service is reachable only from inside the
 		// generation network, so two tasks can each run `postgres:17` on 5432 at the same time and
 		// neither is a host listener.

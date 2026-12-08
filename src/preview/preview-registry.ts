@@ -214,15 +214,24 @@ export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: stri
 	await removePreviewTaskOverride(scope.workspaceId, taskId);
 }
 
-/** Project removal / workspace disposal: drain every preview this workspace owns. */
-export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<PreviewWorkspaceDrainResult> {
+/** Project removal / workspace disposal: drain every preview this workspace owns.
+ *
+ * `removeRetainedData` defaults to false: retained service data survives Stop *by design*, and a
+ * Kanban restart (the shutdown drain) is not a decision to discard a task's database. Only the
+ * project-removal lane — the one place the operator has said the project is going away — passes
+ * true.
+ */
+export async function stopPreviewsForWorkspace(
+	scope: PreviewServiceScope,
+	options: { removeRetainedData?: boolean } = {},
+): Promise<PreviewWorkspaceDrainResult> {
 	const service = getTaskPreviewService(scope);
 	const result = await service.stopAll();
-	// ER-05: retained service data belongs to the project that declared it. Removing the project has to
-	// reach data whose generation ended long ago, or every deleted project leaves a named volume with a
-	// database in it forever — attributable to nothing, and invisible to every later cleanup lane. A
-	// drain that proved nothing keeps the data too: same rule as the worktrees.
-	if (!result.ownershipUnknown) {
+	// ER-05: retained service data belongs to the project that declared it, and removing the project
+	// has to reach data whose generation ended long ago, or every deleted project leaves a named
+	// volume with a database in it forever — attributable to nothing, and invisible to every later
+	// cleanup lane. A drain that proved nothing keeps the data too: same rule as the worktrees.
+	if (options.removeRetainedData === true && !result.ownershipUnknown) {
 		try {
 			const retained = await service.removeWorkspaceRetainedData();
 			result.retainedData = retained

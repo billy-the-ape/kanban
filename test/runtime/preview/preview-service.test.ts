@@ -1120,4 +1120,42 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		expect(harness.runner.liveVolumeNames).toEqual([]);
 		expect((await readPreviewOwnershipState(`${WORKSPACE_ID}:t1`)).record).toBeNull();
 	});
+
+	it("Stop on a ready generation removes its ephemeral volume", async () => {
+		// The live release lane reads the volumes off the *handle* it started with; a handle that
+		// carries none leaves the volume behind on every Stop, which is only visible on the ready
+		// path (a failed launch releases from the ownership record, which does carry them).
+		harness.setProfile(er05Profile("ephemeral"));
+		await harness.ensureWorktree("t1");
+		const started = await harness.service.start("t1");
+		expect(started.state).toBe("ready");
+		const volume = harness.runner.provisionedServices[0]?.volumeName ?? "";
+		expect(volume).not.toBe("");
+		expect(harness.runner.liveVolumeNames).toContain(volume);
+
+		const stopped = await harness.service.stop("t1");
+		expect(stopped.state).toBe("stopped");
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+		expect(harness.runner.removedVolumeNames).toEqual([volume]);
+	});
+
+	it("a setup step that echoes its own credentials does not leak them into the failure message", async () => {
+		// The failure message reaches the status response and the UI without the log lane's redaction,
+		// so the tail of a failed step is redacted before it is embedded.
+		harness.setProfile(er05Profile("retained"));
+		harness.runner.options.setupEchoesEnv = true;
+		harness.runner.options.setupExitCodes = { migrate: 1 };
+		await harness.ensureWorktree("t1");
+
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(false);
+		expect(started.failure?.kind).toBe("setup");
+		const password = harness.runner.provisionedServices[0]?.env.DB_PASSWORD ?? "";
+		expect(password).not.toBe("");
+		expect(started.failure?.message ?? "").not.toContain(password);
+		expect(started.failure?.message ?? "").toContain("[redacted]");
+		// The log lane redacts it too, and the retained volume is untouched by a failed launch.
+		expect(harness.service.getRecentLogs("t1").lines.join("\n")).not.toContain(password);
+		expect(harness.runner.liveVolumeNames).toHaveLength(1);
+	});
 });

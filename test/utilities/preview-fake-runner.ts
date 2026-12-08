@@ -88,6 +88,12 @@ export interface FakePreviewOptions {
 	/** Park this setup step until the caller aborts, the way a long migration does. */
 	setupBlocksUntilAborted?: string;
 	onSetupBlocked?: () => void;
+	/**
+	 * Append the step's own env (including any generated credential) to its output — the shape a
+	 * migration script takes when it echoes its connection URL in an error. The failure message
+	 * carries that output to the status response, so the lifecycle must redact it.
+	 */
+	setupEchoesEnv?: boolean;
 	/** Refuse retained-data removal, which must keep the reset honest rather than report success. */
 	retainedRemovalFails?: boolean;
 }
@@ -481,7 +487,11 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 		events: PreviewProvisionEvents,
 	): Promise<PreviewSetupStepResult> {
 		this.setupSteps.push(request);
-		const output = this.options.setupOutput ?? `${request.name}: ran ${request.command} ${request.args.join(" ")}`;
+		const output =
+			(this.options.setupOutput ?? `${request.name}: ran ${request.command} ${request.args.join(" ")}`) +
+			(this.options.setupEchoesEnv === true
+				? `\nconnect failed: ${request.env.DATABASE_URL ?? request.env.DB_PASSWORD ?? ""}`
+				: "");
 		for (const line of output.split("\n")) {
 			events.onLog(line);
 		}
