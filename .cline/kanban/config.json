@@ -10,5 +10,39 @@
       "command": "node scripts/dev-full.mjs",
       "icon": "play"
     }
-  ]
+  ],
+  "preview": {
+    "schemaVersion": 1,
+    "enabled": true,
+    "directory": ".",
+    "command": "node",
+    "args": [
+      "scripts/dev-full.mjs",
+      "--preview",
+      "--runtime-port",
+      "3484",
+      "--web-ui-port",
+      "5173",
+      "--web-host",
+      "0.0.0.0",
+      "--strict-ports",
+      "--headless",
+      "--deps",
+      "prepared",
+      "--seed-demo",
+      "--skip-shutdown-cleanup"
+    ],
+    "applicationPort": 5173,
+    "entryPath": "/",
+    "readinessPath": "/",
+    "readinessTimeoutMs": 180000,
+    "image": "node:22-bookworm",
+    "writablePaths": [],
+    "env": [],
+    "limits": {
+      "cpus": 2,
+      "memoryMb": 3072,
+      "pids": 512
+    }
+  }
 }

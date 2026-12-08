@@ -4,7 +4,14 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin, type ResolvedConfig, transformWithEsbuild } from "vite";
 
+import { resolvePreviewViteOverrides } from "../scripts/preview-launch.mjs";
+
 const rootPkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf-8")) as { version: string };
+// ER-04: both `npm run dev:full` and a managed preview configure this dev server through
+// `scripts/preview-launch.mjs`. The defaults below are exactly what they always were; the preview
+// inputs (bind address, exact allowed Host names, a dep cache outside the read-only source tree,
+// the runtime port to proxy to) have one owner there.
+const preview = resolvePreviewViteOverrides(process.env);
 const XTERM_CHUNK_NAME = "xterm-vendor";
 
 function isXtermModule(id: string): boolean {
@@ -97,13 +104,22 @@ export default defineConfig({
 			"@runtime-task-display-state": resolve(__dirname, "../src/core/task-display-state.ts"),
 		},
 	},
+	// Dep cache outside the source tree: a preview mounts the task worktree read-only, and Vite's
+	// optimizer writes `node_modules/.vite` on first load. Redirecting the cache is what lets the
+	// preview keep the worktree read-only instead of granting `node_modules` write access.
+	cacheDir: preview.cacheDir,
 	server: {
-		host: "127.0.0.1",
-		port: Number(process.env.KANBAN_WEB_UI_PORT || "4173"),
-		strictPort: true,
+		host: preview.host,
+		port: preview.port,
+		strictPort: preview.strictPort,
+		// A preview reaches the dev server through the gateway, which rewrites `Host` to the runner's
+		// loopback authority, so an empty list is normally enough. Listing the exact preview hostname
+		// is for deployments that forward the address it was addressed by; `true` is never emitted,
+		// because wildcard host validation defeats the origin isolation the preview frame is built on.
+		allowedHosts: preview.allowedHosts,
 		proxy: {
 			"/api": {
-				target: `http://127.0.0.1:${process.env.KANBAN_RUNTIME_PORT || "3484"}`,
+				target: `http://127.0.0.1:${preview.runtimePort}`,
 				changeOrigin: true,
 				ws: true,
 			},

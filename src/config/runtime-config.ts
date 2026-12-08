@@ -25,6 +25,7 @@ import { PREVIEW_PROFILE_SCHEMA_VERSION, runtimeAgentIdSchema } from "../core/ap
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { mergePreviewProfileSave, normalizePreviewProfile } from "../preview/preview-profile";
 import { PR_CI_HANDOFF_GUIDANCE } from "../prompts/pr-ci-handoff";
+import { resolveRuntimeHomePath } from "../state/runtime-home-paths";
 import { detectInstalledCommands } from "../terminal/agent-registry";
 import { areRuntimeProjectShortcutsEqual } from "./shortcut-utils";
 
@@ -117,8 +118,6 @@ export interface RuntimeConfigUpdateInput {
 	previewProfile?: RuntimePreviewProfileSave | null;
 }
 
-const RUNTIME_HOME_PARENT_DIR = ".cline";
-const RUNTIME_HOME_DIR = "kanban";
 const CONFIG_FILENAME = "config.json";
 const PROJECT_CONFIG_PARENT_DIR = ".cline";
 const PROJECT_CONFIG_DIR = "kanban";
@@ -300,8 +299,10 @@ export function pickBestInstalledAgentIdFromDetected(detectedCommands: readonly 
 	return null;
 }
 
+// ER-04: the global config lives under the runtime state root, which is relocatable so a preview's
+// inner Kanban never reads (or writes) the host operator's `~/.cline/kanban/config.json`.
 function getRuntimeHomePath(): string {
-	return join(homedir(), RUNTIME_HOME_PARENT_DIR, RUNTIME_HOME_DIR);
+	return resolveRuntimeHomePath();
 }
 
 function normalizeAgentId(agentId: RuntimeAgentId | string | null | undefined): RuntimeAgentId {

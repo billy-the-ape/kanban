@@ -6,6 +6,7 @@ import {
 	getKanbanRuntimePort,
 	isKanbanRemoteHost,
 } from "../core/runtime-endpoint";
+import { getDevServerHosts, getDevServerOrigins } from "./dev-server-origins";
 
 export type CorsDecision =
 	| { kind: "allow"; origin: string | null }
@@ -16,6 +17,12 @@ export interface CorsGateInput {
 	method: string | undefined;
 	originHeader: string | undefined;
 	allowedOrigin: string;
+	/**
+	 * Exact origins allowed to act as this runtime's front end. Defaults to
+	 * `KANBAN_DEV_SERVER_ORIGINS` in development (ER-04) and to nothing elsewhere; injectable so a
+	 * test can state both halves of the rule next to the assertion.
+	 */
+	devServerOrigins?: readonly string[];
 }
 
 const isDev = process.env.NODE_ENV === "development";
@@ -28,7 +35,8 @@ export function evaluateCors(input: CorsGateInput): CorsDecision {
 		return { kind: "allow", origin: null };
 	}
 
-	const isDevServer = isDev && (origin === "http://localhost:4173" || origin === "http://127.0.0.1:4173");
+	const devServerOrigins = input.devServerOrigins ?? getDevServerOrigins();
+	const isDevServer = origin !== null && devServerOrigins.includes(origin);
 
 	if (origin !== input.allowedOrigin && !isDevServer) {
 		return { kind: "reject", origin };
@@ -131,9 +139,13 @@ export function getAllowedHostHeaders(): ReadonlySet<string> {
 	addHostPort("localhost");
 	addHostPort("127.0.0.1");
 	if (isDev) {
-		// Vite's default dev server host:port
+		// Vite's default dev server host:port, plus whatever `KANBAN_DEV_SERVER_ORIGINS` names
+		// (ER-04: a preview runs the same two processes on the preview ports).
 		allowed.add("localhost:4173");
 		allowed.add("127.0.0.1:4173");
+		for (const host of getDevServerHosts()) {
+			allowed.add(host.toLowerCase());
+		}
 	}
 	return allowed;
 }
