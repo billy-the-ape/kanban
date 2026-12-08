@@ -94,19 +94,21 @@ export interface PreviewNewTabResult {
 /**
  * The attributes a by-name navigation anchor carries, beyond `href` and `target`.
  *
- * `rel` is deliberately **absent**. Under the HTML "navigate" rules an existing
- * navigable is only looked up by name when the link is not `noopener`, and a link marked
- * `noopener` — including `noreferrer`, which implies it — makes the browser create a new
- * top-level context instead. So `rel="noopener noreferrer"` here does not harden anything:
- * it silently defeats the only thing the anchor is for, leaving the frame where it is and
- * opening a stray tab. The board URL still does not leak, because the referrer policy
- * attribute suppresses the referrer on its own, and this navigation involves no opener:
- * the frame is a nested browsing context, whose `window.opener` is null, and the ER-02
- * sandbox does not grant it `allow-popups` anyway.
+ * Only `referrerpolicy` is set: it suppresses the board's URL on every load of the preview
+ * document — including the by-name navigations the wrapper cannot intercept — and that is all the
+ * anchor needs. `rel` is **absent** because nothing in the by-name mechanism needs it.
  *
- * `web-ui/tests/preview-frame-navigation.spec.ts` runs both shapes in a real browser,
- * with a control that a `rel="noopener"` anchor really does open a second page — without
- * that control a green run would only prove the probe cannot see the difference.
+ * A note on why that is a choice and not a fix. Round 3 of review said `rel="noopener noreferrer"`
+ * made the browser skip the named frame and open a stray tab, and the attributes were dropped in
+ * agreement. That claim has since been measured in a real browser and is **false**: `noopener`
+ * governs the opener relationship of a browsing context a click *creates*, and this click creates
+ * none — the name already resolves to an existing frame (or, for the new-tab fallback, an existing
+ * tab). `web-ui/tests/preview-frame-navigation.spec.ts` runs the shipped shape, a same-origin and a
+ * cross-origin frame, and the old `rel` side by side; all of them move the frame with no stray tab.
+ * So read this as the smaller correct attribute set, with the misconception pinned so it cannot
+ * return unexamined — not as a bug that was ever fixed. Dropping `rel` did not change behavior: a
+ * mutation adding `target: "_blank"` to the set below turns all three of those tests red, which is
+ * what makes the set worth stating.
  */
 export const PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES: Readonly<Record<string, string>> = {
 	referrerpolicy: "no-referrer",
@@ -127,7 +129,9 @@ export function navigatePreviewFrame(input: { url: string; frameName: string }):
 	}
 	const anchor = document.createElement("a");
 	anchor.href = input.url;
-	// The name lookup is the whole mechanism, so nothing on this element may opt out of it.
+	// The frame's name is the whole mechanism; PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES above explains
+	// why nothing else on this element is needed, and why the `rel` that used to sit here was inert
+	// rather than harmful.
 	anchor.target = input.frameName;
 	for (const [name, value] of Object.entries(PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES)) {
 		anchor.setAttribute(name, value);

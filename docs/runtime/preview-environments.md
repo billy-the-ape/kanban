@@ -571,17 +571,19 @@ element is keyed by generation, and a *different task* is a fresh element that s
 document of task A under task B would be worse than an empty one).
 
 **Home** navigates the already-authorized frame to the profile's entry path (an anchor
-click into the frame's name, again no reload of the wrapper). That anchor carries **no `rel`**,
-and this is the load-bearing detail: under the HTML navigation rules an existing navigable is
-looked up *by name* only when the link is not `noopener`, and `rel="noreferrer"` implies
-`noopener`. With either set the browser skips the frame and opens a new top-level context, so
-`rel="noopener noreferrer"` — which reads like hardening — silently defeated the only thing the
-anchor is for (the frame stayed put and a stray tab appeared). The board URL still does not leak,
-because `referrerpolicy="no-referrer"` suppresses the referrer on its own, and no opener is at
-stake: a nested browsing context has `window.opener === null`, and the ER-02 sandbox grants the
-preview no `allow-popups`. `web-ui/tests/preview-frame-navigation.spec.ts` runs both shapes in a
-real browser, with the `rel="noopener"` case as a control so a green run cannot mean the probe
-went blind. **Reload** re-authorizes and
+click into the frame's name, again no reload of the wrapper). That anchor carries
+`referrerpolicy="no-referrer"` and **no `rel`** — the minimal correct set: the referrer policy
+suppresses the board URL on its own, and nothing in the by-name mechanism needs `rel`. Worth
+recording because round 3 went the other way on a wrong premise: a review said
+`rel="noopener noreferrer"` made the browser skip the named frame and open a stray tab, the
+attributes were dropped in agreement, and a real browser has since measured that claim **false**.
+`noopener` governs the opener relationship of a browsing context a click *creates*; it does not
+stop an existing navigable from being found by name — neither a nested frame (same-origin or
+cross-origin) nor a top-level tab, which is what the new-tab fallback targets. Both shapes move the
+frame with no stray tab, and `web-ui/tests/preview-frame-navigation.spec.ts` pins exactly that so
+the misconception cannot return unexamined. No opener is at stake either way: a nested browsing
+context has `window.opener === null`, and the ER-02 sandbox grants the preview no `allow-popups`.
+**Reload** re-authorizes and
 lands on the entry path, which is the honest way to recover from a `401` after the session
 aged out. **Open in new tab** opens the window inside the click (that is when browsers grant
 popups) at the *same* preview origin, then asks the gateway for a **fresh** grant and posts
@@ -720,12 +722,21 @@ B → resolve A, asserting B's frame and grant survive and A's origin never reap
 `web-ui/tests/preview-frame-navigation.spec.ts` is Playwright, run with `npm --prefix web-ui run
 e2e` (the config starts the web-ui dev server and the CI workflows never invoke Playwright). It
 exists because the pane's **Home** control navigates the frame by browsing-context name, which is a
-browser rule jsdom cannot see: the spec asserts that a by-name anchor moves the frame and opens no
-tab, and keeps the `rel="noopener"` shape as a *control* that must open a second page — without the
-control, a green run would only prove the probe cannot tell the two navigations apart. This
-repository's test container has no browser runtime (the installed Chromium needs `libasound.so.2`,
-and `npx playwright install` refuses the host release), so the honest status of that spec is
-"authored, not yet executed here"; run it once on a workstation before trusting it.
+browser rule jsdom cannot see: it asserts that the by-name anchor moves the frame and opens no tab,
+in three shapes — same-origin, cross-origin (what the product actually has), and the
+`rel="noopener noreferrer"` anchor round 3 removed. Two lessons live here so they are not repeated.
+(1) *A Playwright spec you never ran is not evidence.* The round-3 version computed a URL from
+`page.url()` **before** `page.goto("/")`; a fresh page is `about:blank`, a relative URL cannot be
+resolved against it, and both tests threw `TypeError: Invalid URL` before any assertion — while
+`playwright test --list` still reported success, because listing never executes a body. (2) *Check
+the precondition, not just the assertion.* An early draft of the cross-origin case started the frame
+on the target path, so "the frame moved" was true before the click; a mutation adding
+`target: "_blank"` to `PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES` is what proved each case can fail. (3)
+*The container can run it, with one library.* The installed Chromium's only missing dependency is
+`libasound.so.2`; GNU tar cannot extract a `.deb` here (the `openat2(RESOLVE_BENEATH)` quirk), but
+`python3 -m tarfile` can pull `libasound.so.2.0.0` out of `data.tar.xz`, and
+`LD_LIBRARY_PATH=<dir> npx playwright test tests/preview-frame-navigation.spec.ts` then runs green.
+The round-3 claim recorded under *Opening a preview* is what that run disproved.
 
 **Test isolation, which is easy to get wrong three times.** Note first that this repository already
 runs every test file under a custom vitest environment (`test/environment.ts` →

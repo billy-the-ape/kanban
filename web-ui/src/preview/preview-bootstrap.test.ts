@@ -99,12 +99,11 @@ describe("navigatePreviewFrame", () => {
 		expect(anchorClicks).toHaveLength(1);
 		expect(anchorClicks[0]?.href).toBe("https://g1.preview.example.ts.net/dashboard");
 		expect(anchorClicks[0]?.target).toBe("kanban-preview-gen-1");
-		// Round 3: `rel="noopener noreferrer"` here was not hardening — it was the bug. The
-		// browser only looks an existing navigable up *by name* when the link is not noopener,
-		// and `noreferrer` implies noopener, so the shipped anchor skipped the frame entirely
-		// and opened a new top-level context. The referrer is suppressed by the policy
-		// attribute, which leaves the name lookup alone. `web-ui/tests/preview-frame-navigation.spec.ts`
-		// proves the browser rule itself, with a control.
+		// Round 3 dropped `rel="noopener noreferrer"` believing it defeated the by-name lookup; a
+		// real browser has since measured that it did not (see web-ui/tests/
+		// preview-frame-navigation.spec.ts). What is true is the shape asserted here: the anchor
+		// carries the frame's name and a referrer policy, and nothing else — `rel` is not needed for
+		// the navigation, so it is not carried.
 		expect(anchorClicks[0]?.rel).toBe("");
 		expect(anchorClicks[0]?.referrerPolicy).toBe("no-referrer");
 		expect(document.querySelectorAll("a")).toHaveLength(0);
