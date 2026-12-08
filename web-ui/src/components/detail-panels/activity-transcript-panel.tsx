@@ -1,6 +1,6 @@
 import { getTaskTranscriptAgentLabel } from "@runtime-agent-transcript-support";
 import { describePromptBlockedSession, sessionCanAcceptPrompt } from "@runtime-task-display-state";
-import { ArrowDownToLine, CircleStop, History, Loader2, MessagesSquare, Terminal, X } from "lucide-react";
+import { ArrowDownToLine, CircleStop, History, Loader2, MessagesSquare, Pause, Terminal, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -56,6 +56,7 @@ export interface ActivityTranscriptPanelProps {
 	 * has no input lane for this card (an archived column, an embedder). */
 	onSendPrompt?: (text: string) => Promise<TranscriptPromptResult>;
 	onStopSession?: () => Promise<void> | void;
+	onPauseSession?: () => Promise<void>;
 	isStopping?: boolean;
 	onCommit?: () => void;
 	onOpenPr?: () => void;
@@ -74,6 +75,7 @@ export interface ActivityTranscriptPanelProps {
 
 const stateLabels: Record<string, string> = {
 	running: "Running",
+	paused: "Paused",
 	awaiting_review: "Ready for review",
 	interrupted: "Interrupted",
 	failed: "Failed",
@@ -82,6 +84,7 @@ const stateLabels: Record<string, string> = {
 
 const stateTagStyles: Record<string, string> = {
 	running: "bg-status-green/15 text-status-green",
+	paused: "bg-status-orange/15 text-status-orange",
 	awaiting_review: "bg-status-orange/15 text-status-orange",
 	interrupted: "bg-status-red/15 text-status-red",
 	failed: "bg-status-red/15 text-status-red",
@@ -125,6 +128,7 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 		isOpeningTerminal = false,
 		onSendPrompt,
 		onStopSession,
+		onPauseSession,
 		isStopping = false,
 		panelBackgroundColor = "var(--color-surface-0)",
 	} = props;
@@ -325,7 +329,11 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 	// session summary already knows who would read a prompt, so a box rendered in
 	// that first frame never tells the reader to "Tell Activity what to do next".
 	const promptAgentLabel = getTaskTranscriptAgentLabel(transcript.agentId ?? summary?.agentId);
-	const canStop = summary?.state === "running" || summary?.state === "awaiting_review";
+	const handleSessionAction = onPauseSession ?? onStopSession;
+	const actionLabel = onPauseSession ? "Pause session" : "Stop session";
+	const canStop = onPauseSession
+		? summary?.state === "running" && summary.pid !== null
+		: summary?.state === "running" || summary?.state === "awaiting_review";
 	const showFallback = unsupported !== null && entries.length === 0 && !isLoading;
 	// A prompt goes to the CLI's own input, so the panel offers the box exactly when
 	// there is an input to write to, and says what to do otherwise rather than
@@ -398,17 +406,25 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 								</Button>
 							</Tooltip>
 						) : null}
-						{onStopSession ? (
-							<Tooltip side="bottom" content={canStop ? "Stop session" : null}>
+						{handleSessionAction ? (
+							<Tooltip side="bottom" content={canStop ? actionLabel : null}>
 								<Button
-									icon={isStopping ? <Spinner size={12} /> : <CircleStop size={14} />}
+									icon={
+										isStopping ? (
+											<Spinner size={12} />
+										) : onPauseSession ? (
+											<Pause size={14} />
+										) : (
+											<CircleStop size={14} />
+										)
+									}
 									variant="ghost"
 									size="sm"
 									onClick={() => {
-										void onStopSession();
+										void handleSessionAction();
 									}}
 									disabled={!canStop || isStopping}
-									aria-label="Stop session"
+									aria-label={actionLabel}
 								/>
 							</Tooltip>
 						) : null}

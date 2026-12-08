@@ -277,7 +277,7 @@ class PersistentTerminal {
 		this.latestSummary = summary;
 		// A stream closed because the session had exited stays closed until a
 		// session runs again, which is what the control channel reports for the card.
-		if (this.awaitingSessionRestart && summary.state === "running") {
+		if (this.awaitingSessionRestart && (summary.state === "running" || summary.state === "paused")) {
 			this.awaitingSessionRestart = false;
 			this.reconnectAttempts = 0;
 			// The byte stream is still closed, so `ensureConnected` reopens the pair:

@@ -74,6 +74,7 @@ export interface UseTaskSessionsResult {
 	 */
 	recoverUnstartedTask: (task: BoardCard) => Promise<StartTaskSessionResult>;
 	stopTaskSession: (taskId: string) => Promise<void>;
+	pausePiTask: (taskId: string) => Promise<void>;
 	sendTaskSessionInput: (
 		taskId: string,
 		text: string,
@@ -351,6 +352,20 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 		[currentProjectId, upsertSession],
 	);
 
+	const pausePiTask = useCallback(
+		async (taskId: string) => {
+			// Escape is Pi's default turn interrupt. It leaves the prompt and PTY open.
+			const result = await sendTaskSessionInput(taskId, "\u001b", {
+				appendNewline: false,
+				preferTerminal: false,
+			});
+			if (!result.ok) {
+				notifyError(result.message ?? "Could not pause Pi.");
+			}
+		},
+		[sendTaskSessionInput],
+	);
+
 	/**
 	 * Sends a composed prompt to a live session the way a terminal typist would:
 	 * the text as one paste, then Enter as its own keystroke behind it.
@@ -435,6 +450,7 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 		getTaskInitialStartStatus,
 		recoverUnstartedTask,
 		stopTaskSession,
+		pausePiTask,
 		sendTaskSessionInput,
 		sendTaskSessionPrompt,
 		sendTaskChatMessage,

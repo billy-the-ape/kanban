@@ -739,6 +739,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		let initialStart: RuntimeTaskInitialStartOutcome | null = null;
 		try {
 			const body = parseTaskSessionStartRequest(input);
+			let restorePaused = false;
 			if (body.restoreDetachedSession) {
 				if (
 					body.prompt.trim() ||
@@ -756,6 +757,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (!collectRestorablePiCardIds(board).has(body.taskId)) {
 					throw new Error("Only active or Review tasks can be restored.");
 				}
+				// A restored Pi conversation starts without a turn. Keep an In Progress
+				// card paused and leave a card that already reached Review in that lane.
+				restorePaused = getTaskColumnId(board, body.taskId) === "in_progress";
 				const manager = await deps.getScopedTerminalManager(workspaceScope);
 				const saved = manager.getSummary(body.taskId);
 				if (manager.hasActiveProcess(body.taskId)) return { ok: true, summary: saved, initialStart: null };
@@ -1084,6 +1088,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					startInPlanMode: body.startInPlanMode,
 					resumeFromTrash: body.resumeFromTrash,
 					restoreDetachedSession: body.restoreDetachedSession,
+					...(restorePaused ? { restorePaused } : {}),
 					cols: body.cols,
 					rows: body.rows,
 					workspaceId: workspaceScope.workspaceId,

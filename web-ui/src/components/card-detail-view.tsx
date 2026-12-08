@@ -483,6 +483,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded,
 	onBottomTerminalToggleExpand,
 	onStopTaskSession,
+	onPausePiTask,
 	onSendPrompt,
 	isDocumentVisible = true,
 	onClineSettingsSaved,
@@ -558,6 +559,7 @@ export function CardDetailView({
 	onBottomTerminalToggleExpand?: () => void;
 	/** Stops the card's agent session through the same path the terminal lane uses. */
 	onStopTaskSession?: (taskId: string) => Promise<void> | void;
+	onPausePiTask?: (taskId: string) => Promise<void>;
 	/**
 	 * AA-ACTIVITY: delivers a prompt typed under the Activity transcript to this
 	 * card's live session. The panel only offers the box while the session can
@@ -706,6 +708,14 @@ export function CardDetailView({
 			/>
 		) : null;
 	const isTaskTerminalEnabled = selection.column.id === "in_progress" || selection.column.id === "review";
+	const pausePiSession =
+		isTaskTerminalEnabled &&
+		sessionSummary?.agentId === "pi" &&
+		(sessionSummary.state === "running" || sessionSummary.state === "paused") &&
+		onPausePiTask
+			? () => onPausePiTask(selection.card.id)
+			: undefined;
+
 	const effectiveTaskAgentId = sessionSummary?.agentId ?? selection.card.agentId ?? selectedAgentId;
 	const showClineAgentChatPanel = isNativeClineAgentSelected(effectiveTaskAgentId);
 	// AA-ACTIVITY: Pi and OpenCode detail views open on the structured transcript.
@@ -937,6 +947,7 @@ export function CardDetailView({
 			onOpenTerminal={() => setAgentPanelView("terminal")}
 			onSendPrompt={onSendPrompt && isTaskTerminalEnabled ? handleSendTranscriptPrompt : undefined}
 			onStopSession={onStopTaskSession ? () => onStopTaskSession(selection.card.id) : undefined}
+			onPauseSession={pausePiSession}
 			onCommit={onAgentCommitTask ? () => onAgentCommitTask(selection.card.id) : undefined}
 			onOpenPr={onAgentOpenPrTask ? () => onAgentOpenPrTask(selection.card.id) : undefined}
 			isCommitLoading={agentCommitTaskLoadingById?.[selection.card.id] ?? false}
@@ -972,6 +983,7 @@ export function CardDetailView({
 			isOpenPrLoading={agentOpenPrTaskLoadingById?.[selection.card.id] ?? false}
 			showSessionToolbar={false}
 			showStopControl={isTaskTerminalEnabled}
+			onPauseSession={pausePiSession}
 			onBackToActivity={showActivityTranscript ? () => setAgentPanelView("activity") : undefined}
 			autoFocus
 			showMoveToTrash={showMoveToTrashActions}

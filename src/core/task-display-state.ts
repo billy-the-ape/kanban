@@ -21,6 +21,7 @@ export { runtimeTaskDisplayStateSchema } from "./api-contract";
 
 /** Session states where the agent is not working, so an In Progress card displays as Paused. */
 export const PAUSED_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set([
+	"paused",
 	"idle",
 	"interrupted",
 	"failed",
@@ -36,7 +37,11 @@ export const PAUSED_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = 
  * caller that stops a session and immediately wants a new one must therefore
  * wait for that transition instead of issuing the start right away.
  */
-export const LIVE_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set(["running", "awaiting_review"]);
+export const LIVE_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set([
+	"running",
+	"paused",
+	"awaiting_review",
+]);
 
 export function isLiveTaskSessionState(state: RuntimeTaskSessionState): boolean {
 	return LIVE_TASK_SESSION_STATES.has(state);
@@ -78,7 +83,7 @@ export function isPlaceholderSessionSummary(summary: RuntimeTaskSessionSummary):
  *   so just-started sessions do not flash Paused before they report.
  * - A running session queued for a concurrency slot is `paused` (no agent is
  *   working yet); the queued check precedes the general running check.
- * - `awaiting_review` displays as `review`; `idle`, `interrupted` and
+ * - `awaiting_review` displays as `review`; `paused`, `idle`, `interrupted` and
  *   `failed` display as `paused`.
  */
 export function resolveTaskDisplayState(
@@ -235,20 +240,6 @@ export function compareProjectTaskListItems(a: RuntimeProjectTaskListItem, b: Ru
 }
 
 /**
- * The session states whose process can still read what the human types.
- *
- * A terminal agent keeps its CLI alive between turns, so a card parked on
- * "Ready for review" is still a conversation the human can continue. Every
- * other state describes a run that has ended (or never began): `idle` is a
- * queued start with no process behind it yet, `interrupted` and `failed` are
- * ended runs, and a CLI that exited cleanly records `awaiting_review`.
- */
-const PROMPT_ACCEPTING_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set<RuntimeTaskSessionState>([
-	"running",
-	"awaiting_review",
-]);
-
-/**
  * Whether a prompt typed for this session can actually reach it.
  *
  * Kanban delivers a follow-up prompt by writing into the CLI's own terminal,
@@ -262,7 +253,7 @@ export function sessionCanAcceptPrompt(summary: RuntimeTaskSessionSummary | null
 	if (!summary || isPlaceholderSessionSummary(summary) || summary.pid === null) {
 		return false;
 	}
-	return PROMPT_ACCEPTING_SESSION_STATES.has(summary.state);
+	return isLiveTaskSessionState(summary.state);
 }
 
 /**

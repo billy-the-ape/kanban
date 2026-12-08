@@ -10,7 +10,7 @@ export function reconcileOrphanedSessionSummary(
 	summary: RuntimeTaskSessionSummary,
 	hasActiveProcess: boolean,
 ): RuntimeTaskSessionSummary {
-	if (summary.state !== "running" || hasActiveProcess) return summary;
+	if (hasActiveProcess || (summary.state !== "running" && summary.state !== "paused")) return summary;
 	return {
 		...summary,
 		state: "interrupted",

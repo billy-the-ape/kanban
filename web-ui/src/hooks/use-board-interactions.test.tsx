@@ -110,6 +110,7 @@ function HookHarness({
 	getTaskInitialStartStatus = NOOP_INITIAL_START_STATUS,
 	startTaskSession,
 	sendTaskChatMessage = NOOP_SEND_TASK_CHAT,
+	sendTaskSessionInput = NOOP_SEND_TASK_INPUT,
 	stopTaskSession = NOOP_STOP_SESSION,
 	cleanupTaskWorkspace = NOOP_CLEANUP_WORKSPACE,
 	selectedCard = null,
@@ -124,6 +125,7 @@ function HookHarness({
 	getTaskInitialStartStatus?: UseTaskSessionsResult["getTaskInitialStartStatus"];
 	startTaskSession: UseTaskSessionsResult["startTaskSession"];
 	sendTaskChatMessage?: UseTaskSessionsResult["sendTaskChatMessage"];
+	sendTaskSessionInput?: UseTaskSessionsResult["sendTaskSessionInput"];
 	stopTaskSession?: (taskId: string) => Promise<void>;
 	cleanupTaskWorkspace?: (taskId: string) => Promise<RuntimeWorktreeDeleteResponse | null>;
 	selectedCard?: { card: BoardCard; column: { id: "backlog" | "in_progress" | "review" | "trash" } } | null;
@@ -152,7 +154,7 @@ function HookHarness({
 		getTaskInitialStartStatus,
 		startTaskSession,
 		fetchTaskWorkspaceInfo: NOOP_FETCH_WORKSPACE_INFO,
-		sendTaskSessionInput: NOOP_SEND_TASK_INPUT,
+		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled: false,
 		taskGitActionLoadingByTaskId: {},
@@ -292,7 +294,7 @@ describe("useBoardInteractions", () => {
 		},
 	);
 
-	it("resumes a paused in-progress task by sending Resume to its chat and toasts failures", async () => {
+	it.each(["cline", "pi"] as const)("resumes a paused %s task and surfaces delivery failures", async (agentId) => {
 		useProgrammaticCardMovesMock.mockReturnValue({
 			handleProgrammaticCardMoveReady: () => {},
 			setRequestMoveTaskToTrashHandler: () => {},
@@ -316,6 +318,23 @@ describe("useBoardInteractions", () => {
 		);
 		const board = createBoard();
 		const task = createTask("resume-1", "Paused task", 1);
+		const sendTaskSessionInput = vi.fn(async () => ({ ok: false, message: "Task session is not running." }));
+		const initialSessions: Record<string, RuntimeTaskSessionSummary> = {
+			[task.id]: {
+				taskId: task.id,
+				agentId,
+				state: agentId === "pi" ? "paused" : "idle",
+				pid: agentId === "pi" ? 4321 : null,
+				workspacePath: null,
+				startedAt: 1,
+				updatedAt: 2,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+			},
+		};
 		board.columns = board.columns.map((column) => ({
 			...column,
 			cards: column.id === "in_progress" ? [task] : [],
@@ -328,7 +347,9 @@ describe("useBoardInteractions", () => {
 					setBoard={vi.fn()}
 					ensureTaskWorkspace={vi.fn()}
 					startTaskSession={vi.fn()}
+					initialSessions={initialSessions}
 					sendTaskChatMessage={sendTaskChatMessage}
+					sendTaskSessionInput={sendTaskSessionInput}
 					onSnapshot={(value) => {
 						actions = value;
 					}}
@@ -340,8 +361,18 @@ describe("useBoardInteractions", () => {
 			await Promise.resolve();
 			await Promise.resolve();
 		});
-		expect(sendTaskChatMessage).toHaveBeenCalledWith(task.id, "Resume");
-		expect(notifyErrorMock).toHaveBeenCalledWith("Task chat session is not running.");
+		if (agentId === "pi") {
+			expect(sendTaskSessionInput).toHaveBeenCalledWith(task.id, "Resume\r", {
+				appendNewline: false,
+				preferTerminal: false,
+			});
+			expect(sendTaskChatMessage).not.toHaveBeenCalled();
+			expect(notifyErrorMock).toHaveBeenCalledWith("Task session is not running.");
+		} else {
+			expect(sendTaskChatMessage).toHaveBeenCalledWith(task.id, "Resume");
+			expect(sendTaskSessionInput).not.toHaveBeenCalled();
+			expect(notifyErrorMock).toHaveBeenCalledWith("Task chat session is not running.");
+		}
 	});
 
 	it("moves a running backlog task into In Progress when its session is hydrated", async () => {
