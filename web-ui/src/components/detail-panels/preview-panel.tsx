@@ -105,26 +105,59 @@ export function PreviewPanel({
 		openIntentRef.current = false;
 		setAuthorization(null);
 		setOpenResult(null);
+		// An Open that is still in flight belongs to the generation that just went away, so its
+		// spinner goes with it: leaving it set would have the pane report "authorizing this
+		// generation" for a generation that no longer exists, with no control able to retry.
+		// The late answer itself is discarded by the request id in `handleOpen`.
+		setIsOpenPending(false);
 	}, [generationId]);
 
+	// The gateway answers on the network's schedule, not the operator's. A Stop (or a
+	// Restart that replaces the generation) can retire what this request was about while it
+	// is still in flight, and writing that answer back would put a retired origin — with a
+	// grant already spent on it — on screen again, or overwrite the authorization of the
+	// generation that replaced it. So every state update below is qualified twice: this is
+	// still the newest request, *and* the generation it was made for is still the one on
+	// screen. (`taskId` needs no fourth check: the pane is keyed by task, so a task switch
+	// remounts this component and its state.)
+	const openRequestRef = useRef(0);
 	const handleOpen = useCallback(async (): Promise<void> => {
+		const requestId = openRequestRef.current + 1;
+		openRequestRef.current = requestId;
+		const requestedGeneration = generationId;
 		setIsOpenPending(true);
 		setOpenResult(null);
 		try {
 			const response = await openGateway();
+			if (openRequestRef.current !== requestId) {
+				// Superseded by a newer Open. It owns the pending flag and the result now.
+				return;
+			}
 			setOpenResult(response);
-			if (response.ok && response.url && response.bootstrapUrl && response.grant && generationId !== null) {
+			if (
+				response.ok &&
+				response.url &&
+				response.bootstrapUrl &&
+				response.grant &&
+				requestedGeneration !== null &&
+				// The ref, not the closure: a Stop or Restart has already moved it.
+				generationRef.current === requestedGeneration
+			) {
 				setAuthorization({
 					url: response.url,
 					bootstrapUrl: response.bootstrapUrl,
 					grant: response.grant,
-					generationId,
+					generationId: requestedGeneration,
 				});
 				return;
 			}
 			setAuthorization(null);
 		} finally {
-			setIsOpenPending(false);
+			// A superseded request does not own the pending flag either, or its late
+			// resolution would switch the newer attempt's spinner off.
+			if (openRequestRef.current === requestId) {
+				setIsOpenPending(false);
+			}
 		}
 	}, [generationId, openGateway]);
 
@@ -216,6 +249,13 @@ export function PreviewPanel({
 		}
 	}, [isExpanded]);
 
+	// The single place an authorization becomes visible, so a response that arrived late for
+	// a generation that has since been retired cannot reach the frame even if a future caller
+	// forgot the guard in `handleOpen`: the frame, its origin line, and its controls all follow
+	// the generation currently on screen.
+	const liveAuthorization =
+		authorization !== null && live && authorization.generationId === generationId ? authorization : null;
+
 	const stateTone = describePreviewState(state ?? "absent");
 	const stageLine = describePreviewStage(status);
 	// A failed override read is not "no overrides", so the subtitle refuses to phrase it
@@ -274,7 +314,7 @@ export function PreviewPanel({
 						</span>
 					) : null}
 					<div className="ml-auto flex shrink-0 items-center gap-1">
-						{live && authorization ? (
+						{liveAuthorization ? (
 							<>
 								<Tooltip content="Home (the profile's entry path)" side="bottom">
 									<Button
@@ -433,15 +473,15 @@ export function PreviewPanel({
 							Asking Kanban to authorize this generation…
 						</p>
 					) : null}
-					{frameUrl && authorization ? (
+					{frameUrl && liveAuthorization ? (
 						<p className="m-0 text-[11px] text-text-tertiary" data-preview-origin>
-							{describePreviewHost(authorization.url)}
+							{describePreviewHost(liveAuthorization.url)}
 						</p>
 					) : null}
 				</div>
 
 				<PreviewFrame
-					authorization={authorization}
+					authorization={liveAuthorization}
 					previewLabel={taskTitle && taskTitle.trim().length > 0 ? taskTitle : "this task"}
 					reason={frameReason}
 					mobile={mobile}

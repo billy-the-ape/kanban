@@ -439,6 +439,94 @@ describe("PreviewPanel: authorized frame (ER-03 × ER-02)", () => {
 		await flush();
 	});
 
+	it("discards an Open whose generation was stopped while it was in flight", async () => {
+		setReads(readyStatus);
+		let resolveOpen: ((value: ReturnType<typeof makePreviewGatewayOpen>) => void) | null = null;
+		api.openGatewayEnvironment.mockImplementationOnce(
+			() =>
+				new Promise<ReturnType<typeof makePreviewGatewayOpen>>((resolve) => {
+					resolveOpen = resolve;
+				}),
+		);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+		expect(api.openGatewayEnvironment).toHaveBeenCalledTimes(1);
+
+		// The operator stops the environment while the gateway call is still running.
+		api.getTaskStatus.mockResolvedValue(statusResponse({ state: "stopped", generationId: null, gatewayUrl: null }));
+		recheck();
+		await flush();
+		expect(byTestId("preview-frame")).toBeNull();
+
+		// ...and the answer for the retired generation lands afterwards.
+		await act(async () => {
+			resolveOpen?.(makePreviewGatewayOpen());
+			await Promise.resolve();
+		});
+		await flush();
+
+		// Nothing about it may reach the pane: not the frame, not the retired host, and not a
+		// pending state nobody is waiting for any more.
+		expect(byTestId("preview-frame")).toBeNull();
+		expect(byAttr("data-preview-origin")).toBeNull();
+		expect(container.querySelector('[role="status"]')).toBeNull();
+		expect(submits).toHaveLength(0);
+	});
+
+	it("answers only the generation on screen when Restart replaces it mid-flight", async () => {
+		setReads(readyStatus);
+		let resolveStaleOpen: ((value: ReturnType<typeof makePreviewGatewayOpen>) => void) | null = null;
+		api.openGatewayEnvironment.mockImplementationOnce(
+			() =>
+				new Promise<ReturnType<typeof makePreviewGatewayOpen>>((resolve) => {
+					resolveStaleOpen = resolve;
+				}),
+		);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+
+		// A Restart lands a new generation while that gateway call is still in flight, and the
+		// operator opens the replacement preview.
+		api.getTaskStatus.mockResolvedValue(
+			statusResponse({
+				state: "ready",
+				generationId: "gen-2",
+				stage: "ready",
+				gatewayUrl: "https://gen2.preview.example.ts.net",
+				entryPath: "/dashboard",
+			}),
+		);
+		recheck();
+		await flush();
+		expect(byTestId("preview-frame")).toBeNull();
+		api.openGatewayEnvironment.mockResolvedValueOnce(
+			makePreviewGatewayOpen({
+				url: "https://gen2.preview.example.ts.net",
+				bootstrapUrl: "https://gen2.preview.example.ts.net/__kanban/bootstrap",
+				grant: "grant-b",
+			}),
+		);
+		click(byAttr("data-preview-open"));
+		await flush();
+		expect(byTestId("preview-frame")?.getAttribute("name")).toBe("kanban-preview-gen-2");
+
+		// Only now does the old answer arrive. It must neither re-authorize the retired origin
+		// nor spend a grant on it: that hostname is gone and its grant is already redeemed.
+		await act(async () => {
+			resolveStaleOpen?.(makePreviewGatewayOpen());
+			await Promise.resolve();
+		});
+		await flush();
+
+		expect(byTestId("preview-frame")?.getAttribute("name")).toBe("kanban-preview-gen-2");
+		expect(byAttr("data-preview-origin")?.textContent).toContain("gen2.preview.example.ts.net");
+		expect(submits.map((entry) => entry.target)).toEqual(["kanban-preview-gen-2"]);
+		expect(submits.map((entry) => entry.grant)).toEqual(["grant-b"]);
+		expect(container.textContent).not.toContain("gen1.preview.example.ts.net");
+	});
+
 	it("keeps the very same frame across the expand toggle and returns focus on collapse", async () => {
 		setReads(readyStatus);
 		const onToggleExpand = vi.fn();

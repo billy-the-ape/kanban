@@ -1,6 +1,6 @@
 // ER-03: the Preview pane's view of one task's preview environment.
 //
-// Four reads and five mutations, and the split is the whole point of the file:
+// Five reads and five mutations, and the split is the whole point of the file:
 // `preview.getTaskStatus`/`getTaskLogs`/`getTaskProfile`/`getTaskOverride`/
 // `getProjectProfile` never start anything, and the pane reaches Start/Stop/
 // Restart/gateway-open/override-save only through a click. That is why:

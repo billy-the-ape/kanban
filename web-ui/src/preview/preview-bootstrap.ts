@@ -92,6 +92,27 @@ export interface PreviewNewTabResult {
 }
 
 /**
+ * The attributes a by-name navigation anchor carries, beyond `href` and `target`.
+ *
+ * `rel` is deliberately **absent**. Under the HTML "navigate" rules an existing
+ * navigable is only looked up by name when the link is not `noopener`, and a link marked
+ * `noopener` — including `noreferrer`, which implies it — makes the browser create a new
+ * top-level context instead. So `rel="noopener noreferrer"` here does not harden anything:
+ * it silently defeats the only thing the anchor is for, leaving the frame where it is and
+ * opening a stray tab. The board URL still does not leak, because the referrer policy
+ * attribute suppresses the referrer on its own, and this navigation involves no opener:
+ * the frame is a nested browsing context, whose `window.opener` is null, and the ER-02
+ * sandbox does not grant it `allow-popups` anyway.
+ *
+ * `web-ui/tests/preview-frame-navigation.spec.ts` runs both shapes in a real browser,
+ * with a control that a `rel="noopener"` anchor really does open a second page — without
+ * that control a green run would only prove the probe cannot see the difference.
+ */
+export const PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES: Readonly<Record<string, string>> = {
+	referrerpolicy: "no-referrer",
+};
+
+/**
  * Navigate an already-authorized frame to a URL Kanban is allowed to know, without
  * ever touching the framed window: a link with the frame's name as its target is a
  * plain navigation, so the browser attaches the preview's own host-only session
@@ -106,9 +127,11 @@ export function navigatePreviewFrame(input: { url: string; frameName: string }):
 	}
 	const anchor = document.createElement("a");
 	anchor.href = input.url;
+	// The name lookup is the whole mechanism, so nothing on this element may opt out of it.
 	anchor.target = input.frameName;
-	anchor.rel = "noopener noreferrer";
-	anchor.setAttribute("referrerpolicy", "no-referrer");
+	for (const [name, value] of Object.entries(PREVIEW_NAVIGATION_ANCHOR_ATTRIBUTES)) {
+		anchor.setAttribute(name, value);
+	}
 	anchor.hidden = true;
 	document.body.appendChild(anchor);
 	try {

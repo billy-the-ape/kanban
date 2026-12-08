@@ -313,6 +313,46 @@ describe("CardDetailView: the Preview tab (ER-03)", () => {
 		expect(container.querySelector('button[aria-label="Expand split diff view"]')).not.toBeNull();
 	});
 
+	it("releases an expanded preview when the toolbar changes lane", async () => {
+		await renderView();
+		await pressText("Preview");
+		await pressText("Expand preview");
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("true");
+
+		// Only one lane may claim the full width. An expanded preview that survived the click
+		// kept the column stretched with the agent panel hidden, while its own collapse
+		// control was hidden with the pane — so nothing on screen could undo it.
+		await pressText("All Changes");
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("false");
+		expect(previewPane()?.getAttribute("data-visible")).toBe("false");
+
+		await pressText("Preview");
+		await pressText("Expand preview");
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("true");
+
+		await pressText("PRs");
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("false");
+	});
+
+	it("does not carry an expanded diff into the preview lane", async () => {
+		await renderView();
+		await pressText("Expand split diff view");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).not.toBeNull();
+
+		await pressText("Preview");
+
+		// The preview is on screen at its normal size: the full-width claim belonged to the
+		// diff, and did not follow it into this lane (it used to, which left the preview
+		// full-width while its own toggle still read "Expand").
+		expect(previewPane()?.getAttribute("data-visible")).toBe("true");
+		expect(previewPane()?.getAttribute("data-expanded")).toBe("false");
+
+		// Back in the changes lane, the diff's toggle is honest too.
+		await pressText("All Changes");
+		expect(container.querySelector('button[aria-label="Collapse split diff view"]')).toBeNull();
+		expect(container.querySelector('button[aria-label="Expand split diff view"]')).not.toBeNull();
+	});
+
 	it("collapses an expanded preview on Escape before the detail view closes", async () => {
 		await renderView();
 		await pressText("Preview");

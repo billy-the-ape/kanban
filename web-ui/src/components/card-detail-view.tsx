@@ -378,6 +378,12 @@ function DiffModeButton({
 
 type ToolbarOptions = RuntimeWorkspaceChangesMode | "pull_requests" | "preview";
 
+/**
+ * The three lanes of the detail content. Several diff modes share the changes lane, so the
+ * lane — not the option — is what the full-width expand claim belongs to.
+ */
+type DetailLane = "changes" | "pull_requests" | "preview";
+
 function DiffToolbar({
 	mode,
 	onModeChange,
@@ -448,6 +454,17 @@ function DiffToolbar({
 			) : null}
 		</div>
 	);
+}
+
+/**
+ * Which lane a toolbar option belongs to. The changes lane carries several diff modes, so
+ * moving between them is *not* a lane change and must not disturb the layout.
+ */
+function detailLaneOf(option: ToolbarOptions): DetailLane {
+	if (option === "preview") {
+		return "preview";
+	}
+	return option === "pull_requests" ? "pull_requests" : "changes";
 }
 
 export function CardDetailView({
@@ -605,7 +622,7 @@ export function CardDetailView({
 	const [diffComments, setDiffComments] = useState<Map<string, DiffLineComment>>(new Map());
 	// PRLINK-10: the detail content view is independent of the diff mode so
 	// selecting PRs does not clobber the remembered diff mode.
-	const [detailView, setDetailView] = useState<"changes" | "pull_requests" | "preview">("changes");
+	const [detailView, setDetailView] = useState<DetailLane>("changes");
 	const [diffMode, setDiffMode] = useState<RuntimeWorkspaceChangesMode>("working_copy");
 	const [isDiffExpanded, setIsDiffExpanded] = useState(false);
 	// ER-03: Preview has its own selection state (it is not a diff mode) and its own
@@ -874,16 +891,29 @@ export function CardDetailView({
 	// mode is retained); selecting All Changes / Last Turn sets the diff mode
 	// and returns to the changes view. ER-03: Preview behaves like PRs here — its own
 	// selection, the remembered changes mode untouched.
-	const handleToolbarModeChange = useCallback((next: ToolbarOptions) => {
-		if (next === "pull_requests" || next === "preview") {
-			setDetailView(next);
-			return;
-		}
-		setChangesPageOffset(0);
-		setSelectedPath(null);
-		setDiffMode(next);
-		setDetailView("changes");
-	}, []);
+	const handleToolbarModeChange = useCallback(
+		(next: ToolbarOptions) => {
+			// ER-03: changing lane has to release the lane being left. Only one lane may claim
+			// the full width, so an expanded preview that survives a click on All Changes keeps
+			// the column stretched with the agent panel hidden, while the preview's own collapse
+			// control is display:none with the pane — the toolbar then offers an Expand that
+			// appears to do nothing. Mirrored the other way: expanding the diff and clicking
+			// Preview left the preview full-width while its toggle still read "Expand".
+			if (detailView !== detailLaneOf(next)) {
+				setIsPreviewExpanded(false);
+				setIsDiffExpanded(false);
+			}
+			if (next === "pull_requests" || next === "preview") {
+				setDetailView(next);
+				return;
+			}
+			setChangesPageOffset(0);
+			setSelectedPath(null);
+			setDiffMode(next);
+			setDetailView("changes");
+		},
+		[detailView],
+	);
 
 	const handleToggleDiffExpand = useCallback(() => {
 		if (!isDiffExpanded) {

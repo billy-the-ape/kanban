@@ -548,7 +548,17 @@ one over (`preview.openGatewayEnvironment`, then `web-ui/src/preview/preview-boo
   serial, HID, and top-level navigation — app capabilities on the separate origin, no
   device access, no frame-busting out of the pane;
 - the wrapper never touches the framed document, its URL, or its history. Everything the
-  pane knows about the frame it learns from load events and from the gateway.
+  pane knows about the frame it learns from load events and from the gateway;
+- an authorization belongs to the generation it was issued for, and that is enforced twice. The
+  gateway answers on the network's schedule, so a **Stop** or a **Restart** can retire the
+  generation while `preview.openGatewayEnvironment` is still in flight; the pane tags every request
+  with an id and the generation it asked about, discards a response that is not the newest request or
+  no longer matches the generation on screen (`generationRef`, not the captured value), and passes
+  the frame nothing unless `authorization.generationId` is the generation currently live. Without
+  that, the late answer re-mounted the retired origin inside the *new* generation's frame element and
+  redeemed a grant already spent on it; with it, the pane also drops the abandoned request's spinner
+  when the generation goes away, rather than reporting "authorizing this generation" for one that no
+  longer exists.
 
 Who authorizes, and when, is deliberate: an explicit **Start** (or **Restart**) authorizes
 on the operator's behalf the moment that generation reports ready — they just asked for
@@ -558,13 +568,20 @@ neither burns a single-use grant nor loads task code unattended. Stop, a generat
 ended, or switching task drops the frame rather than showing a dead origin. The frame
 element is keyed by generation, and a *different task* is a fresh element that starts at
 `about:blank` (a cross-origin `location.assign` would be silently ignored, and a stale
-document of task A under task B would be worse than an empty one). Same task, same
-generation — "Open preview" after Stop, or navigating Home — is a `location.assign` into the
-already-authorized frame, which is the only way the app can start on the entry path without
-reloading the wrapper.
+document of task A under task B would be worse than an empty one).
 
 **Home** navigates the already-authorized frame to the profile's entry path (an anchor
-click into the frame's name, again no reload of the wrapper). **Reload** re-authorizes and
+click into the frame's name, again no reload of the wrapper). That anchor carries **no `rel`**,
+and this is the load-bearing detail: under the HTML navigation rules an existing navigable is
+looked up *by name* only when the link is not `noopener`, and `rel="noreferrer"` implies
+`noopener`. With either set the browser skips the frame and opens a new top-level context, so
+`rel="noopener noreferrer"` — which reads like hardening — silently defeated the only thing the
+anchor is for (the frame stayed put and a stray tab appeared). The board URL still does not leak,
+because `referrerpolicy="no-referrer"` suppresses the referrer on its own, and no opener is at
+stake: a nested browsing context has `window.opener === null`, and the ER-02 sandbox grants the
+preview no `allow-popups`. `web-ui/tests/preview-frame-navigation.spec.ts` runs both shapes in a
+real browser, with the `rel="noopener"` case as a control so a green run cannot mean the probe
+went blind. **Reload** re-authorizes and
 lands on the entry path, which is the honest way to recover from a `401` after the session
 aged out. **Open in new tab** opens the window inside the click (that is when browsers grant
 popups) at the *same* preview origin, then asks the gateway for a **fresh** grant and posts
@@ -589,7 +606,12 @@ tree and its own key, so the framed app keeps its route, its scroll position, it
 socket, and anything typed into a form. A visible **Collapse** control stays on screen
 (both the diff and the preview can claim full width, but never at the same time), Escape
 collapses the preview before anything else claims the key, and focus returns to the toggle
-on collapse because the frame — not the board — may own focus after expanding. On mobile
+on collapse because the frame — not the board — may own focus after expanding. Changing lane with
+the toolbar **releases the claim of the lane being left**: an expanded preview that survived a click
+on All Changes kept the column stretched with the agent panel hidden while its own collapse control
+was hidden along with the pane (nothing on screen could undo it), and an expanded diff carried into
+Preview made the preview full-width while its toggle still read Expand. Moving between diff modes is
+not a lane change, so switching All Changes/Last Turn keeps the layout the operator chose. On mobile
 the tab bar steps aside while the preview is expanded and the collapse control stays put. On a
 phone the preview lane is also the only pane allowed to be a sibling: the chat/diff/files stack is
 hidden along with it, because a `flex-1` box whose three children are hidden still claims half the
@@ -689,7 +711,21 @@ name with the ER-02 capabilities, a load counted per grant, and re-authorizing t
 reaching the loaded state), and
 `web-ui/src/components/card-detail-view-preview.test.tsx` (the tab sits directly after PRs,
 the pane mounts once and is only told to read when it is the view on screen, the mobile tab and the
-phone's full height, Escape and the expand/collapse toggle).
+phone's full height, Escape, the expand/collapse toggle, and an expand claim released when the
+toolbar changes lane), `web-ui/src/components/detail-panels/preview-panel.test.tsx` additionally
+covers the superseded-Open race (Open for A → Stop → resolve A; Open for A → Restart to B → Open for
+B → resolve A, asserting B's frame and grant survive and A's origin never reappears).
+
+**One suite is a real browser, and CI does not run it.**
+`web-ui/tests/preview-frame-navigation.spec.ts` is Playwright, run with `npm --prefix web-ui run
+e2e` (the config starts the web-ui dev server and the CI workflows never invoke Playwright). It
+exists because the pane's **Home** control navigates the frame by browsing-context name, which is a
+browser rule jsdom cannot see: the spec asserts that a by-name anchor moves the frame and opens no
+tab, and keeps the `rel="noopener"` shape as a *control* that must open a second page — without the
+control, a green run would only prove the probe cannot tell the two navigations apart. This
+repository's test container has no browser runtime (the installed Chromium needs `libasound.so.2`,
+and `npx playwright install` refuses the host release), so the honest status of that spec is
+"authored, not yet executed here"; run it once on a workstation before trusting it.
 
 **Test isolation, which is easy to get wrong three times.** Note first that this repository already
 runs every test file under a custom vitest environment (`test/environment.ts` →
