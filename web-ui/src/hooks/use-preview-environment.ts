@@ -57,7 +57,14 @@ export interface UsePreviewEnvironmentResult {
 	projectProfile: RuntimePreviewProfileGetResponse | null;
 	isLoading: boolean;
 	error: string | null;
-	pendingAction: PreviewActionName | null;
+	/**
+	 * Every mutation this pane has outstanding, in the order it was asked for. A list rather than a
+	 * single slot because a launch is not instant: `TaskPreviewService.start()` holds the per-task
+	 * chain through the image pull and the readiness wait, so the start mutation stays pending for
+	 * the whole launch, and the server's cancel (`cancelInFlightLaunch`, reached by Stop and Restart)
+	 * has to stay clickable while that promise is still out there. See `mayRunAlongside`.
+	 */
+	pendingActions: PreviewActionName[];
 	/** Read-only re-check: status, logs, and both profile views. */
 	refresh: () => void;
 	start: () => Promise<PreviewActionOutcome>;
@@ -107,6 +114,42 @@ function refusalDetail(
 
 function failureMessage(error: unknown, fallback: string): string {
 	return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+}
+
+/** Actions that allocate, and so hold the runtime's per-task chain for the whole launch. */
+const PREVIEW_LAUNCH_ACTIONS: readonly PreviewActionName[] = ["start", "restart"];
+/** Actions that the server turns into a cancel of an in-flight launch (`cancelInFlightLaunch`). */
+const PREVIEW_CANCEL_ACTIONS: readonly PreviewActionName[] = ["stop", "restart"];
+
+/**
+ * Whether a mutation may start while others are already in flight.
+ *
+ * The original rule was "one action at a time, because the runtime serializes per task" — which is
+ * right for a *duplicate* click, and wrong as a blanket rule: a launch is pending for minutes
+ * (pull + readiness wait), so the blanket refusal made the pane's own **Cancel startup** button
+ * unclickable from the very pane that started the launch, and no override could be saved meanwhile.
+ * What the server actually needs is:
+ *
+ * - never two of the *same* action: the second would only queue behind the first;
+ * - `override` always runs: `saveTaskOverride` writes the task's override file and re-reads
+ *   (`getStatus`/`getEffectiveProfile` are outside the chain), so it cannot disturb a launch and
+ *   the saved value applies to the next Start or Restart anyway;
+ * - the documented **cancel** pair (`stop`, `restart`) runs while only launches are in flight,
+ *   because that is precisely what aborts them; a second lifecycle action alongside a *stop* is
+ *   still refused, since a stop is quick and racing it buys nothing.
+ */
+function mayRunAlongside(kind: PreviewActionName, inFlight: readonly PreviewActionName[]): boolean {
+	if (inFlight.includes(kind)) {
+		return false;
+	}
+	if (inFlight.length === 0) {
+		return true;
+	}
+	if (kind === "override") {
+		return true;
+	}
+	const onlyLaunchesInFlight = inFlight.every((name) => PREVIEW_LAUNCH_ACTIONS.includes(name));
+	return onlyLaunchesInFlight && PREVIEW_CANCEL_ACTIONS.includes(kind);
 }
 
 export function usePreviewEnvironment(input: {
@@ -241,25 +284,27 @@ export function usePreviewEnvironment(input: {
 		void refetchAll();
 	}, [enabled, refetchAll]);
 
-	const [pendingAction, setPendingAction] = useState<PreviewActionName | null>(null);
-	const inFlightRef = useRef<PreviewActionName | null>(null);
+	const [pendingActions, setPendingActions] = useState<PreviewActionName[]>([]);
+	const inFlightRef = useRef<PreviewActionName[]>([]);
 
 	const runAction = useCallback(
 		async (
 			kind: PreviewActionName,
 			mutate: () => Promise<RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse>,
 		): Promise<PreviewActionOutcome> => {
-			if (inFlightRef.current !== null) {
-				// A duplicate click is *not* a second mutation: the runtime serializes
-				// per task, so the queue would only delay the answer the operator needs.
+			const inFlight = inFlightRef.current;
+			if (!mayRunAlongside(kind, inFlight)) {
+				// Naming what is already running is the point: the operator needs to know whether to
+				// wait for their own click or for a launch they can still cancel.
+				const blocked = inFlight.includes(kind) ? kind : (inFlight[0] ?? kind);
 				return {
 					ok: false,
-					message: `The ${inFlightRef.current} request is still running.`,
+					message: `The ${blocked} request is still running.`,
 					action: null,
 				};
 			}
-			inFlightRef.current = kind;
-			setPendingAction(kind);
+			inFlightRef.current = [...inFlight, kind];
+			setPendingActions(inFlightRef.current);
 			try {
 				const response = await mutate();
 				const outcome = actionOutcome(kind, response);
@@ -268,8 +313,10 @@ export function usePreviewEnvironment(input: {
 			} catch (error) {
 				return { ok: false, message: failureMessage(error, `The ${kind} request failed.`), action: null };
 			} finally {
-				inFlightRef.current = null;
-				setPendingAction(null);
+				// Only this action's slot: a cancel that lands first must not switch the launch's
+				// spinner off, and the launch finishing must not switch the cancel's off.
+				inFlightRef.current = inFlightRef.current.filter((name) => name !== kind);
+				setPendingActions(inFlightRef.current);
 			}
 		},
 		[refetchAll],
@@ -354,7 +401,7 @@ export function usePreviewEnvironment(input: {
 		projectProfile: projectProfileQuery.data,
 		isLoading: statusQuery.isLoading,
 		error,
-		pendingAction,
+		pendingActions,
 		refresh: () => {
 			void refetchAll();
 		},

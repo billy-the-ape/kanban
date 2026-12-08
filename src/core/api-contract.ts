@@ -4892,6 +4892,21 @@ export const runtimePreviewResourceLimitsSchema = z.object({
 export type RuntimePreviewResourceLimits = z.infer<typeof runtimePreviewResourceLimitsSchema>;
 
 /**
+ * Settings-save shape for the resource limits, and the only place these three are nullable.
+ * `undefined` means "the operator did not touch this field", which the merge leaves exactly as
+ * stored; **`null` means "clear it", so the documented runner default applies again** — the same
+ * signal `applicationPort` uses. Sending `undefined` to reset a limit is a silent no-op: the merge
+ * keeps the stored number, the save answers `ok: true`, and the next read puts the old value back
+ * in the field. The stored and fully-resolved shapes above stay numeric.
+ */
+export const runtimePreviewResourceLimitsSaveSchema = z.object({
+	cpus: z.number().nullable().optional(),
+	memoryMb: z.number().int().nullable().optional(),
+	pids: z.number().int().nullable().optional(),
+});
+export type RuntimePreviewResourceLimitsSave = z.infer<typeof runtimePreviewResourceLimitsSaveSchema>;
+
+/**
  * The stored project profile. Every field is present after normalization;
  * `applicationPort` null means "use the profile default".
  */
@@ -4926,11 +4941,12 @@ export const runtimePreviewProfileSaveSchema = z.object({
 	applicationPort: z.number().int().nullable().optional(),
 	entryPath: z.string().optional(),
 	readinessPath: z.string().optional(),
-	readinessTimeoutMs: z.number().int().optional(),
+	/** Nullable like `applicationPort`: `null` clears the timeout back to its documented default. */
+	readinessTimeoutMs: z.number().int().nullable().optional(),
 	image: z.string().optional(),
 	writablePaths: z.array(z.string()).optional(),
 	env: z.array(runtimePreviewEnvEntrySchema).optional(),
-	limits: runtimePreviewResourceLimitsSchema.optional(),
+	limits: runtimePreviewResourceLimitsSaveSchema.optional(),
 });
 export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
 

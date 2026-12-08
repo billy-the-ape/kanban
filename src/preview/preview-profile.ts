@@ -604,6 +604,61 @@ export function normalizePreviewProfile(value: unknown): RuntimePreviewProfile |
 	return parsed.data;
 }
 
+/**
+ * Which save-shape fields use **`null` as "clear me"** rather than "not touched". `undefined` is
+ * untouched and the merge keeps the stored number; `null` removes the key from the merged profile so
+ * the documented default applies again — the contract already promises this ("absent fields are
+ * untouched, nulls clear to defaults", and `applicationPort` has always meant it). `applicationPort`
+ * itself is absent here because the *stored* profile may hold null ("the runner picks a port");
+ * these fields must be numbers, so a clear has to delete rather than store null.
+ */
+const CLEARED_TO_DEFAULT_FIELDS = ["readinessTimeoutMs"] as const;
+const CLEARED_TO_DEFAULT_LIMIT_FIELDS = ["cpus", "memoryMb", "pids"] as const;
+
+function clearedKeysIn(record: unknown, keys: readonly string[]): string[] {
+	if (!record || typeof record !== "object" || Array.isArray(record)) {
+		return [];
+	}
+	const source = record as Record<string, unknown>;
+	return keys.filter((key) => source[key] === null);
+}
+
+/**
+ * Apply the "clear me" signals to an already-merged profile: an emptied numeric field goes back to
+ * its **documented default**, not to a missing key. Two traps make this the only shape that works:
+ * the merge must run first (clearing the *update* alone lets the stored value flow back through the
+ * base, which is exactly how an emptied "Memory (MB)" saved `ok: true` and re-seeded 4096), and the
+ * stored shape requires these values (`readinessTimeoutMs` is not optional), so deleting one would
+ * fail the profile parse and turn a clear into an opaque refusal.
+ */
+function applyClearedToDefaultFields(
+	merged: Record<string, unknown>,
+	update: Record<string, unknown>,
+	limitsUpdate: unknown,
+): Record<string, unknown> {
+	const defaults = getDefaultPreviewProfile();
+	const limitDefaults = getDefaultPreviewResourceLimits();
+	const next: Record<string, unknown> = { ...merged };
+	for (const key of clearedKeysIn(update, CLEARED_TO_DEFAULT_FIELDS)) {
+		const fallback = defaults[key as keyof typeof defaults];
+		if (fallback !== undefined) {
+			next[key] = fallback;
+		}
+	}
+	const clearedLimits = clearedKeysIn(limitsUpdate, CLEARED_TO_DEFAULT_LIMIT_FIELDS);
+	if (clearedLimits.length > 0) {
+		const limits: Record<string, unknown> = { ...(merged.limits as Record<string, unknown> | undefined) };
+		for (const key of clearedLimits) {
+			const fallback = limitDefaults[key as keyof typeof limitDefaults];
+			if (fallback !== undefined) {
+				limits[key] = fallback;
+			}
+		}
+		next.limits = limits;
+	}
+	return next;
+}
+
 /** Normalize a save-shape update into a full profile (used by the settings save). */
 export function normalizePreviewProfileSave(
 	save: RuntimePreviewProfileSave | null | undefined,
@@ -617,12 +672,16 @@ export function normalizePreviewProfileSave(
 		return null;
 	}
 	const defaults = getDefaultPreviewProfile();
-	const merged = {
-		...defaults,
-		...dropUndefinedFields(parsed.data),
-		schemaVersion: PREVIEW_PROFILE_SCHEMA_VERSION,
-		limits: { ...(defaults.limits ?? {}), ...dropUndefinedFields(parsed.data.limits ?? {}) },
-	};
+	const merged = applyClearedToDefaultFields(
+		{
+			...defaults,
+			...dropUndefinedFields(parsed.data),
+			schemaVersion: PREVIEW_PROFILE_SCHEMA_VERSION,
+			limits: { ...(defaults.limits ?? {}), ...dropUndefinedFields(parsed.data.limits ?? {}) },
+		},
+		parsed.data as Record<string, unknown>,
+		parsed.data.limits,
+	);
 	const normalized = runtimePreviewProfileSchema.safeParse(merged);
 	return normalized.success ? normalized.data : null;
 }
@@ -691,12 +750,16 @@ export function mergePreviewProfileSave(
 	if (!parsed.success) {
 		return null;
 	}
-	const merged = {
-		...base,
-		...dropUndefinedFields(parsed.data),
-		limits: { ...(base.limits ?? {}), ...dropUndefinedFields(parsed.data.limits ?? {}) },
-		schemaVersion: PREVIEW_PROFILE_SCHEMA_VERSION,
-	};
+	const merged = applyClearedToDefaultFields(
+		{
+			...base,
+			...dropUndefinedFields(parsed.data),
+			limits: { ...(base.limits ?? {}), ...dropUndefinedFields(parsed.data.limits ?? {}) },
+			schemaVersion: PREVIEW_PROFILE_SCHEMA_VERSION,
+		},
+		parsed.data as Record<string, unknown>,
+		parsed.data.limits,
+	);
 	const normalized = runtimePreviewProfileSchema.safeParse(merged);
 	return normalized.success ? normalized.data : null;
 }

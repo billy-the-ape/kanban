@@ -219,6 +219,31 @@ describe("project profile and task override merge", () => {
 		expect(merged?.schemaVersion).toBe(PREVIEW_PROFILE_SCHEMA_VERSION);
 	});
 
+	it("clearing a numeric field removes it, which is what sends it back to the documented default", () => {
+		// `undefined` means "the operator did not touch this field" and the merge keeps the stored
+		// number, so emptying "Memory (MB)" used to answer `ok: true` and put 4096 straight back into
+		// the input on the next read. `null` is the contract's **clear** signal — the same one
+		// `applicationPort` has always meant — and it has to delete the key *after* the merge, or the
+		// stored value simply returns.
+		const stored = profileWith({ readinessTimeoutMs: 45_000, limits: { cpus: 4, memoryMb: 4096, pids: 512 } });
+		const merged = mergePreviewProfileSave(stored, { readinessTimeoutMs: null, limits: { memoryMb: null } });
+		expect(merged?.readinessTimeoutMs).toBe(getDefaultPreviewProfile().readinessTimeoutMs);
+		expect(merged?.limits.memoryMb).toBe(getDefaultPreviewResourceLimits().memoryMb);
+		// The fields that were not cleared keep what the project stored.
+		expect(merged?.limits.cpus).toBe(4);
+		expect(merged?.limits.pids).toBe(512);
+		expect(merged?.directory).toBe(stored.directory);
+		expect(merged?.command).toBe(stored.command);
+	});
+
+	it("an untouched numeric field keeps the stored value, because absent is not a clear", () => {
+		const stored = profileWith({ readinessTimeoutMs: 45_000, limits: { cpus: 4, memoryMb: 4096, pids: 512 } });
+		const merged = mergePreviewProfileSave(stored, { enabled: false, limits: { memoryMb: undefined } });
+		expect(merged?.enabled).toBe(false);
+		expect(merged?.readinessTimeoutMs).toBe(45_000);
+		expect(merged?.limits.memoryMb).toBe(4096);
+	});
+
 	it("a writable path cannot contain a comma, which the engine reads as a new mount field", () => {
 		// `--mount=type=bind,src=…,dst=…` is parsed by the engine as a comma-separated
 		// `key=value` list. A checked-in directory named `a,src=` plus a writable path of

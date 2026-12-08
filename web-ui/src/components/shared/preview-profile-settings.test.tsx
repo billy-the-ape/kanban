@@ -131,6 +131,31 @@ describe("PreviewProfileSettings (ER-03 project defaults)", () => {
 		expect(container.textContent).toContain("pick the new values up on Restart");
 	});
 
+	it("sends a clear when a numeric field is emptied instead of leaving the stored value in place", async () => {
+		// `undefined` means "the operator did not touch this field" to `mergePreviewProfileSave`, so an
+		// emptied Memory/timeout input used to answer `ok: true` and put the old number straight back
+		// into the field on the next read — a save that did nothing while claiming it worked. `null` is
+		// the contract's clear signal (the one Application port has always used).
+		api.getProjectProfile.mockResolvedValue(
+			makePreviewProjectGet({
+				profile: makePreviewProfile({ readinessTimeoutMs: 45_000, limits: { cpus: 4, memoryMb: 4096, pids: 512 } }),
+			}),
+		);
+		await renderSettings();
+		expect(inputByLabel("Memory limit in megabytes")?.value).toBe("4096");
+		expect(inputByLabel("Readiness timeout in milliseconds")?.value).toBe("45000");
+
+		typeInto("Memory limit in megabytes", "");
+		typeInto("Readiness timeout in milliseconds", "");
+		await press("Save profile");
+
+		expect(api.saveProjectProfile).toHaveBeenCalledTimes(1);
+		const sent = (api.saveProjectProfile.mock.calls[0]?.[0] as { profile: Record<string, unknown> }).profile;
+		expect(sent.readinessTimeoutMs).toBeNull();
+		// Only the emptied limit is cleared; the ones left alone keep the project's numbers.
+		expect(sent.limits).toEqual({ cpus: 4, memoryMb: null, pids: 512 });
+	});
+
 	it("names the field a refused save objected to", async () => {
 		// Every validation refusal from the runtime answers `ok: false` with `issues` and **no**
 		// `error` (`saveProfile` in src/trpc/preview-api.ts), so a notice built from `error` alone

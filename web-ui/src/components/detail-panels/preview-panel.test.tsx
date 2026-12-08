@@ -297,6 +297,107 @@ describe("PreviewPanel: explicit lifecycle (ER-03 acceptance)", () => {
 		expect(api.restartTaskEnvironment).toHaveBeenCalledTimes(1);
 	});
 
+	it("keeps Stop clickable while the launch it exists to cancel is still in flight", async () => {
+		// `TaskPreviewService.start()` holds the per-task chain through the image pull and the readiness
+		// wait, so the start mutation stays pending for the whole launch — and the server's cancel
+		// (`cancelInFlightLaunch`) lives in `stop()`. Disabling Stop because "the start request is still
+		// running" therefore left the pane with no way to abort the thing it had just started, even
+		// though its own label said "Cancel startup".
+		let resolveStart: ((value: unknown) => void) | null = null;
+		api.startTaskEnvironment.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveStart = resolve;
+				}),
+		);
+		await renderPanel();
+
+		click(byAttr("data-preview-start"));
+		await flush();
+		expect(byAttr("data-preview-start")?.textContent).toContain("Starting…");
+		// The launch reports itself through the status read, exactly as the runtime does while the
+		// mutation is still outstanding.
+		setReads(statusResponse({ state: "starting", generationId: "gen-1", stage: "container_starting" }));
+		recheck();
+		await flush();
+
+		const stop = byAttr("data-preview-stop");
+		expect(stop?.textContent).toContain("Cancel startup");
+		expect(stop?.hasAttribute("disabled")).toBe(false);
+		click(stop);
+		await flush();
+		expect(api.stopTaskEnvironment).toHaveBeenCalledTimes(1);
+
+		// The cancel landing is not the launch finishing: Start keeps its own spinner until its own
+		// promise settles.
+		expect(byAttr("data-preview-start")?.textContent).toContain("Starting…");
+		act(() => {
+			resolveStart?.({
+				ok: false,
+				taskId: "task-1",
+				state: "stopped",
+				generationId: null,
+				changed: false,
+				blockers: ["the launch was cancelled"],
+			});
+		});
+		await flush();
+		expect(byAttr("data-preview-start")?.textContent).toContain("Start environment");
+	});
+
+	it("renders a gateway open that threw instead of rejecting into nothing", async () => {
+		// Every caller runs `void handleOpen()` — the auto-open effect, Reload, the frame's own open — so
+		// a thrown tRPC error used to escape as an unhandled rejection: spinner cleared, result null,
+		// and nothing on screen to distinguish "nothing happened" from "the gateway refused".
+		const unhandled: unknown[] = [];
+		const record = (event: Event): void => {
+			unhandled.push(event);
+		};
+		window.addEventListener("unhandledrejection", record);
+		api.openGatewayEnvironment.mockRejectedValueOnce(new Error("socket hang up"));
+		setReads(
+			statusResponse({
+				state: "ready",
+				generationId: "gen-1",
+				stage: "ready",
+				gatewayUrl: "https://g1.preview.example.ts.net",
+				entryPath: "/",
+			}),
+		);
+		await renderPanel();
+
+		click(byAttr("data-preview-open"));
+		await flush();
+		window.removeEventListener("unhandledrejection", record);
+
+		expect(unhandled).toEqual([]);
+		expect(container.textContent).toContain("socket hang up");
+		expect(container.textContent).toContain("Nothing was started");
+	});
+
+	it("says it is still checking while the first status read is in flight", async () => {
+		// `useTrpcQuery` starts with `data: null`, and now that a failed read keeps its last good answer
+		// `null` means exactly one thing — no answer has ever arrived. Saying "the status could not be
+		// read" on every pane open before the first response landed read like a broken runtime.
+		let resolveStatus: ((value: unknown) => void) | null = null;
+		api.getTaskStatus.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveStatus = resolve;
+				}),
+		);
+		await renderPanel();
+
+		expect(byTestId("preview-start-reason")?.textContent).toContain("Checking the preview environment");
+		expect(container.textContent).not.toContain("could not be read");
+
+		act(() => {
+			resolveStatus?.(statusResponse({ state: "stopped" }));
+		});
+		await flush();
+		expect(byTestId("preview-start-reason")).toBeNull();
+	});
+
 	it("surfaces a failed launch with an explicit retry", async () => {
 		setReads(
 			statusResponse({

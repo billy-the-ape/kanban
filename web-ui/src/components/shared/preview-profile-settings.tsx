@@ -338,10 +338,18 @@ export function PreviewProfileSettings({
 				<input
 					type="number"
 					min={1000}
-					value={draft?.readinessTimeoutMs === undefined ? "" : String(draft.readinessTimeoutMs)}
+					value={
+						draft?.readinessTimeoutMs === undefined || draft?.readinessTimeoutMs === null
+							? ""
+							: String(draft.readinessTimeoutMs)
+					}
 					onChange={(event) => {
 						const raw = event.currentTarget.value.trim();
-						setField("readinessTimeoutMs", raw.length === 0 ? undefined : Number.parseInt(raw, 10));
+						// `null` is the contract's **clear** signal, like Application port. `undefined`
+						// means "untouched", and `mergePreviewProfileSave` keeps the stored number for
+						// anything untouched — so emptying this field used to answer `ok: true` and put the
+						// old timeout straight back into the input on the next read.
+						setField("readinessTimeoutMs", raw.length === 0 ? null : Number.parseInt(raw, 10));
 					}}
 					placeholder={String(defaults?.readinessTimeoutMs ?? 30000)}
 					aria-label="Readiness timeout in milliseconds"
@@ -382,12 +390,14 @@ export function PreviewProfileSettings({
 							type="number"
 							step={0.1}
 							min={0.1}
-							value={limitDraft.cpus === undefined ? "" : String(limitDraft.cpus)}
+							value={limitDraft.cpus === undefined || limitDraft.cpus === null ? "" : String(limitDraft.cpus)}
 							onChange={(event) => {
 								const raw = event.currentTarget.value.trim();
+								// `null` clears the limit back to its runner default; `undefined` would tell
+								// the merge this field was never touched (see readinessTimeoutMs above).
 								setField("limits", {
 									...limitDraft,
-									cpus: raw.length === 0 ? undefined : Number.parseFloat(raw),
+									cpus: raw.length === 0 ? null : Number.parseFloat(raw),
 								});
 							}}
 							placeholder={String(defaults?.limits?.cpus ?? 1)}
@@ -400,12 +410,16 @@ export function PreviewProfileSettings({
 						<input
 							type="number"
 							min={128}
-							value={limitDraft.memoryMb === undefined ? "" : String(limitDraft.memoryMb)}
+							value={
+								limitDraft.memoryMb === undefined || limitDraft.memoryMb === null
+									? ""
+									: String(limitDraft.memoryMb)
+							}
 							onChange={(event) => {
 								const raw = event.currentTarget.value.trim();
 								setField("limits", {
 									...limitDraft,
-									memoryMb: raw.length === 0 ? undefined : Number.parseInt(raw, 10),
+									memoryMb: raw.length === 0 ? null : Number.parseInt(raw, 10),
 								});
 							}}
 							placeholder={String(defaults?.limits?.memoryMb ?? 1024)}
@@ -418,12 +432,12 @@ export function PreviewProfileSettings({
 						<input
 							type="number"
 							min={32}
-							value={limitDraft.pids === undefined ? "" : String(limitDraft.pids)}
+							value={limitDraft.pids === undefined || limitDraft.pids === null ? "" : String(limitDraft.pids)}
 							onChange={(event) => {
 								const raw = event.currentTarget.value.trim();
 								setField("limits", {
 									...limitDraft,
-									pids: raw.length === 0 ? undefined : Number.parseInt(raw, 10),
+									pids: raw.length === 0 ? null : Number.parseInt(raw, 10),
 								});
 							}}
 							placeholder={String(defaults?.limits?.pids ?? 256)}

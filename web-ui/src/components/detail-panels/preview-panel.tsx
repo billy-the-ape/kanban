@@ -30,7 +30,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
-import { usePreviewEnvironment } from "@/hooks/use-preview-environment";
+import { type PreviewActionName, usePreviewEnvironment } from "@/hooks/use-preview-environment";
 import { buildPreviewFrameName, navigatePreviewFrame, openPreviewInNewTab } from "@/preview/preview-bootstrap";
 import {
 	describePreviewHost,
@@ -45,6 +45,20 @@ import {
 	summarizePreviewOverride,
 } from "@/preview/preview-view-model";
 import type { RuntimePreviewGatewayOpenResponse } from "@/runtime/types";
+
+/**
+ * A gateway open that **threw** — a dropped connection, a 500, a runtime that died mid-request — is
+ * a refusal like any other and has to be rendered as one. Every caller reaches `handleOpen` through
+ * `void handleOpen()` (the auto-open effect, Reload, the frame's own open), so before this the throw
+ * escaped as an unhandled rejection: the spinner cleared, the result stayed null, and the operator
+ * could not distinguish "nothing happened" from "the gateway refused".
+ */
+function gatewayOpenFailureReason(error: unknown): string {
+	const detail = error instanceof Error && error.message.length > 0 ? error.message : null;
+	return detail
+		? `Kanban could not authorize this preview: ${detail}`
+		: "Kanban could not authorize this preview. The gateway did not answer.";
+}
 
 export function PreviewPanel({
 	workspaceId,
@@ -70,9 +84,8 @@ export function PreviewPanel({
 		effective,
 		override,
 		overrideError,
-		isLoading,
 		error,
-		pendingAction,
+		pendingActions,
 		refresh,
 		start,
 		stop,
@@ -152,6 +165,20 @@ export function PreviewPanel({
 				return;
 			}
 			setAuthorization(null);
+		} catch (openError) {
+			// Same double guard as the success path: a superseded request's failure is not this
+			// request's answer, and its late arrival must not overwrite the newest attempt.
+			if (openRequestRef.current === requestId) {
+				setOpenResult({
+					ok: false,
+					url: null,
+					bootstrapUrl: null,
+					grant: null,
+					expiresAt: null,
+					reason: gatewayOpenFailureReason(openError),
+				});
+				setAuthorization(null);
+			}
 		} finally {
 			// A superseded request does not own the pending flag either, or its late
 			// resolution would switch the newer attempt's spinner off.
@@ -256,6 +283,11 @@ export function PreviewPanel({
 	const liveAuthorization =
 		authorization !== null && live && authorization.generationId === generationId ? authorization : null;
 
+	// Each control carries *its own* action. A launch stays pending for the whole pull-and-readiness
+	// wait while its cancel runs alongside it, so one shared "something is running" flag would disable
+	// the very button needed to abort the launch that is visibly spinning.
+	const isPendingAction = (kind: PreviewActionName) => pendingActions.includes(kind);
+
 	const stateTone = describePreviewState(state ?? "absent");
 	const stageLine = describePreviewStage(status);
 	// A failed override read is not "no overrides", so the subtitle refuses to phrase it
@@ -263,10 +295,17 @@ export function PreviewPanel({
 	const overrideSummary = overrideError ? null : summarizePreviewOverride(override);
 	// A disabled Start always names its reason, and the reason is the runtime's own
 	// sentence (`blockers` / `profileIssues` / the runner being off).
+	//
+	// `status === null` now means exactly one thing: this pane has never received a status, because a
+	// failed read keeps the last good answer. That is *not* "could not be read" while the first read is
+	// still in flight, so the unknown case reaches the view model as `undefined`, which answers
+	// "Checking the preview environment…" — the branch this caller used to skip, showing an alarming
+	// unreadable-status sentence on every single pane open until the first response landed. Only a real
+	// failure (an `error`, or an `ok: false` body) earns the could-not-be-read sentence.
 	const startDisabledReason =
 		workspaceId === null
 			? "Open the task in a workspace to preview it."
-			: (previewStartDisabledReason(status) ??
+			: (previewStartDisabledReason(status === null && error === null ? undefined : status) ??
 				(state === "starting" || state === "ready"
 					? "This generation is already running. Use Restart to reconfigure it."
 					: null));
@@ -379,34 +418,34 @@ export function PreviewPanel({
 					<Button
 						size={mobile ? "md" : "sm"}
 						variant="primary"
-						disabled={startDisabledReason !== null || pendingAction !== null}
-						icon={pendingAction === "start" ? <Spinner size={12} /> : undefined}
+						disabled={startDisabledReason !== null || isPendingAction("start")}
+						icon={isPendingAction("start") ? <Spinner size={12} /> : undefined}
 						onClick={() => void handleStart()}
 						data-preview-start
 						className={mobile ? "min-h-11" : undefined}
 					>
-						{pendingAction === "start" ? "Starting…" : "Start environment"}
+						{isPendingAction("start") ? "Starting…" : "Start environment"}
 					</Button>
 					<Button
 						size={mobile ? "md" : "sm"}
 						variant="danger"
-						disabled={!previewMayBeStopped(status) || pendingAction !== null}
-						icon={pendingAction === "stop" ? <Spinner size={12} /> : undefined}
+						disabled={!previewMayBeStopped(status) || isPendingAction("stop")}
+						icon={isPendingAction("stop") ? <Spinner size={12} /> : undefined}
 						onClick={() => void handleStop()}
 						data-preview-stop
 						className={mobile ? "min-h-11" : undefined}
 					>
-						{pendingAction === "stop" ? "Stopping…" : previewStopLabel(status)}
+						{isPendingAction("stop") ? "Stopping…" : previewStopLabel(status)}
 					</Button>
 					<Button
 						size={mobile ? "md" : "sm"}
-						disabled={status === null || pendingAction !== null}
-						icon={pendingAction === "restart" ? <Spinner size={12} /> : <RotateCw size={12} />}
+						disabled={status === null || isPendingAction("restart")}
+						icon={isPendingAction("restart") ? <Spinner size={12} /> : <RotateCw size={12} />}
 						onClick={() => void handleRestart()}
 						data-preview-restart
 						className={mobile ? "min-h-11" : undefined}
 					>
-						{pendingAction === "restart" ? "Restarting…" : "Restart environment"}
+						{isPendingAction("restart") ? "Restarting…" : "Restart environment"}
 					</Button>
 					<Button
 						size={mobile ? "md" : "sm"}
@@ -421,9 +460,6 @@ export function PreviewPanel({
 				</div>
 
 				<div className="flex min-w-0 flex-col gap-1.5 px-2 pt-1.5">
-					{isLoading && status === null ? (
-						<p className="m-0 text-[11px] text-text-tertiary">Checking this task's preview environment…</p>
-					) : null}
 					{error ? <PreviewNotice tone="danger" text={`The preview status could not be read: ${error}`} /> : null}
 					{startDisabledReason ? <PreviewNotice text={startDisabledReason} testId="preview-start-reason" /> : null}
 					{status?.failure ? (
@@ -440,7 +476,7 @@ export function PreviewPanel({
 								<Button
 									size="sm"
 									icon={<RotateCw size={12} />}
-									disabled={pendingAction !== null}
+									disabled={isPendingAction("start")}
 									onClick={() => void handleStart()}
 									data-preview-retry
 								>
@@ -520,7 +556,7 @@ export function PreviewPanel({
 							secretResolverConfigured={effective?.secretResolverConfigured ?? false}
 							staleProfile={status?.staleProfile ?? false}
 							canEdit={workspaceId !== null}
-							pending={pendingAction === "override"}
+							pending={isPendingAction("override")}
 							onSave={saveOverride}
 						/>
 						{/* A failed read and an absent profile are different answers, and the

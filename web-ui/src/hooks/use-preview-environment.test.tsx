@@ -252,6 +252,81 @@ describe("usePreviewEnvironment (ER-03)", () => {
 		expect(outcomes[0]?.message).toContain("still running");
 	});
 
+	it("lets the cancel actions run alongside a launch that is still in flight", async () => {
+		// A launch is pending for minutes: `TaskPreviewService.start()` holds the per-task chain through
+		// the image pull and the readiness wait. The server cancels it from `stop()`/`restart()`
+		// (`cancelInFlightLaunch`), and `saveTaskOverride` cannot queue behind the chain at all
+		// (`getStatus`/`getEffectiveProfile` live outside it) — so refusing those three while the launch
+		// promise was outstanding meant the pane could not abort its own "Cancel startup".
+		const launch = deferred<{
+			ok: boolean;
+			taskId: string;
+			state: string;
+			generationId: string | null;
+			changed: boolean;
+			blockers: string[];
+		}>();
+		api.startTaskEnvironment.mockReturnValue(launch.promise);
+		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
+
+		const outcomes: Array<{ ok: boolean; message: string | null }> = [];
+		await act(async () => {
+			// Not awaited: this is the mutation that stays pending for the whole launch.
+			void latest?.start().then((outcome) => {
+				if (outcome !== undefined) {
+					outcomes.push(outcome);
+				}
+			});
+		});
+		expect(latest?.pendingActions).toEqual(["start"]);
+
+		// A duplicate click of the same action is still refused — the runtime would only queue it.
+		const duplicates: Array<{ ok: boolean; message: string | null }> = [];
+		await act(async () => {
+			const outcome = await latest?.start();
+			if (outcome !== undefined) {
+				duplicates.push(outcome);
+			}
+		});
+		expect(api.startTaskEnvironment).toHaveBeenCalledTimes(1);
+		expect(duplicates[0]?.ok).toBe(false);
+		expect(duplicates[0]?.message).toContain("The start request is still running.");
+
+		// The cancel reaches the runtime while the launch is still outstanding, and settles on its own.
+		const cancels: Array<{ ok: boolean; message: string | null }> = [];
+		await act(async () => {
+			const outcome = await latest?.stop();
+			if (outcome !== undefined) {
+				cancels.push(outcome);
+			}
+		});
+		expect(api.stopTaskEnvironment).toHaveBeenCalledTimes(1);
+		expect(cancels[0]?.ok).toBe(true);
+		// The cancel settling must not claim the launch is over: its own promise still owns that.
+		expect(latest?.pendingActions).toEqual(["start"]);
+
+		// Saving an override also runs: it never touches the running generation.
+		await act(async () => {
+			await latest?.saveOverride({ command: "pnpm" });
+		});
+		expect(api.saveTaskOverride).toHaveBeenCalledTimes(1);
+
+		launch.resolve({
+			ok: false,
+			taskId: "task-1",
+			state: "stopped",
+			generationId: null,
+			changed: false,
+			blockers: ["the launch was cancelled"],
+		});
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(latest?.pendingActions).toEqual([]);
+		expect(outcomes.some((outcome) => outcome.message?.includes("cancelled"))).toBe(true);
+	});
+
 	it("refreshes its reads after a mutation so the pane shows the new state", async () => {
 		await renderHarness({ workspaceId: "ws-1", taskId: "task-1", visible: true });
 		const before = api.getTaskStatus.mock.calls.length;

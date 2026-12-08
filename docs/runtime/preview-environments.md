@@ -533,12 +533,25 @@ primary action exactly when the environment is stopped. When a launch would be r
 the button is disabled *and* names the reason in the runtime's own words (`blockers`,
 `profileIssues`, or "no preview runner is configured"), so an inert button is explainable
 rather than magical — which is the whole reason the feature is off by default and still
-legible. Pressing Start twice during a startup sends one launch: the pane tracks the
-in-flight action and answers the second click with "a preview action is still running".
+legible, and a Start that is disabled only because the first status read is still in
+flight says it is *checking* — with failed reads keeping their last good answer, "no status
+yet" means "no answer yet", and it must not be reported as an unreadable status.
+
+Pressing Start twice during a startup sends one launch: the refusal names the action
+already running ("The start request is still running.").
 
 While a generation runs, the actions are **Stop** (labelled **Cancel startup** until the
 launch finishes), **Restart**, **Re-check**, and — when a stage failed — an error banner
-with the failing stage and an explicit **Retry**. The launch log tail under the
+with the failing stage and an explicit **Retry**. The cancel must be reachable *during* a
+launch, which is not obvious from the client alone: `TaskPreviewService.start()` holds the
+per-task chain through the image pull and the readiness wait, so the start mutation stays
+pending for the whole launch, while `stop()` and `restart()` are precisely what abort it
+(`cancelInFlightLaunch`) and `saveTaskOverride` cannot queue behind the chain at all
+(`getStatus`/`getEffectiveProfile` live outside it). So the pane tracks **each action
+separately** (`pendingActions`) instead of one shared flag: a pending launch does not disable
+Stop, Restart, or a saved override, only a second click of the action already running is
+refused. One shared flag was enough to make **Cancel startup** unclickable from the very pane
+that started the launch. The launch log tail under the
 environment section is the runtime's redacted, bounded window, with its own refresh.
 
 ### The frame is authorized, not assumed
@@ -575,7 +588,11 @@ neither burns a single-use grant nor loads task code unattended. Stop, a generat
 ended, or switching task drops the frame rather than showing a dead origin. The frame
 element is keyed by generation, and a *different task* is a fresh element that starts at
 `about:blank` (a cross-origin `location.assign` would be silently ignored, and a stale
-document of task A under task B would be worse than an empty one).
+document of task A under task B would be worse than an empty one). A gateway open that
+**throws** — a dropped connection, a 500, a runtime that died mid-request — is rendered as
+the refusal it is: every caller runs `void handleOpen()`, so a throw used to escape as an
+unhandled rejection with the spinner cleared and nothing on screen, which is
+indistinguishable from "nothing happened".
 
 **Home** navigates the already-authorized frame to the profile's entry path (an anchor
 click into the frame's name, again no reload of the wrapper). That anchor carries
@@ -642,7 +659,13 @@ re-parsing every keystroke eats the separator that proves the next word is a new
 command, entry path, readiness path) treat **empty as inherit** and apply it while typing, not on
 blur: a draft holding `command: ""` still reads as *Overridden* while its input falls back to the
 inherited placeholder, and saving it hands the runtime an empty command or path — a launch that
-either fails or starts the wrong thing. Per-field **Use default** and a full **Reset to defaults**
+either fails or starts the wrong thing. The project settings have the mirror-image problem for
+their **numeric** fields (readiness timeout and the three resource limits): `undefined` tells
+`mergePreviewProfileSave` "the operator did not touch this", so an emptied field saved `ok: true` and
+the next read put the old number back — a clear that silently did nothing. `null` is therefore the
+save contract's **clear** signal for these fields (the same one `applicationPort` has always meant),
+and the merge resets them to their documented defaults *after* merging, because the stored shape
+requires a number there. Per-field **Use default** and a full **Reset to defaults**
 write the override away (`override: null`) rather than copying defaults into it, which is
 what keeps "inherited" honest later. Two rules carried over from ER-01 are visible here:
 
