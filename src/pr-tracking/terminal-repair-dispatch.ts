@@ -42,6 +42,12 @@ function isReadyPi(
 	manager: TerminalSessionManager,
 	taskId: string,
 ): boolean {
+	// A turn that ended with the CLI still alive is what can take a pasted
+	// repair. That is `awaiting_review` (a finished turn) and `paused` (the
+	// human interrupted the turn with Pi's Escape binding, or the card was
+	// restored into its In Progress lane without a turn), and both keep a live
+	// prompt. `running` cannot: pasting would land mid-turn.
+	//
 	// A Pi paused on an extension dialog (`ui_prompt_start`) is also
 	// `awaiting_review`, but pasting would answer the dialog instead of
 	// starting a turn. Key on the live dialog hook, not `reviewReason`:
@@ -51,7 +57,7 @@ function isReadyPi(
 	return (
 		summary?.agentId === "pi" &&
 		manager.hasActiveProcess(taskId) &&
-		summary.state === "awaiting_review" &&
+		(summary.state === "awaiting_review" || summary.state === "paused") &&
 		summary.latestHookActivity?.hookEventName !== "ui_prompt_start"
 	);
 }
@@ -184,7 +190,7 @@ async function sendPreparedTerminalRepair(
 			summary,
 			error:
 				agentId === "pi"
-					? "Pi is not in Review with an idle task session. Resolve an interrupted turn before resuming PR repairs."
+					? "Pi is not in Review or Paused with an idle task session. Resolve an interrupted turn before resuming PR repairs."
 					: "OpenCode needs an idle Build session after a completed turn. Finish the current turn or resume the task before retrying PR repair.",
 		};
 	}
