@@ -1,12 +1,16 @@
 // Composes the sidebar agent surface for the current workspace.
 // It decides whether the synthetic home session should render native Cline
 // chat or a terminal panel and wires that surface to shared runtime actions.
-import type { ReactElement } from "react";
+
+import { MessageSquarePlus } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { ClineAgentChatPanel } from "@/components/detail-panels/cline-agent-chat-panel";
+import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { createIdleTaskSession } from "@/hooks/app-utils";
 import { selectNewestTaskSessionSummary } from "@/hooks/home-sidebar-agent-panel-session-summary";
 import { useClineChatRuntimeActions } from "@/hooks/use-cline-chat-runtime-actions";
@@ -80,7 +84,7 @@ export function useHomeSidebarAgentPanel({
 		}
 		return mergedSessionSummaries;
 	}, [sessionSummaries, taskSessions]);
-	const { panelMode, taskId } = useHomeAgentSession({
+	const { panelMode, taskId, isResetting, resetSession } = useHomeAgentSession({
 		currentProjectId,
 		runtimeProjectConfig,
 		workspaceGit,
@@ -139,6 +143,41 @@ export function useHomeSidebarAgentPanel({
 		[cancelTaskChatTurn],
 	);
 
+	// NEW-SESSION: the sidebar agent keeps one synthetic session per workspace,
+	// so the only way back to a clean slate is to discard the current one. Past
+	// conversations are neither listed nor reopenable, which is the accepted
+	// behaviour here; the action therefore gets no history UI, just this button.
+	const newSessionAction = (
+		<TooltipProvider>
+			<Tooltip side="bottom" content={isResetting ? null : "Start a new session"}>
+				<Button
+					variant="ghost"
+					size="sm"
+					icon={isResetting ? <Spinner size={12} /> : <MessageSquarePlus size={14} />}
+					aria-label="Start a new session"
+					disabled={isResetting}
+					onClick={() => {
+						void resetSession();
+					}}
+				/>
+			</Tooltip>
+		</TooltipProvider>
+	);
+
+	/**
+	 * Wraps a live session surface so the new-session action sits at its top right
+	 * without the panels themselves having to know the home session can be reset.
+	 */
+	const withNewSessionAction = useCallback(
+		(panel: ReactNode): ReactElement => (
+			<div className="flex min-h-0 min-w-0 w-full flex-1 flex-col">
+				<div className="flex shrink-0 items-center justify-end px-1 pb-1 pt-0.5">{newSessionAction}</div>
+				{panel}
+			</div>
+		),
+		[newSessionAction],
+	);
+
 	if (hasNoProjects || !currentProjectId) {
 		return null;
 	}
@@ -152,7 +191,7 @@ export function useHomeSidebarAgentPanel({
 	}
 
 	if (panelMode === "chat" && taskId) {
-		return (
+		return withNewSessionAction(
 			<ClineAgentChatPanel
 				key={taskId}
 				taskId={taskId}
@@ -167,12 +206,12 @@ export function useHomeSidebarAgentPanel({
 				incomingMessage={latestHomeTaskChatMessage}
 				incomingMessages={homeTaskChatMessages}
 				composerPlaceholder="Ask Cline to add, edit, start, or link tasks"
-			/>
+			/>,
 		);
 	}
 
 	if (panelMode === "terminal" && taskId) {
-		return (
+		return withNewSessionAction(
 			<AgentTerminalPanel
 				key={taskId}
 				taskId={taskId}
@@ -184,7 +223,7 @@ export function useHomeSidebarAgentPanel({
 				panelBackgroundColor="var(--color-surface-1)"
 				terminalBackgroundColor={terminalThemeColors.surfaceRaised}
 				cursorColor={terminalThemeColors.textPrimary}
-			/>
+			/>,
 		);
 	}
 

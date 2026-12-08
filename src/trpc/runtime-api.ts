@@ -79,6 +79,7 @@ import {
 	parseShellSessionStartRequest,
 	parseTaskChatAbortRequest,
 	parseTaskChatCancelRequest,
+	parseTaskChatClearRequest,
 	parseTaskChatMessagesRequest,
 	parseTaskChatReloadRequest,
 	parseTaskChatSendRequest,
@@ -2573,6 +2574,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						error: "Task chat session is not available.",
 					};
 				}
+				return {
+					ok: true,
+					summary,
+				};
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				return {
+					ok: false,
+					summary: null,
+					error: message,
+				};
+			}
+		},
+		/**
+		 * NEW-SESSION: drop one chat conversation entirely so the next message is a
+		 * brand-new session. `clearTaskSession` aborts any live turn, deletes the
+		 * persisted Cline session records (so nothing can be resumed later), and
+		 * empties the in-memory transcript; the broadcast clears the same transcript
+		 * in every open browser surface, not just the caller's.
+		 */
+		clearTaskChatSession: async (workspaceScope, input) => {
+			try {
+				const body = parseTaskChatClearRequest(input);
+				const clineTaskSessionService = await deps.getScopedClineTaskSessionService(workspaceScope);
+				const summary = await clineTaskSessionService.clearTaskSession(body.taskId);
+				deps.broadcastTaskChatCleared?.(workspaceScope.workspaceId, body.taskId);
 				return {
 					ok: true,
 					summary,

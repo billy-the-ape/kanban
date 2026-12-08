@@ -8,6 +8,7 @@ import type { RuntimeConfigResponse, RuntimeGitRepositoryInfo, RuntimeTaskSessio
 const startTaskSessionMutateMock = vi.hoisted(() => vi.fn());
 const stopTaskSessionMutateMock = vi.hoisted(() => vi.fn());
 const reloadTaskChatSessionMutateMock = vi.hoisted(() => vi.fn());
+const clearTaskChatSessionMutateMock = vi.hoisted(() => vi.fn());
 const notifyErrorMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/runtime/trpc-client", () => ({
@@ -21,6 +22,9 @@ vi.mock("@/runtime/trpc-client", () => ({
 			},
 			reloadTaskChatSession: {
 				mutate: (input: object) => reloadTaskChatSessionMutateMock({ workspaceId, ...input }),
+			},
+			clearTaskChatSession: {
+				mutate: (input: object) => clearTaskChatSessionMutateMock({ workspaceId, ...input }),
 			},
 		},
 	}),
@@ -38,6 +42,8 @@ interface HookSnapshot {
 	panelMode: ReturnType<typeof useHomeAgentSession>["panelMode"];
 	sessionKeys: string[];
 	taskId: string | null;
+	isResetting: boolean;
+	resetSession: () => Promise<void>;
 }
 
 function createSummary(taskId: string, agentId: RuntimeTaskSessionSummary["agentId"]): RuntimeTaskSessionSummary {
@@ -137,6 +143,10 @@ function createLegacyRuntimeConfig(overrides: Partial<RuntimeConfigResponse> = {
 	return legacyConfig as RuntimeConfigResponse;
 }
 
+function createClineRuntimeConfig(): RuntimeConfigResponse {
+	return createRuntimeConfig({ selectedAgentId: "cline", effectiveCommand: "cline" });
+}
+
 const DEFAULT_WORKSPACE_GIT: RuntimeGitRepositoryInfo = {
 	currentBranch: "main",
 	defaultBranch: "main",
@@ -219,8 +229,10 @@ function HookHarness({
 			panelMode: result.panelMode,
 			sessionKeys: Object.keys(sessionSummaries),
 			taskId: result.taskId,
+			isResetting: result.isResetting,
+			resetSession: result.resetSession,
 		});
-	}, [onSnapshot, result.panelMode, result.taskId, sessionSummaries]);
+	}, [onSnapshot, result.isResetting, result.panelMode, result.resetSession, result.taskId, sessionSummaries]);
 
 	return null;
 }
@@ -234,6 +246,11 @@ describe("useHomeAgentSession", () => {
 		startTaskSessionMutateMock.mockReset();
 		stopTaskSessionMutateMock.mockReset();
 		reloadTaskChatSessionMutateMock.mockReset();
+		clearTaskChatSessionMutateMock.mockReset();
+		clearTaskChatSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
+			ok: true,
+			summary: createSummary(taskId, "cline"),
+		}));
 		startTaskSessionMutateMock.mockImplementation(async ({ taskId }: { taskId: string }) => ({
 			ok: true,
 			summary: createSummary(taskId, "codex"),
@@ -826,5 +843,232 @@ describe("useHomeAgentSession", () => {
 		);
 		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
 		expect(stopTaskSessionMutateMock).not.toHaveBeenCalled();
+	});
+
+	it("clears the home chat conversation when a new session is requested", async () => {
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createClineRuntimeConfig()}
+					currentProjectId="workspace-1"
+					seedSessionSummary
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const snapshot = requireSnapshot(latestSnapshot);
+		const homeTaskId = requireTaskId(snapshot.taskId);
+		expect(snapshot.panelMode).toBe("chat");
+		expect(snapshot.sessionKeys).toEqual([homeTaskId]);
+
+		await act(async () => {
+			await snapshot.resetSession();
+			await createFlushPromises();
+		});
+
+		expect(clearTaskChatSessionMutateMock).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			taskId: homeTaskId,
+		});
+		// The next message starts the session, so a cleared chat needs no launch of
+		// its own, and the Cline clear already aborts any live turn.
+		expect(startTaskSessionMutateMock).not.toHaveBeenCalled();
+		expect(stopTaskSessionMutateMock).not.toHaveBeenCalled();
+		expect(requireSnapshot(latestSnapshot).isResetting).toBe(false);
+		expect(notifyErrorMock).not.toHaveBeenCalled();
+	});
+
+	it("drops the local home session record when the runtime had nothing to clear", async () => {
+		clearTaskChatSessionMutateMock.mockResolvedValue({ ok: true, summary: null });
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createClineRuntimeConfig()}
+					currentProjectId="workspace-1"
+					seedSessionSummary
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const homeTaskId = requireTaskId(requireSnapshot(latestSnapshot).taskId);
+		expect(requireSnapshot(latestSnapshot).sessionKeys).toEqual([homeTaskId]);
+
+		await act(async () => {
+			await requireSnapshot(latestSnapshot).resetSession();
+			await createFlushPromises();
+		});
+
+		// With no record left, the panel falls back to an idle session instead of
+		// keeping a summary for a conversation that no longer exists.
+		expect(requireSnapshot(latestSnapshot).sessionKeys).toEqual([]);
+	});
+
+	it("reports a new-session request the runtime refused", async () => {
+		clearTaskChatSessionMutateMock.mockRejectedValueOnce(new Error("Could not clear the home agent session."));
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createClineRuntimeConfig()}
+					currentProjectId="workspace-1"
+					seedSessionSummary
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		await act(async () => {
+			await requireSnapshot(latestSnapshot).resetSession();
+			await createFlushPromises();
+		});
+
+		expect(notifyErrorMock).toHaveBeenCalledWith("Could not clear the home agent session.");
+		expect(requireSnapshot(latestSnapshot).isResetting).toBe(false);
+	});
+
+	it("ignores a second new-session request while one is in flight", async () => {
+		const pendingClear = createDeferred<{ ok: boolean; summary: RuntimeTaskSessionSummary | null }>();
+		clearTaskChatSessionMutateMock.mockReturnValueOnce(pendingClear.promise);
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createClineRuntimeConfig()}
+					currentProjectId="workspace-1"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const snapshot = requireSnapshot(latestSnapshot);
+		await act(async () => {
+			void snapshot.resetSession();
+			void snapshot.resetSession();
+			await createFlushPromises();
+		});
+
+		expect(clearTaskChatSessionMutateMock).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			pendingClear.resolve({ ok: true, summary: null });
+			await createFlushPromises();
+		});
+	});
+
+	it("restarts the home terminal session in place when a new session is requested", async () => {
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createRuntimeConfig()}
+					currentProjectId="workspace-1"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const snapshot = requireSnapshot(latestSnapshot);
+		const homeTaskId = requireTaskId(snapshot.taskId);
+		expect(snapshot.panelMode).toBe("terminal");
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			await snapshot.resetSession();
+			await createFlushPromises();
+		});
+
+		expect(stopTaskSessionMutateMock).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			taskId: homeTaskId,
+		});
+		expect(clearTaskChatSessionMutateMock).not.toHaveBeenCalled();
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
+		expect(startTaskSessionMutateMock).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				taskId: homeTaskId,
+				prompt: "",
+				baseRef: "main",
+			}),
+		);
+		// The synthetic id is reused on purpose: a fresh one could never be
+		// reconnected to after a page refresh, and nothing tracks the old session.
+		const restartedSnapshot = requireSnapshot(latestSnapshot);
+		expect(restartedSnapshot.taskId).toBe(homeTaskId);
+		expect(restartedSnapshot.isResetting).toBe(false);
+	});
+
+	it("waits for an in-flight terminal launch before replacing it", async () => {
+		const firstLaunch = createDeferred<{ ok: boolean; summary: RuntimeTaskSessionSummary }>();
+		let launchCount = 0;
+		startTaskSessionMutateMock.mockImplementation(
+			async ({ taskId }: { taskId: string }): Promise<{ ok: boolean; summary: RuntimeTaskSessionSummary }> => {
+				launchCount += 1;
+				if (launchCount === 1) {
+					return await firstLaunch.promise;
+				}
+				return { ok: true, summary: createSummary(taskId, "codex") };
+			},
+		);
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createRuntimeConfig()}
+					currentProjectId="workspace-1"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const homeTaskId = requireTaskId(requireSnapshot(latestSnapshot).taskId);
+		const reset = requireSnapshot(latestSnapshot).resetSession;
+
+		await act(async () => {
+			void reset();
+			await createFlushPromises();
+		});
+
+		// Stopping first would let the launch still on the wire resurrect the
+		// session the user just discarded.
+		expect(stopTaskSessionMutateMock).not.toHaveBeenCalled();
+
+		await act(async () => {
+			firstLaunch.resolve({ ok: true, summary: createSummary(homeTaskId, "codex") });
+			await createFlushPromises();
+		});
+
+		expect(stopTaskSessionMutateMock).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			taskId: homeTaskId,
+		});
+		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
 	});
 });
