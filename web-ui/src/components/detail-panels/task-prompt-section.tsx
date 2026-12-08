@@ -1,9 +1,55 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
 import { Check, ChevronDown, Copy, PencilLine } from "lucide-react";
-import { type ReactElement, useCallback, useState } from "react";
+import { type ReactElement, useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
+
+/**
+ * Copy `text` through the legacy execCommand path. Used when the async
+ * Clipboard API is unavailable (insecure context, older webview) so the copy
+ * button still works.
+ */
+function copyWithExecCommand(text: string): boolean {
+	if (typeof document === "undefined" || typeof document.execCommand !== "function") {
+		return false;
+	}
+	const textarea = document.createElement("textarea");
+	textarea.value = text;
+	textarea.setAttribute("readonly", "");
+	textarea.style.position = "fixed";
+	textarea.style.top = "0";
+	textarea.style.opacity = "0";
+	document.body.appendChild(textarea);
+	let succeeded = false;
+	try {
+		textarea.select();
+		succeeded = document.execCommand("copy");
+	} catch {
+		succeeded = false;
+	} finally {
+		document.body.removeChild(textarea);
+	}
+	return succeeded;
+}
+
+/**
+ * Copy `text` to the clipboard, preferring the async Clipboard API and
+ * falling back to the legacy execCommand path when it is unavailable or
+ * refuses the write.
+ */
+async function copyPromptToClipboard(text: string): Promise<boolean> {
+	const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+	if (clipboard && typeof clipboard.writeText === "function") {
+		try {
+			await clipboard.writeText(text);
+			return true;
+		} catch {
+			// The Clipboard API refused; fall through to the legacy path.
+		}
+	}
+	return copyWithExecCommand(text);
+}
 
 /**
  * The task's own stored prompt, shown without an agent session.
@@ -32,17 +78,32 @@ export function TaskPromptSection({
 	const trimmed = prompt.trim();
 	const [isOpen, setIsOpen] = useState(!collapseByDefault || trimmed.length <= 240);
 	const [isCopied, setIsCopied] = useState(false);
+	const copyResetTimerRef = useRef<number | null>(null);
 
+	// The copy puts the prompt on the clipboard exactly as the section shows
+	// it, so copy `prompt` rather than the trimmed value: the stored prompt
+	// may carry surrounding whitespace that the user expects in the clipboard.
 	const handleCopy = useCallback(async () => {
-		try {
-			await navigator.clipboard.writeText(trimmed);
-			setIsCopied(true);
-			window.setTimeout(() => setIsCopied(false), 1500);
-		} catch {
-			// A browser can refuse clipboard access (insecure context); the text is
-			// still fully visible on screen, so nothing is lost.
+		if (!(await copyPromptToClipboard(prompt))) {
+			return;
 		}
-	}, [trimmed]);
+		setIsCopied(true);
+		if (copyResetTimerRef.current !== null) {
+			window.clearTimeout(copyResetTimerRef.current);
+		}
+		copyResetTimerRef.current = window.setTimeout(() => {
+			setIsCopied(false);
+			copyResetTimerRef.current = null;
+		}, 1500);
+	}, [prompt]);
+
+	useEffect(() => {
+		return () => {
+			if (copyResetTimerRef.current !== null) {
+				window.clearTimeout(copyResetTimerRef.current);
+			}
+		};
+	}, []);
 
 	if (!trimmed) {
 		return null;
