@@ -46,6 +46,7 @@ interface UseTaskEditorInput {
 		settings: {
 			autoAddressComments?: boolean;
 			autoFinishOnMerge?: boolean;
+			autoMergeWhenApproved?: boolean;
 			expectedSettingsRevision: number;
 		},
 	) => Promise<{ ok: boolean; reason?: string | null }>;
@@ -83,6 +84,9 @@ export interface UseTaskEditorResult {
 	setNewTaskPrAutoAddressComments: Dispatch<SetStateAction<boolean>>;
 	newTaskPrAutoFinishOnMerge: boolean;
 	setNewTaskPrAutoFinishOnMerge: Dispatch<SetStateAction<boolean>>;
+	/** AM: auto-merge when CI passes for new tasks (server-owned; default on). */
+	newTaskPrAutoMergeWhenApproved: boolean;
+	setNewTaskPrAutoMergeWhenApproved: Dispatch<SetStateAction<boolean>>;
 	isNewTaskStartInPlanModeDisabled: boolean;
 	/** AA-UNSUPPORTED: why the option is unavailable, shown beside it. */
 	newTaskPlanModeNotice: string | null;
@@ -113,6 +117,9 @@ export interface UseTaskEditorResult {
 	setEditTaskPrAutoAddressComments: Dispatch<SetStateAction<boolean>>;
 	editTaskPrAutoFinishOnMerge: boolean;
 	setEditTaskPrAutoFinishOnMerge: Dispatch<SetStateAction<boolean>>;
+	/** AM: auto-merge when CI passes for the edited task (server-owned; default on). */
+	editTaskPrAutoMergeWhenApproved: boolean;
+	setEditTaskPrAutoMergeWhenApproved: Dispatch<SetStateAction<boolean>>;
 	isEditTaskStartInPlanModeDisabled: boolean;
 	/** AA-UNSUPPORTED: includes a "saved setting cleared" lead-in when the card still asked for plan mode. */
 	editTaskPlanModeNotice: string | null;
@@ -171,6 +178,9 @@ export function useTaskEditor({
 	);
 	const [newTaskPrAutoAddressComments, setNewTaskPrAutoAddressComments] = useState(true);
 	const [newTaskPrAutoFinishOnMerge, setNewTaskPrAutoFinishOnMerge] = useState(true);
+	// AM: the server default for auto-merge is on (absent reads true), so the
+	// create form starts checked; only an unchecked create persists the opt-out.
+	const [newTaskPrAutoMergeWhenApproved, setNewTaskPrAutoMergeWhenApproved] = useState(true);
 	const [newTaskBranchRef, setNewTaskBranchRef] = useState("");
 	const [lastCreatedTaskBranchByProjectId, setLastCreatedTaskBranchByProjectId] = useState<Record<string, string>>({});
 	const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
@@ -181,6 +191,9 @@ export function useTaskEditor({
 	const [editTaskAutoReviewMode, setEditTaskAutoReviewMode] = useState<TaskAutoReviewMode>("commit");
 	const [editTaskPrAutoAddressComments, setEditTaskPrAutoAddressComments] = useState(false);
 	const [editTaskPrAutoFinishOnMerge, setEditTaskPrAutoFinishOnMerge] = useState(false);
+	// AM: seeded from the card on open (absent reads true — the opt-in is
+	// default on), like the other PR automation checkboxes.
+	const [editTaskPrAutoMergeWhenApproved, setEditTaskPrAutoMergeWhenApproved] = useState(true);
 	const [editTaskBranchRef, setEditTaskBranchRef] = useState("");
 	const [newTaskUpdateBaseRefBeforeStart, setNewTaskUpdateBaseRefBeforeStart] = useState(
 		DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START,
@@ -206,6 +219,7 @@ export function useTaskEditor({
 	const editTaskPrSettingsOpenRef = useRef<{
 		autoAddressComments: boolean;
 		autoFinishOnMerge: boolean;
+		autoMergeWhenApproved: boolean;
 		settingsRevision: number;
 	} | null>(null);
 
@@ -367,12 +381,16 @@ export function useTaskEditor({
 			setEditTaskAutoReviewMode(resolveTaskAutoReviewMode(task.autoReviewMode));
 			setEditTaskPrAutoAddressComments(task.autoAddressComments === true);
 			setEditTaskPrAutoFinishOnMerge(task.autoFinishOnMerge === true);
+			// AM: the opt-in is default on, so a missing value normalizes to
+			// checked (only an explicit false reads unchecked).
+			setEditTaskPrAutoMergeWhenApproved(task.autoMergeWhenApproved !== false);
 			// Snapshot the opening values + revision: the save diff and the
 			// expectedSettingsRevision are computed against THIS, not the live
 			// board card, so concurrent edits conflict instead of clobbering.
 			editTaskPrSettingsOpenRef.current = {
 				autoAddressComments: task.autoAddressComments === true,
 				autoFinishOnMerge: task.autoFinishOnMerge === true,
+				autoMergeWhenApproved: task.autoMergeWhenApproved !== false,
 				settingsRevision: task.settingsRevision ?? 0,
 			};
 			const fallbackBranch = task.baseRef || resolvedDefaultTaskBranchRef;
@@ -407,6 +425,7 @@ export function useTaskEditor({
 		setEditTaskAutoReviewMode("commit");
 		setEditTaskPrAutoAddressComments(false);
 		setEditTaskPrAutoFinishOnMerge(false);
+		setEditTaskPrAutoMergeWhenApproved(true);
 		setEditTaskImages([]);
 		setEditTaskBranchRef("");
 		setEditTaskUpdateBaseRefBeforeStart(DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START);
@@ -439,7 +458,8 @@ export function useTaskEditor({
 		const prSettingsChanged =
 			openedPrSettings !== null &&
 			(editTaskPrAutoAddressComments !== openedPrSettings.autoAddressComments ||
-				editTaskPrAutoFinishOnMerge !== openedPrSettings.autoFinishOnMerge);
+				editTaskPrAutoFinishOnMerge !== openedPrSettings.autoFinishOnMerge ||
+				editTaskPrAutoMergeWhenApproved !== openedPrSettings.autoMergeWhenApproved);
 
 		setBoard((currentBoard) => {
 			const boardCard = currentBoard.columns.flatMap((c) => c.cards).find((c) => c.id === savedTaskId);
@@ -473,6 +493,9 @@ export function useTaskEditor({
 				...(editTaskPrAutoFinishOnMerge !== openedPrSettings.autoFinishOnMerge
 					? { autoFinishOnMerge: editTaskPrAutoFinishOnMerge }
 					: {}),
+				...(editTaskPrAutoMergeWhenApproved !== openedPrSettings.autoMergeWhenApproved
+					? { autoMergeWhenApproved: editTaskPrAutoMergeWhenApproved }
+					: {}),
 				expectedSettingsRevision: openedPrSettings.settingsRevision,
 			}).then((result) => {
 				if (!result.ok && result.reason === "conflict") {
@@ -503,6 +526,7 @@ export function useTaskEditor({
 		editTaskAutoReviewMode,
 		editTaskPrAutoAddressComments,
 		editTaskPrAutoFinishOnMerge,
+		editTaskPrAutoMergeWhenApproved,
 		editTaskBranchRef,
 		editTaskClineSettings,
 		editTaskInitialBaselineFixed,
@@ -561,6 +585,9 @@ export function useTaskEditor({
 				// PRTRACK-1: server-owned PR automation preferences.
 				autoAddressComments: newTaskPrAutoAddressComments,
 				autoFinishOnMerge: newTaskPrAutoFinishOnMerge,
+				// AM: only an unchecked create persists the opt-out (the
+				// opt-in is default on; absent reads true).
+				autoMergeWhenApproved: newTaskPrAutoMergeWhenApproved,
 			});
 			setBoard(created.board);
 			trackTaskCreated({
@@ -594,6 +621,7 @@ export function useTaskEditor({
 			newTaskAutoReviewMode,
 			newTaskPrAutoAddressComments,
 			newTaskPrAutoFinishOnMerge,
+			newTaskPrAutoMergeWhenApproved,
 			newTaskBranchRef,
 			newTaskClineSettings,
 			newTaskImages,
@@ -635,6 +663,8 @@ export function useTaskEditor({
 					// PRTRACK-1: server-owned PR automation preferences.
 					autoAddressComments: newTaskPrAutoAddressComments,
 					autoFinishOnMerge: newTaskPrAutoFinishOnMerge,
+					// AM: only an unchecked create persists the opt-out.
+					autoMergeWhenApproved: newTaskPrAutoMergeWhenApproved,
 				});
 				updatedBoard = created.board;
 				createdTaskIds.push(created.task.id);
@@ -673,6 +703,7 @@ export function useTaskEditor({
 			newTaskAutoReviewMode,
 			newTaskPrAutoAddressComments,
 			newTaskPrAutoFinishOnMerge,
+			newTaskPrAutoMergeWhenApproved,
 			newTaskBranchRef,
 			newTaskClineSettings,
 			newTaskImages,
@@ -727,6 +758,8 @@ export function useTaskEditor({
 		setNewTaskPrAutoAddressComments,
 		newTaskPrAutoFinishOnMerge,
 		setNewTaskPrAutoFinishOnMerge,
+		newTaskPrAutoMergeWhenApproved,
+		setNewTaskPrAutoMergeWhenApproved,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskPlanModeNotice,
 		newTaskAttachmentsNotice,
@@ -753,6 +786,8 @@ export function useTaskEditor({
 		setEditTaskPrAutoAddressComments,
 		editTaskPrAutoFinishOnMerge,
 		setEditTaskPrAutoFinishOnMerge,
+		editTaskPrAutoMergeWhenApproved,
+		setEditTaskPrAutoMergeWhenApproved,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskPlanModeNotice,
 		editTaskAttachmentsNotice,

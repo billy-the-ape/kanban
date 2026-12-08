@@ -67,6 +67,8 @@ interface HookSnapshot {
 	setNewTaskClineSettings: (value: RuntimeTaskClineSettings | undefined) => void;
 	setEditTaskPrAutoAddressComments: (value: boolean) => void;
 	setEditTaskPrAutoFinishOnMerge: (value: boolean) => void;
+	editTaskPrAutoMergeWhenApproved: boolean;
+	setEditTaskPrAutoMergeWhenApproved: (value: boolean) => void;
 }
 
 function requireSnapshot(snapshot: HookSnapshot | null): HookSnapshot {
@@ -89,7 +91,12 @@ function HookHarness({
 	getTaskInitialStartStatus?: (taskId: string) => Promise<RuntimeTaskInitialStartStatusResponse | null>;
 	setTaskPrSettingsForTask?: (
 		taskId: string,
-		settings: { autoAddressComments?: boolean; autoFinishOnMerge?: boolean; expectedSettingsRevision: number },
+		settings: {
+			autoAddressComments?: boolean;
+			autoFinishOnMerge?: boolean;
+			autoMergeWhenApproved?: boolean;
+			expectedSettingsRevision: number;
+		},
 	) => Promise<{ ok: boolean; reason?: string | null }>;
 }): null {
 	const [board, setBoard] = useState<BoardData>(initialBoard);
@@ -142,6 +149,8 @@ function HookHarness({
 			setNewTaskClineSettings: editor.setNewTaskClineSettings,
 			setEditTaskPrAutoAddressComments: editor.setEditTaskPrAutoAddressComments,
 			setEditTaskPrAutoFinishOnMerge: editor.setEditTaskPrAutoFinishOnMerge,
+			editTaskPrAutoMergeWhenApproved: editor.editTaskPrAutoMergeWhenApproved,
+			setEditTaskPrAutoMergeWhenApproved: editor.setEditTaskPrAutoMergeWhenApproved,
 		});
 	}, [
 		board,
@@ -167,6 +176,8 @@ function HookHarness({
 		editor.newTaskClineSettings,
 		editor.setEditTaskAutoReviewEnabled,
 		editor.setEditTaskAutoReviewMode,
+		editor.editTaskPrAutoMergeWhenApproved,
+		editor.setEditTaskPrAutoMergeWhenApproved,
 		editor.setEditTaskPrompt,
 		editor.setNewTaskImages,
 		editor.setNewTaskPrompt,
@@ -664,6 +675,55 @@ describe("useTaskEditor", () => {
 		expect(setTaskPrSettingsForTask).toHaveBeenCalledWith("task-1", {
 			autoAddressComments: true,
 			expectedSettingsRevision: 5,
+		});
+	});
+
+	it("saves a changed auto-merge preference through the revision-checked write", async () => {
+		const setTaskPrSettingsForTask = vi.fn(async () => ({ ok: true, reason: null }));
+		let latestSnapshot: HookSnapshot | null = null;
+		const initialBoard = createBoard([
+			createTask("task-1", "Initial prompt", 1, {
+				autoMergeWhenApproved: true,
+				settingsRevision: 3,
+			}),
+		]);
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					initialBoard={initialBoard}
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+					setTaskPrSettingsForTask={setTaskPrSettingsForTask}
+				/>,
+			);
+		});
+
+		const task = requireSnapshot(latestSnapshot).board.columns[0]?.cards[0];
+		if (!task) {
+			throw new Error("Expected a backlog task.");
+		}
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleOpenEditTask(task);
+		});
+		// AM: the opt-in is default on, so the checkbox seeds checked.
+		expect(requireSnapshot(latestSnapshot).editTaskPrAutoMergeWhenApproved).toBe(true);
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).setEditTaskPrAutoMergeWhenApproved(false);
+		});
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleSaveEditedTask();
+		});
+
+		expect(setTaskPrSettingsForTask).toHaveBeenCalledTimes(1);
+		// Only the changed field is sent; the server treats absent fields as "keep".
+		expect(setTaskPrSettingsForTask).toHaveBeenCalledWith("task-1", {
+			autoMergeWhenApproved: false,
+			expectedSettingsRevision: 3,
 		});
 	});
 

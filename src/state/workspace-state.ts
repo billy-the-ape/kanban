@@ -801,7 +801,10 @@ function mergeServerOwnedPrSettings(clientBoard: RuntimeBoardData, persistedBoar
  * booleans (omitted reads as false, no revision). AM-1: the auto-merge
  * opt-in is stricter — it is armed only through the dedicated settings
  * mutation (with a server-side policy bind), so a new card never accepts a
- * client-supplied `autoMergeWhenApproved` / `armedAutoMergePolicyRevision`.
+ * client-supplied `armedAutoMergePolicyRevision`. Its
+ * `autoMergeWhenApproved` preference boolean is accepted (the server
+ * default is on, so an explicit false is the creation-time opt-out), but
+ * a preference alone never arms anything.
  */
 function mergeServerOwnedPrCardFields(
 	clientCard: RuntimeBoardCard,
@@ -831,7 +834,8 @@ function mergeServerOwnedPrCardFields(
 		autoFinishOnMerge: typeof clientCard.autoFinishOnMerge === "boolean" ? clientCard.autoFinishOnMerge : undefined,
 		selectedAutomationPrKey: undefined,
 		settingsRevision: undefined,
-		autoMergeWhenApproved: undefined,
+		autoMergeWhenApproved:
+			typeof clientCard.autoMergeWhenApproved === "boolean" ? clientCard.autoMergeWhenApproved : undefined,
 		armedAutoMergePolicyRevision: undefined,
 	};
 }

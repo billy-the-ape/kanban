@@ -54,6 +54,8 @@ export interface BoardCard {
 	autoAddressComments?: boolean;
 	/** PRTRACK-1: auto complete the task when the selected PR merges (server-owned; absent reads false). */
 	autoFinishOnMerge?: boolean;
+	/** AM: auto-merge when CI passes (server-owned; absent reads true — the opt-in is default on). */
+	autoMergeWhenApproved?: boolean;
 	/** PRTRACK-1: the selected Automation PR canonical key (server-owned). */
 	selectedAutomationPrKey?: string;
 	/** PRTRACK-1: optimistic-concurrency revision shared by the server-owned settings block. */
