@@ -1,4 +1,4 @@
-# Task preview environments (ER-01, ER-02, ER-03)
+# Task preview environments (ER-01, ER-02, ER-03, ER-04)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
@@ -6,7 +6,10 @@ one Linux runner. ER-02 adds the **private preview gateway**: an authenticated o
 can load a ready task's preview at a dedicated HTTPS origin, and every route, asset,
 API call, and dev-server WebSocket of that preview stays inside it. ER-03 adds the
 board-side half: the **Preview** tab in the task detail view, its environment controls,
-and **Settings → Preview** for project defaults (see "The Preview tab"). **Nothing is
+and **Settings → Preview** for project defaults (see "The Preview tab"). ER-04 turns
+the first project on: **Kanban previews itself**, from the task's own worktree, with its
+own disposable state root, a seeded demo project, and HMR into the same frame (see
+"Kanban as the first preview app"). **Nothing is
 enabled by default**: no engine is probed, no port is opened, and no gateway listener
 exists until an operator provisions DNS and a certificate (below), and the tab is inert
 until then.
@@ -20,6 +23,11 @@ until then.
   `preview-logs.tsx`, `preview-environment-editor.tsx`),
   `web-ui/src/components/shared/preview-profile-settings.tsx`,
   `web-ui/src/hooks/use-preview-environment.ts`, `web-ui/src/preview/`
+- First preview app (ER-04): profile `src/preview/kanban-preview-profile.ts` (committed to
+  `.cline/kanban/config.json`), launcher contract `scripts/preview-launch.mjs` consumed by
+  `scripts/dev-full.mjs` and `web-ui/vite.config.ts`, demo `src/preview/kanban-demo-seed.ts` (+
+  `scripts/preview-demo-seed.ts`), state roots `src/state/runtime-home-paths.ts`, front-end origins
+  `src/server/dev-server-origins.ts`
 
 ## Enabling it
 
@@ -721,6 +729,224 @@ them, and the settings section says so out loud. A project profile decides *whic
 environments Kanban may launch and how they are reached once the gateway exists; it cannot
 widen what a browser may load or which origin may frame it.
 
+## Kanban as the first preview app (ER-04)
+
+The pilot this feature was built for: a task in the outer Kanban opens **its own modified Kanban** —
+the app served from that task's worktree — in the Preview tab, with its own board, its own state, and
+HMR that updates the same frame when the agent edits the worktree. No second gateway and no second
+runner: ER-01/02/03 are unchanged, and the new pieces are one project profile for Kanban, the
+launcher inputs a managed dev server needs, relocatable state roots, and a disposable demo project.
+
+### The profile Kanban ships for itself
+
+`src/preview/kanban-preview-profile.ts` is the readable source of truth and
+`.cline/kanban/config.json` carries the same object as this repository's project profile — that is,
+Kanban is a preview-configured project like any ER-01 project, and the profile is reviewed in the PR
+that changes it. `test/runtime/preview/kanban-preview-profile.test.ts` fails if the committed JSON and
+the shipped object drift apart, because an operator approves whatever is stored, not whatever is
+documented.
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "directory": ".",
+  "command": "node",
+  "args": [
+    "scripts/dev-full.mjs", "--preview", "--runtime-port", "3484", "--web-ui-port", "5173",
+    "--web-host", "0.0.0.0", "--strict-ports", "--headless", "--deps", "prepared",
+    "--seed-demo", "--skip-shutdown-cleanup"
+  ],
+  "applicationPort": 5173,
+  "entryPath": "/",
+  "readinessPath": "/",
+  "readinessTimeoutMs": 180000,
+  "image": "node:22-bookworm",
+  "writablePaths": [],
+  "env": [],
+  "limits": { "cpus": 2, "memoryMb": 3072, "pids": 512 }
+}
+```
+
+| Field | Why it says that |
+| --- | --- |
+| `image` | `-slim` tags are not enough: the readiness probe needs `curl` or `wget`, and the inner Kanban shells out to `git` for every project it resolves, so a git-less image is a runtime that cannot list a board. `node:22-bookworm` (buildpack-deps derived) carries both. |
+| `applicationPort` 5173 | Vite, not the inner runtime, is the process the gateway reaches. Both inner ports are the same for every task because each generation owns an `--internal` network. |
+| `--runtime-port 3484` | The inner runtime stays on the container's private loopback: it is reachable from Vite's proxy and from nothing else. It is never a gateway-visible port. |
+| `--web-host 0.0.0.0` | A sidecar ingress placed inside the generation network by the deployment has to reach Vite; `127.0.0.1` would leave only the probe able to answer. |
+| `--headless` | Nothing inside a generation may open a browser; the outer board is the only thing that displays this dev server. |
+| `--deps prepared` | The worktree is mounted read-only, so a launcher that quietly ran `npm ci` would install against the wrong tree. See "Dependencies". |
+| `--seed-demo` | The inner instance runs against a disposable synthetic project, never the task checkout it is previewing. See "The demo project". |
+| `--skip-shutdown-cleanup` | Forwarded to the CLI: an inner instance must never archive or delete the outer instance's task worktrees when it is stopped. |
+| `writablePaths: []` | The read-only mount stays read-only. Vite's dep cache goes to the generation's `/tmp` and Kanban's own state to its disposable home, so the profile never grants a write into a tree the agent is editing. |
+| `readinessTimeoutMs` | `dev:full` starts the runtime, waits for it, then starts Vite, so readiness is the *second* process coming up behind the first — on a cold dep cache, well past the 30 s default. |
+| `limits` | Two watched Node processes do not fit in 1 cpu / 1 GiB without the first load looking like a hang. Only a project profile may say either of these; a task override cannot. |
+
+### What the launch actually starts
+
+```
+browser ── https://<token>.<suffix> ──> preview gateway (ER-02)
+                                          │  rewrites Host/Origin to the upstream origin
+                                          ▼
+                              Vite dev server  0.0.0.0:5173   ← the profile's applicationPort
+                                          │  /api proxy (changeOrigin, ws: true)
+                                          ▼
+                          inner Kanban runtime 127.0.0.1:3484  ← private to the container
+```
+
+HMR WebSockets are Vite's own and never touch the runtime. `scripts/dev-full.mjs` grows the inputs a
+managed launch needs, and exports them so `web-ui/vite.config.ts` reads the same values (both sides
+import `scripts/preview-launch.mjs`, so the contract has one owner):
+
+| Flag | Exports | Default without it |
+| --- | --- | --- |
+| `--runtime-port` / `--web-ui-port` | `KANBAN_RUNTIME_PORT`, `KANBAN_WEB_UI_PORT` | auto-selected free ports (historical) |
+| `--strict-ports` | — | drift to the next free port |
+| `--host` | (the runtime's `--host`) | `127.0.0.1` |
+| `--web-host` | `KANBAN_WEB_UI_HOST` | `127.0.0.1` |
+| `--allow-host` (repeatable) | `KANBAN_WEB_UI_ALLOWED_HOSTS` | none (Vite accepts loopback only) |
+| `--vite-cache` | `KANBAN_WEB_UI_CACHE_DIR` | in-tree `node_modules/.vite`; a preview defaults it to `${TMPDIR:-/tmp}/kanban-preview/vite` |
+| `--headless` | — | opens a browser tab after 2 s |
+| `--deps install\|prepared\|skip` (`KANBAN_PREVIEW_DEPS`) | — | `install` (historical `npm ci` when missing) |
+| `--state-root` / `--worktrees-root` | `KANBAN_HOME_DIR`, `KANBAN_WORKTREES_HOME_DIR` | `~/.cline/kanban`, `~/.cline/worktrees` |
+| `--seed-demo [dir]` | (seeds, then runs the runtime with that cwd) | runs on the current tree |
+| `--preview` (`KANBAN_PREVIEW_LAUNCH=1`) | turns nested previews off and scrubs credentials | off |
+
+An explicitly requested port is a strict one, and the launcher **probes** both before starting
+anything: a dev server that silently starts on the next free port answers the gateway with an origin
+nobody reserved, and the operator sees a frame that cannot load. The failure names the port and the
+address, and happens before the script needs `node_modules` at all.
+
+**The one hard-coded thing ER-04 had to remove.** In `dev:full` the browser's origin is the Vite dev
+server, so the runtime has always had to admit it as a special case — and that special case was
+literally `http://localhost:4173`. A preview runs the same two processes on the *preview* ports, so
+the inner runtime would have answered `Origin not allowed.` to its own front end: an empty board and
+a 403 on every tRPC call, in a frame that looked like it had loaded. `KANBAN_DEV_SERVER_ORIGINS`
+(`src/server/dev-server-origins.ts`) is the preview-only version: exact `http(s)` origins only, no
+wildcards or paths, honored **only** in development, used by both the CORS gate and the Host gate
+(including WebSocket upgrades), and defaulted to the launcher's resolved front-end origin. A preview
+profile cannot carry it — `KANBAN_` is a reserved environment prefix — so only the launcher the
+operator approved can set it, never a per-task override.
+
+Framing needs no inner-app configuration at all: the *document* comes from Vite, and the gateway owns
+`frame-ancestors` (`KANBAN_PREVIEW_BOARD_ORIGIN`, ER-02). The inner runtime only ever serves `/api`,
+so there is nothing inside the frame to authorize the outer origin against.
+
+### Where the inner instance keeps its state
+
+`getRuntimeHomePath` and `getTaskWorktreesHomePath` derived from the process home and nothing else.
+Inside a generation that is already disposable (`HOME` is a per-generation tmpfs owned by the
+container user), but "disposable because of whoever's home the engine mounted" is not a property
+anyone can inspect, and the same launcher on a host would otherwise write the operator's real
+`~/.cline/kanban` — workspace index, task worktrees, dispatch records, Cline state — while it was
+previewing a task. `src/state/runtime-home-paths.ts` now owns both roots:
+
+- `KANBAN_HOME_DIR` replaces the state root outright; `KANBAN_WORKTREES_HOME_DIR` replaces the
+  task-worktrees root **independently** (they already live in different directories on a normal host,
+  and nesting them would put disposable worktrees under a root an operator may have bind-mounted).
+- A value that is set but not absolute is a hard error rather than a path resolved against the
+  current working directory; a blank value means unset, so a launcher can export the name
+  unconditionally. Both are read by the runtime *and* by the config layer, so the global
+  `~/.cline/kanban/config.json` moves with the rest of the state.
+- `scripts/preview-demo-seed.ts` prints the resolved state root, worktrees root, `HOME`, `TMPDIR` and
+  `GIT_CONFIG_GLOBAL` to the preview log before seeding. An inner Kanban pointed at the wrong home
+  looks exactly like a working demo until it writes a real index, and the preview log is the only
+  place an operator can see the difference.
+
+Everything else that has to be writable is off the read-only mount already: Vite's dep cache
+(`KANBAN_WEB_UI_CACHE_DIR`, the generation's `/tmp` tmpfs, not `node_modules/.vite`), npm caches and
+git config under the disposable home, temp files under `/tmp`. Nothing needs a declared writable path.
+
+**Nested launches and inherited secrets.** In a container the launch environment is built from
+nothing, so the inner instance cannot see the host's preview settings. A `--preview` launch run
+*directly* on a pilot host would, so the same flag forces the nested lane off
+(`KANBAN_PREVIEW_ENABLED=0`, `KANBAN_PREVIEW_RUNNER=none`, `KANBAN_PREVIEW_GATEWAY_ENABLED=0`),
+deletes every variable named `KANBAN_PREVIEW*`, and drops credential-shaped names
+(`GITHUB_TOKEN`, `GH_TOKEN`, `*_API_KEY`, `*_TOKEN`, `AWS_*`, `SENTRY_*`, `POSTHOG_*`, …) from the
+child environment. Without that, an inner Kanban could reach the engine the outer instance is holding
+and open pull requests on the operator's token — and "the demo is read-only, probably" is not a
+boundary.
+
+### Dependencies, and the launcher refusing to install
+
+The worktree is mounted read-only and its `node_modules` comes from the host's worktree dependency
+layer, so a preview must never install. `--deps prepared` checks exactly the install units that layer
+produces — the repository root plus any nested package scope with its own `package.json` (`web-ui`
+here) — and requires a directory with an install marker (`.package-lock.json`, `.modules.yaml`,
+`.yarn-state.yml`, or `.bin`) in each. A partially-restored `node_modules` counts as not prepared.
+The refusal names the tree and the fix, because inside a container the operator cannot run anything
+except the profile's own command. This is one-time setup within the approved runner for this
+milestone; ER-05 adds generalized cache lookup and service setup.
+
+### The demo project (why the inner instance never runs on the task checkout)
+
+Running the inner Kanban against the task checkout would give the demo a board whose cards point at
+the outer Kanban's own worktrees, and one **Start** inside the frame would create a nested task
+worktree from the tree the agent is editing. `src/preview/kanban-demo-seed.ts` instead creates a
+synthetic Git project under the state root —
+`<state root>/preview-demo/demo-project` — and registers it through the ordinary workspace
+interfaces, then runs the inner runtime with that directory as its working directory. Kanban registers
+its launch directory as a project, so no bespoke registration path exists for the demo.
+
+- **Deterministic.** Fixed task ids (`demo1`…`demo6`) and fixed timestamps, spread across Backlog,
+  In Progress, Review, and Done. The demo repo has no remote, so the PR pane shows its empty state, and
+  the deep link an operator types is `/<workspaceId>?task=<id>` — for the default path,
+  `/demo-project?task=demo4` (the workspace id is the folder name).
+- **Never destructive.** Only an *empty* board is seeded. Restart must not re-add a card the operator
+  deleted or resurrect one they moved, so `Restart environment` is not "reset the demo".
+- **Git-isolated.** The seed commit runs with `GIT_CONFIG_GLOBAL=/dev/null`, no system config, a fixed
+  identity and timestamp, and `createGitProcessEnv`, so it cannot inherit a developer's identity,
+  aliases, hooks, or `core.fsmonitor` — and cannot write into their global config. (`createGitProcessEnv`
+  alone would leave a real `~/.gitconfig` in play.)
+- **Disposable by construction.** It lives under the state root, which is the generation's tmpfs, so
+  disposal is Stop; nothing lands in the mounted worktree, and nothing is committed to the task's
+  branch. `git status` in the task worktree is expected to stay clean while a preview runs.
+
+### Two previews at once
+
+Two tasks in the same workspace both start with `5173`/`3484`: separate `--internal` networks mean
+the same ports are not a conflict (ER-01), separate generation homes mean separate state, and separate
+opaque hostnames mean separate sessions. Stop one and the other keeps running: nothing about this
+milestone shares a process, a port allocation, or a state root between tasks.
+
+### Operator smoke test (the ER-04 acceptance path)
+
+On the pilot host, with the runner and gateway provisioned as above (`KANBAN_PREVIEW_ENABLED=1`,
+`KANBAN_PREVIEW_GATEWAY_*=…`), from the same access path used on desktop and phone:
+
+1. Open a Kanban task's **Preview** tab: a stopped environment, **Start environment** enabled (this
+   repository ships a profile), and nothing allocated.
+2. **Start environment**, then watch the stage line and the log tail: the seed lines naming the state
+   root, worktrees root, `HOME` and `TMPDIR` come first, then the runtime, then Vite. Navigate to the
+   seeded board and a task detail, open a card's **PRs** tab (empty state), and expand/collapse — the
+   same frame, with its route intact.
+3. Edit copy in the **task worktree** (`web-ui/src/...`, the tree the task owns) and watch the frame
+   change with no reload — `test/integration/preview-vite-hmr.integration.test.ts` proves the push
+   server-side; here, confirm the framed app's route and scroll position survive it.
+4. Reload the **outer** board: its own UI is unchanged by that edit, because the preview served from
+   the task worktree and the outer app are different processes on different origins.
+5. Start a second task's preview. Both inner instances report the same private ports, different
+   hostnames, and different boards; stop one and confirm the other frame and the outer board keep
+   running.
+6. Prove nothing touched the host: `podman ps`/`ss -ltnp` show only generation-private objects,
+   `git status` in each task worktree is clean of demo files, and `~/.cline/kanban/workspaces/`,
+   `~/.cline/worktrees/`, and the operator's provider credentials are unmodified.
+
+**Stopping and disposing.** Stop releases the container and its network, which takes the demo project,
+the seeded board, the Vite dep cache, and the inner state root with it — they were all inside the
+generation. Cleanup lanes (task deletion, project removal, shutdown, startup reconciliation) are
+ER-01's and need no ER-04 knowledge. To dispose of a demo left by a crash, remove the ownership record
+and let startup reconciliation release the objects; the demo state itself needs no separate sweep. The
+gateway's TLS/DNS cleanup and the runner image stay deployment-side.
+
+### Rollback
+
+Delete the `preview` key from `.cline/kanban/config.json` (or set `enabled: false`) and this
+repository is an ordinary project again: no profile, no Start, and the launcher's new flags are unused
+by `npm run dev:full`, which behaves exactly as before when they are absent. `KANBAN_HOME_DIR` and
+`KANBAN_WORKTREES_HOME_DIR` are inert once unset, `KANBAN_DEV_SERVER_ORIGINS` only matters in
+development, and the demo project lives under a state root nothing else reads.
+
 ## Verification
 
 | Suite | Covers |
@@ -741,6 +967,12 @@ widen what a browser may load or which origin may frame it.
 | `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
 | `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
 | `test/runtime/preview/preview-api.test.ts` (ER-03 cases) | the fifth read (`getTaskOverride`) never mutates the lifecycle, returns the *stored* override rather than the merge, keeps tasks isolated, and reports an unreadable override instead of answering "no override" |
+| `test/runtime/preview/kanban-preview-profile.test.ts` | the shipped Kanban profile validates, normalizes faithfully, matches the committed project-config JSON byte-for-byte, keeps the runtime port private behind a gateway-visible Vite port, grants no writable path, and hands the launcher arguments it really parses |
+| `test/runtime/preview/preview-launch.test.ts` | the `dev:full`/preview contract: historical defaults preserved, preview inputs exported, the inner launch forced to previews-off and stripped of credential-shaped variables, exact dev-server origins derived from the port actually served, install-unit detection for `--deps prepared`, and three **real** `dev-full.mjs` failure lanes (unprepared dependencies, a held Vite port, one port asked for twice) |
+| `test/runtime/preview/kanban-demo-seed.test.ts` | the disposable demo: a real Git project and commit, the deterministic board in the right columns, seeding only an empty board, and a commit environment that cannot inherit or write the developer's Git config |
+| `test/runtime/state/runtime-home-paths.test.ts` | the state-root/worktrees-root overrides: absolute-or-refuse, blank means unset, and the two roots stay independent |
+| `test/runtime/server/dev-server-origins.test.ts` | the dev-server origin list: exact origins only, configured list outranks the historical 4173 pair, inert outside development, and the **real** upgrade gate admitting the configured front end while refusing an origin it was not told to trust |
+| `test/integration/preview-vite-hmr.integration.test.ts` | a **real** Vite dev server started from the preview contract: the profile's readiness URL answers, a strict port refuses instead of drifting, the dep cache leaves the served tree alone, the allowed-Host list admits the preview hostname and refuses any other, and an edit pushes a `js-update` on the same socket with no `full-reload` |
 
 **The board side is its own set of suites** (they run under `web-ui`, whose vitest
 environment is jsdom rather than the runtime environment above):
