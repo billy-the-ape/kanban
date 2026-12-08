@@ -12,6 +12,7 @@
  */
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { access } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 
 import {
@@ -52,7 +53,6 @@ async function ensureDependenciesInstalled() {
 		return;
 	}
 	const lockIndicator = join(repoRoot, "node_modules", ".package-lock.json");
-	const { access } = await import("node:fs/promises");
 	try {
 		await access(lockIndicator);
 		return;

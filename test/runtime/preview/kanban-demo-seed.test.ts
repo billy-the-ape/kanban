@@ -22,6 +22,7 @@ import {
 	getWorkspaceDirectoryPath,
 	listWorkspaceIndexEntries,
 	loadWorkspaceState,
+	mutateWorkspaceState,
 } from "../../../src/state/workspace-state";
 
 const stateRootEnvName = KANBAN_HOME_DIR_ENV;
@@ -144,7 +145,6 @@ describe("seedKanbanPreviewDemo", () => {
 		expect(firstIds).toContain("demo6");
 
 		// Simulate the operator trashing every seeded card: the next launch must not resurrect them.
-		const { mutateWorkspaceState } = await import("../../../src/state/workspace-state");
 		await mutateWorkspaceState<void>(demoPath, (state) => ({
 			value: undefined,
 			board: {
