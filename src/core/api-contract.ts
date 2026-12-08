@@ -4892,6 +4892,21 @@ export const runtimePreviewResourceLimitsSchema = z.object({
 export type RuntimePreviewResourceLimits = z.infer<typeof runtimePreviewResourceLimitsSchema>;
 
 /**
+ * Settings-save shape for the resource limits, and the only place these three are nullable.
+ * `undefined` means "the operator did not touch this field", which the merge leaves exactly as
+ * stored; **`null` means "clear it", so the documented runner default applies again** — the same
+ * signal `applicationPort` uses. Sending `undefined` to reset a limit is a silent no-op: the merge
+ * keeps the stored number, the save answers `ok: true`, and the next read puts the old value back
+ * in the field. The stored and fully-resolved shapes above stay numeric.
+ */
+export const runtimePreviewResourceLimitsSaveSchema = z.object({
+	cpus: z.number().nullable().optional(),
+	memoryMb: z.number().int().nullable().optional(),
+	pids: z.number().int().nullable().optional(),
+});
+export type RuntimePreviewResourceLimitsSave = z.infer<typeof runtimePreviewResourceLimitsSaveSchema>;
+
+/**
  * The stored project profile. Every field is present after normalization;
  * `applicationPort` null means "use the profile default".
  */
@@ -4926,11 +4941,12 @@ export const runtimePreviewProfileSaveSchema = z.object({
 	applicationPort: z.number().int().nullable().optional(),
 	entryPath: z.string().optional(),
 	readinessPath: z.string().optional(),
-	readinessTimeoutMs: z.number().int().optional(),
+	/** Nullable like `applicationPort`: `null` clears the timeout back to its documented default. */
+	readinessTimeoutMs: z.number().int().nullable().optional(),
 	image: z.string().optional(),
 	writablePaths: z.array(z.string()).optional(),
 	env: z.array(runtimePreviewEnvEntrySchema).optional(),
-	limits: runtimePreviewResourceLimitsSchema.optional(),
+	limits: runtimePreviewResourceLimitsSaveSchema.optional(),
 });
 export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
 
@@ -5144,9 +5160,14 @@ export const runtimePreviewGatewayOpenResponseSchema = z.object({
 export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
 
 export const runtimePreviewEffectiveProfileResponseSchema = z.object({
+	/**
+	 * True when the **read** succeeded. Nothing configured (no project profile, no task
+	 * override) is absence, reported as `profile: null` with no issues and no error — not a
+	 * failed read — because that is the state of every project that never enabled previews.
+	 */
 	ok: z.boolean(),
 	taskId: z.string(),
-	/** Null when the effective profile is unusable; read `issues` for why. */
+	/** Null when nothing is configured (absent) or the merge is unusable; read `issues` for the latter. */
 	profile: runtimePreviewEffectiveProfileSchema.nullable(),
 	issues: z.array(runtimePreviewIssueSchema),
 	/** True when a secret reference exists but no resolver is configured. */
@@ -5188,6 +5209,7 @@ export const runtimePreviewTaskOverrideSaveRequestSchema = z.object({
 export type RuntimePreviewTaskOverrideSaveRequest = z.infer<typeof runtimePreviewTaskOverrideSaveRequestSchema>;
 
 export const runtimePreviewTaskOverrideSaveResponseSchema = z.object({
+	/** False only when nothing was written. A written override whose merged profile is unusable reports `issues` with `ok: true`. */
 	ok: z.boolean(),
 	taskId: z.string(),
 	override: runtimePreviewTaskOverrideSchema.nullable(),
@@ -5198,3 +5220,18 @@ export const runtimePreviewTaskOverrideSaveResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewTaskOverrideSaveResponse = z.infer<typeof runtimePreviewTaskOverrideSaveResponseSchema>;
+
+/**
+ * ER-03: the *stored* per-task override, read on its own so the Preview pane can
+ * label each field inherited or overridden. The effective profile alone cannot
+ * answer that: an override that happens to equal the project default is
+ * indistinguishable from an unset field once merged.
+ */
+export const runtimePreviewTaskOverrideGetResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Null when the task has no override, so every field is inherited. */
+	override: runtimePreviewTaskOverrideSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewTaskOverrideGetResponse = z.infer<typeof runtimePreviewTaskOverrideGetResponseSchema>;

@@ -9,8 +9,8 @@ Each document is one PR and one Kanban task. Set each task to depend on the prec
 | Order | Plan | Result |
 | --- | --- | --- |
 | 01 | [ER-01](ER-01.md) — implemented | Project configuration and a task-scoped runtime with explicit start and stop |
-| 02 | [ER-02](ER-02.md) | Private preview origin and HTTP/WebSocket gateway |
-| 03 | [ER-03](ER-03.md) | Preview tab, environment editor, browser controls, and full-viewport layout |
+| 02 | [ER-02](ER-02.md) — implemented | Private preview origin and HTTP/WebSocket gateway |
+| 03 | [ER-03](ER-03.md) — implemented | Preview tab, environment editor, browser controls, and full-viewport layout |
 | 04 | [ER-04](ER-04.md) | Kanban previews Kanban from an isolated task worktree |
 | 05 | [ER-05](ER-05.md) | Cached dependency preparation, disposable services, and seeded test data |
 | 06 | [ER-06](ER-06.md) | Optional network sharing with authentication and expiration |

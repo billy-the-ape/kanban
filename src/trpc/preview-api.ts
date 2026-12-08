@@ -1,10 +1,10 @@
 // ER-01: the typed runtime boundary for task preview environments.
 //
 // Every procedure here is scoped by workspace, and the task ones by task id.
-// Reads (`getProjectProfile`, `getTaskProfile`, `getStatus`, `getLogs`) never
-// start, stop, or prepare anything; the three mutations are the only way a
-// preview can begin or end, and they are separate procedures so a page read, a
-// keyboard shortcut, or an agent start can never reach them by accident.
+// Reads (`getProjectProfile`, `getTaskProfile`, `getTaskOverride`, `getStatus`,
+// `getLogs`) never start, stop, or prepare anything; the mutations are the only
+// way a preview can begin or end, and they are separate procedures so a page
+// read, a keyboard shortcut, or an agent start can never reach them by accident.
 //
 // The same profile validation runs on the settings save and at launch: a save
 // either stores a profile the launch would accept, or it fails with every problem
@@ -27,6 +27,7 @@ import type {
 	RuntimePreviewProfileSaveResponse,
 	RuntimePreviewStatusResponse,
 	RuntimePreviewTaskOverride,
+	RuntimePreviewTaskOverrideGetResponse,
 	RuntimePreviewTaskOverrideSaveRequest,
 	RuntimePreviewTaskOverrideSaveResponse,
 	RuntimePreviewTaskRequest,
@@ -37,7 +38,8 @@ import {
 	type PreviewGatewayBridge,
 } from "../preview/preview-gateway-contract";
 import {
-	readPreviewTaskOverride,
+	inspectPreviewTaskOverride,
+	type PreviewTaskOverrideRead,
 	removePreviewTaskOverride,
 	writePreviewTaskOverride,
 } from "../preview/preview-override-store";
@@ -64,7 +66,8 @@ export interface PreviewApiDependencies {
 	getService: (scope: PreviewServiceScope) => TaskPreviewService;
 	loadProjectProfile: (cwd: string) => Promise<RuntimePreviewProfile | null>;
 	saveProjectProfile: (cwd: string, profile: RuntimePreviewProfileSave | null) => Promise<void>;
-	readTaskOverride: (scope: PreviewServiceScope, taskId: string) => Promise<RuntimePreviewTaskOverride | null>;
+	/** Reports the stored bytes *as stored*: `ok: false` means "could not be shown". */
+	readTaskOverride: (scope: PreviewServiceScope, taskId: string) => Promise<PreviewTaskOverrideRead>;
 	writeTaskOverride: (
 		scope: PreviewServiceScope,
 		taskId: string,
@@ -87,6 +90,17 @@ export interface PreviewApi {
 		scope: PreviewServiceScope,
 		input: RuntimePreviewEffectiveProfileRequest,
 	): Promise<RuntimePreviewEffectiveProfileResponse>;
+	/**
+	 * ER-03: the stored override for one task, read on its own. A read: it never
+	 * writes, launches, or reconciles anything. A task without an override is an
+	 * ordinary `override: null` answer; a file that could not be read or cannot be
+	 * recognized is `ok: false` with the reason, which the pane must not render as
+	 * "no overrides".
+	 */
+	getTaskOverride(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewTaskRequest,
+	): Promise<RuntimePreviewTaskOverrideGetResponse>;
 	saveTaskOverride(
 		scope: PreviewServiceScope,
 		input: RuntimePreviewTaskOverrideSaveRequest,
@@ -194,15 +208,44 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 		},
 
 		async getTaskProfile(scope, input) {
-			const service = deps.getService(scope);
-			const effective = await service.getEffectiveProfile(input.taskId);
-			return {
-				ok: effective.profile !== null,
-				taskId: input.taskId,
-				profile: effective.profile,
-				issues: effective.issues,
-				secretResolverConfigured: effective.secretResolverConfigured,
-			};
+			// `ok` describes **the read**, not whether a profile exists. A project that never
+			// configured a preview and a task with no override is *absent* — `profile: null`
+			// with no issues — which is the ordinary state of every old project, so reporting it
+			// as a failed read put a red "could not be read" notice on every task in them.
+			// `ok: false` is reserved for a read that genuinely did not happen.
+			try {
+				// Resolving the service is part of the read: a scope whose service cannot be
+				// built is a failed read, not a project with nothing configured.
+				const service = deps.getService(scope);
+				const effective = await service.getEffectiveProfile(input.taskId);
+				return {
+					ok: true,
+					taskId: input.taskId,
+					profile: effective.profile,
+					issues: effective.issues,
+					secretResolverConfigured: effective.secretResolverConfigured,
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					taskId: input.taskId,
+					profile: null,
+					issues: [],
+					secretResolverConfigured: false,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
+
+		async getTaskOverride(scope, input) {
+			const taskId = input.taskId.trim();
+			const read = await deps.readTaskOverride(scope, taskId);
+			// Reported, not guessed: the pane must not draw the stored override as empty
+			// when the read is what failed, or a reset control would appear to have worked
+			// when nothing was read at all.
+			return read.ok
+				? { ok: true, taskId, override: read.override }
+				: { ok: false, taskId, override: null, error: read.error };
 		},
 
 		async saveTaskOverride(scope, input) {
@@ -223,10 +266,15 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 				const stored = await deps.loadProjectProfile(scope.workspacePath);
 				const previewIssues = validateOverrideAgainstProject(stored, override, deps.secretResolverConfigured());
 				if (previewIssues.length > 0) {
+					// Nothing was written, so the stored value is reported as-is. If even
+					// that read failed there is nothing honest to echo back; the pane
+					// re-reads the override after every action and reports the failure
+					// there, so this response stays `null` rather than guessing.
+					const stored = await deps.readTaskOverride(scope, taskId);
 					return {
 						ok: false,
 						taskId,
-						override: await deps.readTaskOverride(scope, taskId),
+						override: stored.ok ? stored.override : null,
 						effective: null,
 						issues: previewIssues,
 						staleProfile: false,
@@ -237,8 +285,12 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 			const service = deps.getService(scope);
 			const effective = await service.getEffectiveProfile(taskId);
 			const status = await service.getStatus(taskId, { refresh: true });
+			// The write landed, so this is not a refusal even when the merged profile is not
+			// usable (which needs the project side to have moved since the pre-write check):
+			// answering `ok: false` here would tell the operator that nothing was stored when
+			// something was, and the issues below already say what to fix.
 			return {
-				ok: effective.profile !== null,
+				ok: true,
 				taskId,
 				override,
 				effective: effective.profile,
@@ -313,7 +365,7 @@ export function createPreviewApiDependencies(warn: (message: string) => void): P
 		saveProjectProfile: async (cwd, profile) => {
 			await updateRuntimeConfig(cwd, { previewProfile: profile });
 		},
-		readTaskOverride: async (scope, taskId) => await readPreviewTaskOverride(scope.workspaceId, taskId),
+		readTaskOverride: async (scope, taskId) => await inspectPreviewTaskOverride(scope.workspaceId, taskId),
 		writeTaskOverride: async (scope, taskId, override) => {
 			if (override === null) {
 				await removePreviewTaskOverride(scope.workspaceId, taskId);

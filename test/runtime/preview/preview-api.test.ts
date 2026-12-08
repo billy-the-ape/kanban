@@ -5,7 +5,7 @@
 // mutation procedures can, and the settings save refuses anything the launch
 // path would later refuse.
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
@@ -22,7 +22,11 @@ import {
 	PREVIEW_DEFAULT_LIMIT_PIDS,
 	PREVIEW_MAX_LOG_LINES,
 } from "../../../src/core/api-contract";
-import { readPreviewTaskOverride } from "../../../src/preview/preview-override-store";
+import {
+	buildPreviewOverrideKey,
+	getPreviewOverrideDir,
+	readPreviewTaskOverride,
+} from "../../../src/preview/preview-override-store";
 import { getDefaultPreviewProfile, inspectPreviewProfile } from "../../../src/preview/preview-profile";
 import {
 	getPreviewRunner,
@@ -83,6 +87,10 @@ const previousHome = process.env.HOME;
 const previousUserProfile = process.env.USERPROFILE;
 let runner: LoopbackFixturePreviewRunner;
 let service: TaskPreviewService;
+function getPreviewOverridePath(taskId: string): string {
+	return join(getPreviewOverrideDir(), `${buildPreviewOverrideKey(WORKSPACE_ID, taskId)}.json`);
+}
+
 const api = createPreviewApi({
 	...createPreviewApiDependencies(() => undefined),
 	// The registry owns the real wiring; the test installs the service it hands back.
@@ -222,6 +230,42 @@ describe("preview runtime api", () => {
 		expect(await readProjectRuntimePreviewProfile(projectDir)).toBeNull();
 	});
 
+	it("reports a task with nothing configured as absent, not as a failed read", async () => {
+		// The ordinary state of every project that never enabled previews: no project profile,
+		// no task override. The handler used to mirror `profile !== null` into `ok`, so this
+		// arrived as `ok: false` with no issues and no error, and the pane drew a red "The
+		// effective profile could not be read." notice on every task in the project. Absence
+		// must be reported as absence (AGENTS.md), and `ok` describes the read.
+		const effective = await api.getTaskProfile(scope(), { taskId: "t1" });
+		expect(effective.ok).toBe(true);
+		expect(effective.profile).toBeNull();
+		expect(effective.issues).toEqual([]);
+		expect(effective.error).toBeUndefined();
+	});
+
+	it("reports a profile read that genuinely failed instead of inventing an answer", async () => {
+		const broken = createPreviewApi({
+			...createPreviewApiDependencies(() => undefined),
+			getService: () => {
+				throw new Error("the workspace index is unavailable");
+			},
+		});
+		const effective = await broken.getTaskProfile(scope(), { taskId: "t1" });
+		expect(effective.ok).toBe(false);
+		expect(effective.profile).toBeNull();
+		expect(effective.issues).toEqual([]);
+		expect(effective.error).toContain("the workspace index is unavailable");
+	});
+
+	it("says a removal landed even when the project has no profile to fall back to", async () => {
+		// Removing the only override of a task in an unconfigured project leaves no effective
+		// profile, which used to make this response claim the write had been refused.
+		const saved = await api.saveTaskOverride(scope(), { taskId: "t1", override: null });
+		expect(saved.ok).toBe(true);
+		expect(saved.override).toBeNull();
+		expect(saved.issues).toEqual([]);
+	});
+
 	it("reads never start, stop, or prepare anything", async () => {
 		await api.saveProjectProfile(scope(), { profile: storedProfile });
 		for (let index = 0; index < 5; index += 1) {
@@ -233,6 +277,9 @@ describe("preview runtime api", () => {
 			expect(profile.profile?.applicationPort).toBe(4173);
 			const logs = await api.getLogs(scope(), { taskId: "t1" });
 			expect(logs.lines).toEqual([]);
+			// ER-03: the pane's fifth read, and the same rule applies to it.
+			const stored = await api.getTaskOverride(scope(), { taskId: "t1" });
+			expect(stored).toEqual({ ok: true, taskId: "t1", override: null });
 		}
 		expect(runner.launchCount).toBe(0);
 		expect(runner.releaseCount).toBe(0);
@@ -319,6 +366,57 @@ describe("preview runtime api", () => {
 		expect(cleared.effective?.applicationPort).toBe(4173);
 	});
 
+	it("reads the stored override on its own, without filling in defaults", async () => {
+		await api.saveProjectProfile(scope(), { profile: storedProfile });
+		await api.saveTaskOverride(scope(), { taskId: "t1", override: { command: "pnpm", entryPath: "/x" } });
+
+		// The pane labels each field inherited-or-overridden from exactly this answer,
+		// so it must be what the task stored and never the merged profile: a read that
+		// quietly filled in `applicationPort: 5173` would make an inherited value look
+		// overridden, and the reset control would appear to do nothing.
+		expect(await api.getTaskOverride(scope(), { taskId: "t1" })).toEqual({
+			ok: true,
+			taskId: "t1",
+			override: { command: "pnpm", entryPath: "/x" },
+		});
+		// Override isolation between tasks, seen from the read side.
+		expect((await api.getTaskOverride(scope(), { taskId: "t2" })).override).toBeNull();
+
+		await api.saveTaskOverride(scope(), { taskId: "t1", override: null });
+		expect((await api.getTaskOverride(scope(), { taskId: "t1" })).override).toBeNull();
+		// None of the four reads above reached the runner.
+		expect(runner.launchCount).toBe(0);
+		expect((await service.getStatus("t1")).state).toBe("absent");
+	});
+
+	it("reports an unreadable or unrecognizable override instead of drawing it as empty", async () => {
+		// The pane labels every field inherited-or-overridden from this read, and arms
+		// Save/**Reset to defaults** with the answer. A file this build could not read is
+		// therefore not "no override": only ENOENT/ENOTDIR prove absence, which is this
+		// repository's rule for anything an operator is shown.
+		await mkdir(getPreviewOverrideDir(), { recursive: true });
+		// A directory standing at the override path: EISDIR, deterministic for root and
+		// non-root alike (where `chmod 000` is not).
+		await mkdir(getPreviewOverridePath("t1"), { recursive: true });
+		const blocked = await api.getTaskOverride(scope(), { taskId: "t1" });
+		expect(blocked.ok).toBe(false);
+		expect(blocked.override).toBeNull();
+		expect(blocked.error).toContain("EISDIR");
+
+		const t2 = getPreviewOverridePath("t2");
+		await writeFile(t2, "{ not json", "utf8");
+		expect((await api.getTaskOverride(scope(), { taskId: "t2" })).error).toContain("not valid JSON");
+
+		// Well-formed JSON from a newer build is a refusal too, not an empty override.
+		await writeFile(t2, JSON.stringify({ applicationPort: "5173" }), "utf8");
+		expect((await api.getTaskOverride(scope(), { taskId: "t2" })).error).toContain(
+			"not a shape this build recognizes",
+		);
+
+		// A task with no file is still the quiet answer, and none of this reached the runner.
+		expect(await api.getTaskOverride(scope(), { taskId: "t3" })).toEqual({ ok: true, taskId: "t3", override: null });
+		expect(runner.launchCount).toBe(0);
+	});
 	it("returns a bounded log window", async () => {
 		await api.saveProjectProfile(scope(), { profile: storedProfile });
 		const started = await api.start(scope(), { taskId: "t1" });
