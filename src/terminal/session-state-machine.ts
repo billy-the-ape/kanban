@@ -57,7 +57,10 @@ export function reduceSessionTransition(
 		}
 		case "hook.to_in_progress":
 		case "agent.prompt-ready": {
-			if (summary.state !== "awaiting_review" || !canReturnToRunning(summary.reviewReason)) {
+			if (
+				summary.state !== "paused" &&
+				(summary.state !== "awaiting_review" || !canReturnToRunning(summary.reviewReason))
+			) {
 				return { changed: false, patch: {}, clearAttentionBuffer: false };
 			}
 			return {

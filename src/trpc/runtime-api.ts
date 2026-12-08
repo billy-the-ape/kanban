@@ -102,6 +102,7 @@ import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { getTaskColumnId, moveTaskToColumn, setTaskAutoAddressComments } from "../core/task-board-mutations";
 import { computeTaskPhase, isDeliveryResumable, type TaskPhaseInput } from "../core/task-diagnostics";
 import { buildTaskDiagnosticsExportV3, type TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
+import { isLiveTaskSessionState } from "../core/task-display-state";
 import { checkTaskLaunchRequirements } from "../core/task-launch-requirements";
 import {
 	buildTaskQualitySummaryResponse,
@@ -739,6 +740,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		let initialStart: RuntimeTaskInitialStartOutcome | null = null;
 		try {
 			const body = parseTaskSessionStartRequest(input);
+			let restorePaused = false;
 			if (body.restoreDetachedSession) {
 				if (
 					body.prompt.trim() ||
@@ -756,6 +758,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (!collectRestorablePiCardIds(board).has(body.taskId)) {
 					throw new Error("Only active or Review tasks can be restored.");
 				}
+				// A restored Pi conversation starts without a turn. Keep an In Progress
+				// card paused and leave a card that already reached Review in that lane.
+				restorePaused = getTaskColumnId(board, body.taskId) === "in_progress";
 				const manager = await deps.getScopedTerminalManager(workspaceScope);
 				const saved = manager.getSummary(body.taskId);
 				if (manager.hasActiveProcess(body.taskId)) return { ok: true, summary: saved, initialStart: null };
@@ -1084,6 +1089,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					startInPlanMode: body.startInPlanMode,
 					resumeFromTrash: body.resumeFromTrash,
 					restoreDetachedSession: body.restoreDetachedSession,
+					...(restorePaused ? { restorePaused } : {}),
 					cols: body.cols,
 					rows: body.rows,
 					workspaceId: workspaceScope.workspaceId,
@@ -1419,7 +1425,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			if (clineSummary) {
 				return {
 					summary: clineSummary,
-					active: isLiveSessionState(clineSummary.state),
+					active: isLiveTaskSessionState(clineSummary.state),
 					source: "cline",
 					writerActivity,
 				};
@@ -1428,7 +1434,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				const hasActiveProcess = terminalManager?.hasActiveProcess(taskId) === true;
 				return {
 					summary: reconcileOrphanedSessionSummary(terminalSummary, hasActiveProcess),
-					active: isLiveSessionState(terminalSummary.state) && hasActiveProcess,
+					active: isLiveTaskSessionState(terminalSummary.state) && hasActiveProcess,
 					source: "terminal",
 					writerActivity,
 				};
@@ -1436,9 +1442,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			return { summary: null, active: false, source: null, writerActivity };
 		};
 	};
-
-	const isLiveSessionState = (state: RuntimeTaskSessionSummary["state"]): boolean =>
-		state === "running" || state === "awaiting_review";
 
 	interface TaskDiagnosticsCore {
 		prCommentHandling: RuntimeTaskPrTrackingStateResponse | null;

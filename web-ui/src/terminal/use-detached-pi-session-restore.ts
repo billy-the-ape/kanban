@@ -1,3 +1,4 @@
+import { isLiveTaskSessionState } from "@runtime-task-display-state";
 import { useEffect, useRef } from "react";
 
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
@@ -84,8 +85,7 @@ export function useDetachedPiSessionRestore(input: UseDetachedPiSessionRestoreIn
 			return;
 		}
 		const recoverable =
-			summary.state === "interrupted" ||
-			((summary.state === "running" || summary.state === "awaiting_review") && summary.pid !== null);
+			summary.state === "interrupted" || (isLiveTaskSessionState(summary.state) && summary.pid !== null);
 		if (!recoverable) {
 			return;
 		}

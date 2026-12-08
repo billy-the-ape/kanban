@@ -963,7 +963,12 @@ describe("BoardCard", () => {
 
 	it("shows a resume play button on paused in-progress cards and calls the handler", async () => {
 		const onResumeTask = vi.fn();
-		for (const state of ["idle", "interrupted", "failed"] as const) {
+		for (const summary of [
+			createSummary("idle"),
+			createSummary("interrupted"),
+			createSummary("failed"),
+			createSummary("paused", { agentId: "pi", pid: 1234 }),
+		]) {
 			await act(async () => {
 				root.render(
 					<TooltipProvider>
@@ -971,7 +976,7 @@ describe("BoardCard", () => {
 							card={createCard()}
 							index={0}
 							columnId="in_progress"
-							sessionSummary={createSummary(state)}
+							sessionSummary={summary}
 							onResumeTask={onResumeTask}
 						/>
 					</TooltipProvider>,
@@ -983,7 +988,7 @@ describe("BoardCard", () => {
 				resumeButton?.click();
 			});
 		}
-		expect(onResumeTask).toHaveBeenCalledTimes(3);
+		expect(onResumeTask).toHaveBeenCalledTimes(4);
 		expect(onResumeTask).toHaveBeenCalledWith("task-1");
 	});
 
@@ -1006,8 +1011,9 @@ describe("BoardCard", () => {
 			createSummary("running"),
 			queuedSummary,
 			createSummary("awaiting_review"),
-			// Terminal-agent sessions have no Cline chat resume path.
 			createSummary("idle", { agentId: "claude" }),
+			createSummary("paused", { agentId: "pi", pid: null }),
+			{ ...queuedSummary, state: "paused", agentId: "pi", pid: 1234 },
 			placeholderSummary,
 			undefined,
 		];

@@ -5310,4 +5310,95 @@ describe("createRuntimeApi launch guard (AA-UNSUPPORTED)", () => {
 			boardSpy.mockRestore();
 		}
 	});
+
+	/** A Pi session whose process Kanban lost: the shape every restore starts from. */
+	const restorePiLaunch = (overrides: Partial<RuntimeTaskSessionSummary> = {}) => {
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue({
+			agentId: "pi",
+			label: "Pi",
+			command: "pi",
+			binary: "pi",
+			args: [],
+		});
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		const readPiRecord = vi.spyOn(piSessionOptions, "readPiSessionRecord").mockResolvedValue({
+			found: true,
+			sessionFile: "/tmp/session.jsonl",
+			sessionCwd: "/tmp/existing-worktree",
+		});
+		return {
+			readPiRecord,
+			terminalManager: createPiTerminalManager(
+				createSummary({
+					agentId: "pi",
+					state: "interrupted",
+					reviewReason: "interrupted",
+					pid: null,
+					...overrides,
+				}),
+			),
+		};
+	};
+
+	it("restores an In Progress Pi card as a paused session", async () => {
+		// The reattach brings the conversation back without beginning a turn, so the
+		// card must return to its own lane: Paused (Pause affordance, no review
+		// notification, no turn checkpoint), not the Review it never earned. The
+		// PR-repair lane depends on this shape (see `sendPreparedPiRepair`).
+		const { readPiRecord, terminalManager } = restorePiLaunch();
+		const boardSpy = vi
+			.spyOn(workspaceState, "loadWorkspaceBoardById")
+			.mockResolvedValue(createLaunchGuardBoard("task-1"));
+		try {
+			const api = createLaunchGuardApi(terminalManager);
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "", agentId: "pi", restoreDetachedSession: true },
+			);
+
+			expect(response.ok).toBe(true);
+			expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({ restoreDetachedSession: true, restorePaused: true, prompt: "" }),
+			);
+		} finally {
+			boardSpy.mockRestore();
+			readPiRecord.mockRestore();
+		}
+	});
+
+	it("keeps a restored Review card in the Review lane", async () => {
+		// A card that already reached Review had a turn that ended on its own;
+		// pausing it would hide the review affordances the human is waiting on and
+		// silently change what the terminal shows after a restart.
+		const { readPiRecord, terminalManager } = restorePiLaunch();
+		const boardSpy = vi.spyOn(workspaceState, "loadWorkspaceBoardById").mockResolvedValue({
+			columns: [
+				{ id: "in_progress", title: "In Progress", cards: [] },
+				{
+					id: "review",
+					title: "Review",
+					cards: [{ id: "task-1", title: "Original task", prompt: "", baseRef: "main" }],
+				},
+			],
+		} as unknown as RuntimeBoardData);
+		try {
+			const api = createLaunchGuardApi(terminalManager);
+
+			const response = await api.startTaskSession(
+				{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+				{ taskId: "task-1", baseRef: "main", prompt: "", agentId: "pi", restoreDetachedSession: true },
+			);
+
+			expect(response.ok).toBe(true);
+			const [launchRequest] = (terminalManager.startTaskSession.mock.calls[0] ?? []) as unknown as [
+				Record<string, unknown> | undefined,
+			];
+			expect(launchRequest?.restoreDetachedSession).toBe(true);
+			expect(launchRequest?.restorePaused).toBeUndefined();
+		} finally {
+			boardSpy.mockRestore();
+			readPiRecord.mockRestore();
+		}
+	});
 });

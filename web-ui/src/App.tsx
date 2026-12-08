@@ -199,6 +199,7 @@ export default function App(): ReactElement {
 		startTaskSession,
 		recoverUnstartedTask,
 		stopTaskSession,
+		pausePiTask,
 		sendTaskSessionInput,
 		sendTaskSessionPrompt,
 		sendTaskChatMessage,
@@ -1204,6 +1205,7 @@ export default function App(): ReactElement {
 									isBottomTerminalExpanded={isDetailTerminalExpanded}
 									onBottomTerminalToggleExpand={handleToggleExpandDetailTerminal}
 									onStopTaskSession={stopTaskSession}
+									onPausePiTask={pausePiTask}
 									onSendPrompt={sendTaskSessionPrompt}
 									isDocumentVisible={isDocumentVisible}
 									onClineSettingsSaved={refreshRuntimeProjectConfig}

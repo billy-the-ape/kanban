@@ -28,6 +28,7 @@ import type {
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
+import { isLiveTaskSessionState } from "../core/task-display-state";
 import { checkTaskLaunchRequirements } from "../core/task-launch-requirements";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
@@ -453,14 +454,18 @@ async function buildReadinessInput(
 /**
  * Task ids holding a model worker slot. A slot belongs to a board card in
  * in_progress or review whose session is either running in this runtime,
- * finished and awaiting review, or waiting for a model slot — a queued start
- * has no process yet but its CLI launches as soon as the model frees, so it
- * still owns the slot the pass gave it. Without that last case a queue of
- * waiting cards would let each pass start more work past `workerLimit` (the
- * whole ready backlog would drain into In Progress). Sessions that are not
- * board cards (home agent, home and per-task shell terminals) never hold a
- * slot, and neither do summaries hydrated from disk that only claim to be
- * running.
+ * finished and awaiting review, Paused with a live process, or waiting for a
+ * model slot — a queued start has no process yet but its CLI launches as soon
+ * as the model frees, so it still owns the slot the pass gave it. Without that
+ * last case a queue of waiting cards would let each pass start more work past
+ * `workerLimit` (the whole ready backlog would drain into In Progress).
+ * A Paused card holds its slot too: interrupting a turn does not finish the
+ * work, and Resume goes through the model-capacity gate rather than this limit,
+ * so releasing the slot would let another backlog card start next to the
+ * still-live CLI and put more agents on the board than `workerLimit` allows.
+ * Sessions that are not board cards (home agent, home and per-task shell
+ * terminals) never hold a slot, and neither do summaries hydrated from disk
+ * that only claim to be live.
  */
 export function getActiveWorkerTaskIds(sessions: TaskDispatchSessionSnapshot[], board: RuntimeBoardData): string[] {
 	const workerTaskIds = new Set<string>();
@@ -470,7 +475,11 @@ export function getActiveWorkerTaskIds(sessions: TaskDispatchSessionSnapshot[], 
 			continue;
 		}
 		const { state } = session.summary;
-		if (session.waitingForCapacity === true || (state === "running" && session.live) || state === "awaiting_review") {
+		if (
+			session.waitingForCapacity === true ||
+			(session.live && isLiveTaskSessionState(state)) ||
+			state === "awaiting_review"
+		) {
 			workerTaskIds.add(session.summary.taskId);
 		}
 	}
@@ -482,6 +491,12 @@ export function getActiveWorkerTaskIds(sessions: TaskDispatchSessionSnapshot[], 
  * replace: one running in this runtime, one that finished and awaits review, or
  * one whose start is still queued for a model slot (relaunching it then would
  * claim a second slot for the same card).
+ *
+ * A Paused card needs no state clause of its own: the pause only exists while
+ * the CLI is alive, and `session.live` is exactly that process. A hydrated
+ * record that still reads `paused` with no process behind it is treated like a
+ * hydrated `running` one — not recoverable here, and the guarded Pi reattachment
+ * owns bringing its conversation back.
  */
 function hasRecoverableSession(sessions: TaskDispatchSessionSnapshot[], taskId: string): boolean {
 	return sessions.some(

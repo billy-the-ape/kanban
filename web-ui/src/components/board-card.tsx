@@ -2,7 +2,11 @@ import { Draggable } from "@hello-pangea/dnd";
 import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
 import { formatClineToolCallLabel } from "@runtime-cline-tool-call-display";
 import { getPrimaryPullRequest } from "@runtime-pull-request-links";
-import { isPlaceholderSessionSummary, PAUSED_TASK_SESSION_STATES } from "@runtime-task-display-state";
+import {
+	isPlaceholderSessionSummary,
+	MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME,
+	PAUSED_TASK_SESSION_STATES,
+} from "@runtime-task-display-state";
 import { buildTaskWorktreeDisplayPath } from "@runtime-task-worktree-path";
 import {
 	AlertCircle,
@@ -328,17 +332,16 @@ export function BoardCard({
 	const isCardInteractive = !isTrashCard && !isDoneCard;
 	const isPreparingInitialStart =
 		initialStartStage !== undefined && INITIAL_START_PREPARING_STAGES.has(initialStartStage);
-	// A resumable paused In Progress card: a real native-Cline session exists
-	// but the agent is not working (idle/interrupted/failed per the shared
-	// display-state rules). A queued session (state "running" +
-	// concurrency_waiting) stays excluded. Terminal-agent sessions have no
-	// Cline chat re-activation path, so Resume is not offered for them.
+	// Cline can reactivate a stopped chat. Pi resumes by sending a new turn to its live PTY.
 	const isResumablePausedCard =
 		columnId === "in_progress" &&
 		sessionSummary !== undefined &&
 		!isPlaceholderSessionSummary(sessionSummary) &&
-		PAUSED_TASK_SESSION_STATES.has(sessionSummary.state) &&
-		sessionSummary.agentId === "cline";
+		((sessionSummary.agentId === "cline" && PAUSED_TASK_SESSION_STATES.has(sessionSummary.state)) ||
+			(sessionSummary.agentId === "pi" &&
+				sessionSummary.state === "paused" &&
+				sessionSummary.pid !== null &&
+				sessionSummary.latestHookActivity?.hookEventName !== MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME));
 	const descriptionWidth = descriptionRect.width > 0 ? descriptionRect.width : descriptionWidthFallback;
 	const rawSessionActivity = useMemo(() => getCardSessionActivity(sessionSummary), [sessionSummary]);
 	const lastSessionActivityRef = useRef<CardSessionActivity | null>(null);
@@ -451,6 +454,7 @@ export function BoardCard({
 			case "in_progress": {
 				if (
 					sessionSummary?.state === "idle" ||
+					sessionSummary?.state === "paused" ||
 					sessionSummary?.latestHookActivity?.hookEventName === "concurrency_waiting"
 				) {
 					return <Pause size={12} className="text-status-orange" />;

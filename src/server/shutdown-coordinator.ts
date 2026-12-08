@@ -3,6 +3,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 	RuntimeWorktreeDeleteResponse,
 } from "../core/api-contract";
+import { isLiveTaskSessionState } from "../core/task-display-state";
 import { listWorkspaceIndexEntries, loadWorkspaceState, saveWorkspaceState } from "../state/workspace-state";
 import {
 	collectRestorablePiCardIds,
@@ -141,10 +142,7 @@ async function cleanupTaskWorktreeSetupLocks(
 }
 
 function shouldInterruptSessionOnShutdown(summary: RuntimeTaskSessionSummary): boolean {
-	if (summary.state === "running") {
-		return true;
-	}
-	return summary.state === "awaiting_review";
+	return isLiveTaskSessionState(summary.state);
 }
 
 function collectShutdownInterruptedTaskIds(
