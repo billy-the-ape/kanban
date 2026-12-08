@@ -4,11 +4,14 @@
 import type {
 	RuntimeTaskHookActivity,
 	RuntimeTaskImage,
-	RuntimeTaskSessionState,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
-import { MODEL_CAPACITY_WAIT_ACTIVITY_TEXT, MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME } from "../core/task-display-state";
+import {
+	isLiveTaskSessionState,
+	MODEL_CAPACITY_WAIT_ACTIVITY_TEXT,
+	MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME,
+} from "../core/task-display-state";
 import {
 	type AgentAdapterLaunchInput,
 	type AgentOutputTransitionDetector,
@@ -164,10 +167,6 @@ function updateSummary(entry: SessionEntry, patch: Partial<RuntimeTaskSessionSum
 		updatedAt: now(),
 	};
 	return entry.summary;
-}
-
-function isActiveState(state: RuntimeTaskSessionState): boolean {
-	return state === "running" || state === "awaiting_review";
 }
 
 function cloneStartTaskSessionRequest(request: StartTaskSessionRequest): StartTaskSessionRequest {
@@ -407,7 +406,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				request: cloneStartTaskSessionRequest(request),
 			};
 		}
-		if (entry.active && isActiveState(entry.summary.state)) {
+		if (entry.active && isLiveTaskSessionState(entry.summary.state)) {
 			return cloneSummary(entry.summary);
 		}
 
@@ -910,7 +909,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!entry) {
 			return null;
 		}
-		if (entry.active || !isActiveState(entry.summary.state)) {
+		if (entry.active || !isLiveTaskSessionState(entry.summary.state)) {
 			return cloneSummary(entry.summary);
 		}
 

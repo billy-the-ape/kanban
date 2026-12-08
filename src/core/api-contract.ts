@@ -2788,6 +2788,25 @@ export const runtimeTaskChatReloadResponseSchema = z.object({
 });
 export type RuntimeTaskChatReloadResponse = z.infer<typeof runtimeTaskChatReloadResponseSchema>;
 
+/**
+ * NEW-SESSION: explicit "start this chat over from scratch" request. Unlike a
+ * `/clear` message it is a session-control call rather than prompt text, so the
+ * caller never risks sending the words to the model, and a surface can reset a
+ * session it did not compose the last message for.
+ */
+export const runtimeTaskChatClearRequestSchema = z.object({
+	taskId: z.string(),
+});
+export type RuntimeTaskChatClearRequest = z.infer<typeof runtimeTaskChatClearRequestSchema>;
+
+export const runtimeTaskChatClearResponseSchema = z.object({
+	ok: z.boolean(),
+	/** Null when the session had no in-memory entry; the conversation is still gone. */
+	summary: runtimeTaskSessionSummarySchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskChatClearResponse = z.infer<typeof runtimeTaskChatClearResponseSchema>;
+
 export const runtimeTaskChatAbortRequestSchema = z.object({
 	taskId: z.string(),
 });

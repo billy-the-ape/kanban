@@ -2748,6 +2748,61 @@ describe("createRuntimeApi startTaskSession", () => {
 		});
 	});
 
+	it("clears a chat session so the next message opens a new conversation", async () => {
+		const summary = createSummary({ agentId: "cline", pid: null, state: "idle" });
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.clearTaskSession.mockResolvedValue(summary);
+		const broadcastTaskChatCleared = vi.fn();
+
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => ({}) as never),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+			broadcastTaskChatCleared,
+		});
+
+		const response = await api.clearTaskChatSession(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId: "__home_agent__:workspace-1:cline" },
+		);
+
+		expect(response).toEqual({ ok: true, summary });
+		expect(clineTaskSessionService.clearTaskSession).toHaveBeenCalledWith("__home_agent__:workspace-1:cline");
+		expect(broadcastTaskChatCleared).toHaveBeenCalledWith("workspace-1", "__home_agent__:workspace-1:cline");
+		expect(clineTaskSessionService.startTaskSession).not.toHaveBeenCalled();
+	});
+
+	it("still clears a chat session that has no in-memory entry to reset", async () => {
+		const clineTaskSessionService = createClineTaskSessionServiceMock();
+		clineTaskSessionService.clearTaskSession.mockResolvedValue(null);
+		const broadcastTaskChatCleared = vi.fn();
+
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => ({}) as never),
+			getScopedClineTaskSessionService: vi.fn(async () => clineTaskSessionService as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+			broadcastTaskChatCleared,
+		});
+
+		const response = await api.clearTaskChatSession(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId: "__home_agent__:workspace-1:cline" },
+		);
+
+		// `clearTaskSession` also deletes the persisted records, so a session that
+		// was only live in a previous runtime process is still gone for good.
+		expect(response).toEqual({ ok: true, summary: null });
+		expect(broadcastTaskChatCleared).toHaveBeenCalledWith("workspace-1", "__home_agent__:workspace-1:cline");
+	});
+
 	it("rebinds persisted non-home chat sessions before retrying the first send after restart", async () => {
 		const summary = createSummary({ agentId: "cline", pid: null });
 		const latestMessage = {

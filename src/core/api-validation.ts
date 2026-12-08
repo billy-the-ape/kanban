@@ -20,6 +20,7 @@ import {
 	type RuntimeShellSessionStartRequest,
 	type RuntimeTaskChatAbortRequest,
 	type RuntimeTaskChatCancelRequest,
+	type RuntimeTaskChatClearRequest,
 	type RuntimeTaskChatMessagesRequest,
 	type RuntimeTaskChatReloadRequest,
 	type RuntimeTaskChatSendRequest,
@@ -71,6 +72,7 @@ import {
 	runtimeShellSessionStartRequestSchema,
 	runtimeTaskChatAbortRequestSchema,
 	runtimeTaskChatCancelRequestSchema,
+	runtimeTaskChatClearRequestSchema,
 	runtimeTaskChatMessagesRequestSchema,
 	runtimeTaskChatReloadRequestSchema,
 	runtimeTaskChatSendRequestSchema,
@@ -476,6 +478,17 @@ export function parseTaskChatAbortRequest(value: unknown): RuntimeTaskChatAbortR
 
 export function parseTaskChatReloadRequest(value: unknown): RuntimeTaskChatReloadRequest {
 	const parsed = parseWithSchema(runtimeTaskChatReloadRequestSchema, value);
+	const taskId = parsed.taskId.trim();
+	if (!taskId) {
+		throw new Error("Task chat taskId cannot be empty.");
+	}
+	return {
+		taskId,
+	};
+}
+
+export function parseTaskChatClearRequest(value: unknown): RuntimeTaskChatClearRequest {
+	const parsed = parseWithSchema(runtimeTaskChatClearRequestSchema, value);
 	const taskId = parsed.taskId.trim();
 	if (!taskId) {
 		throw new Error("Task chat taskId cannot be empty.");
