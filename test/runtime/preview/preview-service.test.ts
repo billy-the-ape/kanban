@@ -991,6 +991,27 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		await harness.service.stop("t1");
 	});
 
+	it("gives setup steps the runner-owned env the app launch gets", async () => {
+		await harness.ensureWorktree("t1");
+
+		const started = await harness.service.start("t1");
+		expect(started.ok).toBe(true);
+
+		// The setup container is `--read-only --user uid:gid`: without HOME, an image with no
+		// passwd entry for that uid resolves it to the read-only root, and a migration writing
+		// ~/.npm or ~/.cache (prisma migrate deploy, npm run db:migrate) fails with EROFS.
+		expect(harness.runner.ranSetupSteps.map((step) => step.name)).toEqual(["migrate", "seed"]);
+		for (const step of harness.runner.ranSetupSteps) {
+			expect(step.env.HOME).toBe("/home/preview");
+			expect(step.env.PATH).toBeTruthy();
+			expect(step.env.NODE_ENV).toBe("development");
+		}
+		// The generated service env still reaches the steps alongside the runner-owned env.
+		expect(harness.runner.ranSetupSteps[0]?.env.DB_PASSWORD).toBeTruthy();
+
+		await harness.service.stop("t1");
+	});
+
 	it("gives two tasks on one profile independent service storage", async () => {
 		await harness.ensureWorktree("t1");
 		await harness.ensureWorktree("t2");

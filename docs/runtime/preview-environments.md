@@ -986,7 +986,11 @@ ER-04 profiles:
   timeout — so a service whose container exits is reported as such, immediately.
 - **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
   shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
-  every service ready → migrate → seed → app.
+  every service ready → migrate → seed → app. A step that runs as its own container gets the same
+  runner-owned env the app launch gets (`HOME=/home/preview`, `PATH`, `NODE_ENV`, `KANBAN_PREVIEW_*`):
+  the container is read-only with an explicit uid, and an image with no passwd entry for that uid
+  would otherwise resolve `HOME` to the read-only root, failing a migration that writes `~/.npm` or
+  `~/.cache`.
 
 ### Dev-only environment overrides
 
@@ -1018,6 +1022,17 @@ layer's detection, fingerprinting, and snapshot store:
   the current launch's dependency report named are exempt: the cap bounds stale accumulation, and
   evicting a tree a running container has bind-mounted would pull `node_modules` out from under the
   task.
+- **Reuse follows the tree's own meta**: a task-owned tree is reused when its recorded cache key
+  still matches and every output it *declares* still exists — and the mounts carry every declared
+  output. The worktree's current `node_modules` is not the source of truth: a workspace snapshot
+  holds member packages' trees too, and a fresh worktree shows none of them, so a reuse check built
+  from the worktree would report a cache hit that mounts only the root tree.
+- **A failed or cancelled install leaves nothing behind**: the install runs in place in the
+  worktree and `npm ci` removes `node_modules` first, so a cancel, timeout or failure can leave a
+  half-written tree there — which the next launch's discovery would accept as already-present,
+  serving a dev server that dies on missing modules with no self-healing. Every non-success path
+  removes the output directories the attempt left (a *successful* install whose staging failed
+  keeps the worktree's tree: it is complete, and the next launch adopts it).
 - **Publish after readiness**: a snapshot is published only once the environment is ready, so a
   launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
 - **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and

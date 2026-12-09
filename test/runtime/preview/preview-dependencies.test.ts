@@ -6,6 +6,7 @@
 // tree), and a snapshot may only exist after a launch reached readiness. Everything here runs stubbed
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -322,6 +323,79 @@ describe("preview dependency preparation", () => {
 		expect(result.installed).toBe(false);
 		expect(result.pendingPublishes).toEqual([]);
 		expect(await publishPreviewDependencySnapshots(result.pendingPublishes)).toBe(0);
+		// And the partial tree the killed installer left in the worktree is gone: `npm ci` removes
+		// node_modules first, so the leftover would otherwise be accepted as already-present by the
+		// next launch — nothing installed, mounted or published, and no self-healing.
+		expect(existsSync(join(harness.worktreePath, "node_modules"))).toBe(false);
+	});
+
+	it("removes the partial tree a failed install leaves in the worktree", async () => {
+		harness.setInstaller(async (cwd) => {
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+			return { ok: false, log: "npm ERR! code ELIFECYCLE" };
+		});
+		const result = await preparePreviewDependencies(harness.options);
+		expect(result.units[0]?.source).toBe("failed");
+		// The next launch must find an empty worktree, not a half-written tree to accept — and it
+		// must be able to install cleanly over the cleaned one.
+		expect(existsSync(join(harness.worktreePath, "node_modules"))).toBe(false);
+		harness.setInstaller(async (cwd) => {
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			return { ok: true, log: "added 1 package" };
+		});
+		const retry = await preparePreviewDependencies(harness.options);
+		expect(retry.units[0]?.source).toBe("install");
+	});
+
+	it("removes the partial tree a cancelled install leaves in the worktree", async () => {
+		const controller = new AbortController();
+		harness.setInstaller(async (cwd) => {
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+			// Resolve like a killed installer: the real runInstallPlan resolves ok:false when its
+			// abort signal fires, and the layer's cancel check runs before the failure check.
+			await new Promise((resolve) => {
+				controller.signal.addEventListener("abort", resolve, { once: true });
+			});
+			return { ok: false, log: "" };
+		});
+		const prep = preparePreviewDependencies({ ...harness.options, signal: controller.signal });
+		await vi.waitFor(() => expect(existsSync(join(harness.worktreePath, "node_modules"))).toBe(true));
+		controller.abort();
+		const result = await prep;
+		expect(result.units[0]?.source).toBe("skipped");
+		expect(result.pendingPublishes).toEqual([]);
+		expect(existsSync(join(harness.worktreePath, "node_modules"))).toBe(false);
+	});
+
+	it("reuses a prepared tree with every output it declares, not just the root", async () => {
+		// A workspace snapshot holds more than the root node_modules: member packages have their
+		// own. Once the worktree is fresh it shows none of them, so the reuse check must take the
+		// outputs from the tree's meta — or it reports a cache hit that mounts only the root tree
+		// and the member packages fail with MODULE_NOT_FOUND.
+		harness.setInstaller(async (cwd) => {
+			harness.installs.push(cwd);
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+			await mkdir(join(cwd, "packages", "a", "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(cwd, "packages", "a", "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+			return { ok: true, log: "added 2 packages" };
+		});
+		const first = await preparePreviewDependencies(harness.options);
+		expect(first.units[0]?.source).toBe("install");
+		expect(first.units[0]?.outputs).toContain("packages/a/node_modules");
+
+		// The worktree is fresh again (a recreated worktree keeps the task's trees): the second
+		// launch must still mount every output the tree declares.
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await rm(join(harness.worktreePath, "packages"), { recursive: true, force: true });
+
+		const second = await preparePreviewDependencies(harness.options);
+		expect(second.units[0]?.source).toBe("cache");
+		const targets = second.mounts.map((mount) => mount.target);
+		expect(targets).toContain(previewDependencyContainerTarget("/srv/preview", "node_modules"));
+		expect(targets).toContain(previewDependencyContainerTarget("/srv/preview", "packages/a/node_modules"));
 	});
 
 	it("reports a cache miss as a miss when installs are off, instead of pretending to be warm", async () => {

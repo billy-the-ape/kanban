@@ -340,24 +340,28 @@ async function writeTreeMeta(dir: string, meta: TreeMeta): Promise<void> {
 }
 
 /**
- * Whether a prepared tree may be mounted.
+ * The outputs a prepared tree can still serve, or null when it cannot.
  *
- * The directory is usable only when its recorded cache key is the key being asked for *and* every
- * output it claims still exists. A tree with one output missing is treated as absent rather than
- * mounted: a `node_modules` that half-restored fails at import time, which is the worst place to
- * discover it, and the caller still has the install path to fall back to.
+ * The tree is usable only when its recorded cache key is the key being asked for *and* every
+ * output it declares still exists. The **declared** outputs — not what the caller happens to
+ * expect — are what a reuse check and its mounts must carry: a workspace snapshot holds member
+ * packages' trees too, and once the worktree is fresh it shows none of them, so a check built from
+ * the worktree's current outputs would report a cache hit that mounts only the root tree and
+ * serves MODULE_NOT_FOUND to member packages. A tree with one output missing is treated as absent
+ * rather than mounted: a `node_modules` that half-restored fails at import time, which is the
+ * worst place to discover it, and the caller still has the install path to fall back to.
  */
-async function usablePreparedTree(dir: string, cacheKey: string, outputs: readonly string[]): Promise<boolean> {
-	if (outputs.length === 0) {
-		return false;
+async function usablePreparedTreeOutputs(dir: string, cacheKey: string): Promise<string[] | null> {
+	const meta = await readTreeMeta(dir);
+	if (meta === null || meta.key !== cacheKey || meta.outputs.length === 0) {
+		return null;
 	}
-	for (const output of outputs) {
+	for (const output of meta.outputs) {
 		if (!(await pathExists(join(dir, TREE_DIR_NAME, output)))) {
-			return false;
+			return null;
 		}
 	}
-	const meta = await readTreeMeta(dir);
-	return meta !== null && meta.key === cacheKey;
+	return meta.outputs;
 }
 
 /**
@@ -552,15 +556,16 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 		}
 
 		const taskTreeDir = getPreviewDependencyTreeDir(options.workspaceId, options.taskId, fingerprint.key);
-		if (await usablePreparedTree(taskTreeDir, fingerprint.key, context.outputs)) {
-			mounts.push(...mountsFor(taskTreeDir, context.outputs, options.containerRoot));
+		const preparedOutputs = await usablePreparedTreeOutputs(taskTreeDir, fingerprint.key);
+		if (preparedOutputs !== null) {
+			mounts.push(...mountsFor(taskTreeDir, preparedOutputs, options.containerRoot));
 			cacheHit = true;
 			units.push(
 				report(root, "cache", {
 					packageManager: unit.packageManager,
 					reason: "Restored the tree this task prepared earlier — no install and no download.",
 					cacheKey: fingerprint.key,
-					outputs: context.outputs,
+					outputs: preparedOutputs,
 					durationMs: now() - unitStartedAt,
 				}),
 			);
@@ -731,6 +736,26 @@ async function installForPreview(
 		},
 		...none,
 	});
+	// The install runs in place in the worktree, and `npm ci` removes `node_modules` first: a
+	// cancel, timeout or failure can leave a half-written tree there, and the next launch's
+	// discovery would accept it as already-present — nothing installed, mounted or published, and
+	// the dev server dies on missing modules with no self-healing. Nothing output-shaped existed
+	// before this attempt (that is the path's entry condition: discovery found no outputs), so
+	// every non-success path removes whatever it left behind. A *successful* install whose staging
+	// then fails keeps the worktree's tree on purpose: it is complete, and the next launch adopts
+	// it as already-present instead of reinstalling.
+	const removePartialInstall = async (): Promise<void> => {
+		const leftover = await discoverInstallUnitOutputs(
+			createFsCheckoutReader(options.worktreePath),
+			context.root,
+			[],
+		).catch(() => [] as string[]);
+		const candidates = new Set(leftover);
+		candidates.add(defaultOutputFor(context.root));
+		for (const output of candidates) {
+			await rm(join(options.worktreePath, output), { recursive: true, force: true }).catch(() => undefined);
+		}
+	};
 
 	const base = buildInstallPlan({ packageManager: context.packageManager, hasLockfile: context.hasLockfile });
 	const resolveExecutable = options.resolveExecutable ?? ((name: string) => findExecutableOnPath(name, options.env));
@@ -766,10 +791,12 @@ async function installForPreview(
 			signal: options.signal,
 		});
 	} catch (error) {
+		await removePartialInstall();
 		return failedWith(`Install failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (options.signal?.aborted === true) {
 		// A cancelled launch must not publish a tree, and must not report a failure it did not cause.
+		await removePartialInstall();
 		return skippedWith("The launch was cancelled while dependencies were being installed.");
 	}
 	if (!install.ok) {
@@ -777,6 +804,7 @@ async function installForPreview(
 			install.output.trim().length > 0
 				? install.output.trim().split("\n").slice(-3).join(" ")
 				: (install.error ?? "unknown error");
+		await removePartialInstall();
 		return failedWith(`Install failed: ${detail}`);
 	}
 	const installedOutputs = await discoverInstallUnitOutputs(
@@ -785,6 +813,7 @@ async function installForPreview(
 		[],
 	);
 	if (installedOutputs.length === 0) {
+		await removePartialInstall();
 		return failedWith("Install produced no node_modules directory.");
 	}
 	try {

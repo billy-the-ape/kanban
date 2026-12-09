@@ -1120,11 +1120,28 @@ export class TaskPreviewService {
 		if (servicePlan.requests.length > 0) {
 			appServiceEnv = await this.provisionServices(runtime, runner, servicePlan, networkName, context);
 		}
+		// ER-05: the setup container is `--read-only --user uid:gid` with only its home tmpfs and
+		// /tmp writable, and `buildSetupRunCommand` adds no env of its own. Without HOME, an image
+		// that has no passwd entry for that uid resolves it to the read-only root, and a migration
+		// writing ~/.npm or ~/.cache (prisma migrate deploy, npm run db:migrate) fails with EROFS.
+		// The setup steps get the same runner-owned env the app launch gets, merged the same way.
+		const setupEnv = buildPreviewLaunchEnv(
+			{ ...operatorEnv, ...appServiceEnv },
+			buildPreviewRunnerOwnedEnv({
+				workspaceId: this.deps.workspaceId,
+				taskId,
+				generationId: runtime.generationId,
+				containerWorktreeRoot: plan.containerRoot,
+				directory: profile.directory,
+				internalPort: profile.applicationPort,
+				homeDir: "/home/preview",
+			}),
+		);
 		for (const planned of planPreviewSetupSteps(profile)) {
 			await this.runSetupStep(runtime, runner, profile, planned, {
 				plan,
 				networkName,
-				appEnv: { ...operatorEnv, ...appServiceEnv },
+				appEnv: setupEnv,
 				dependencyMounts,
 			});
 		}
