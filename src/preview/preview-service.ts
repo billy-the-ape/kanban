@@ -68,6 +68,7 @@ import {
 	type PreviewRunner,
 	type PreviewServiceHandle,
 	type PreviewServiceRequest,
+	type PreviewSetupStepResult,
 	type PreviewStartedHandle,
 	type PreviewVolumeRef,
 } from "./preview-runner";
@@ -1516,38 +1517,54 @@ export class TaskPreviewService {
 			runtime.stage,
 			`${planned.id}: ${planned.step.command} ${planned.step.args.join(" ")}`,
 		);
-		const result = await runner.runSetupStep(
-			{
-				name: planned.id,
-				containerName: buildPreviewSetupContainerName({
-					workspaceId: this.deps.workspaceId,
-					taskId: runtime.taskId,
+		// A Stop that lands while this step is starting throws the runner's plain cancellation
+		// Error (its abort guard, or ensureNetwork when the signal fires during `network ls` /
+		// `network create`), which handleLaunchFailure would otherwise classify as a `launch`
+		// failure and record as `failed`. Catch it here and re-raise it as a cancellation, the same
+		// way provisionServices and the app launch are wrapped.
+		let result: PreviewSetupStepResult;
+		try {
+			result = await runner.runSetupStep(
+				{
+					name: planned.id,
+					containerName: buildPreviewSetupContainerName({
+						workspaceId: this.deps.workspaceId,
+						taskId: runtime.taskId,
+						generationId: runtime.generationId,
+						step: planned.id,
+					}),
 					generationId: runtime.generationId,
-					step: planned.id,
-				}),
-				generationId: runtime.generationId,
-				image: profile.image,
-				command: planned.step.command,
-				args: planned.step.args,
-				workdir:
-					profile.directory === "."
-						? input.plan.containerRoot
-						: `${input.plan.containerRoot}/${profile.directory}`,
-				mounts: [...input.plan.mounts, ...input.dependencyMounts],
-				networkName: input.networkName,
-				ownershipToken: runtime.ownershipToken,
-				scope: {
-					workspaceId: this.deps.workspaceId,
-					workspacePath: this.deps.workspacePath,
-					taskId: runtime.taskId,
+					image: profile.image,
+					command: planned.step.command,
+					args: planned.step.args,
+					workdir:
+						profile.directory === "."
+							? input.plan.containerRoot
+							: `${input.plan.containerRoot}/${profile.directory}`,
+					mounts: [...input.plan.mounts, ...input.dependencyMounts],
+					networkName: input.networkName,
+					ownershipToken: runtime.ownershipToken,
+					scope: {
+						workspaceId: this.deps.workspaceId,
+						workspacePath: this.deps.workspacePath,
+						taskId: runtime.taskId,
+					},
+					env: input.appEnv,
+					limits: profile.limits,
+					timeoutMs: planned.step.timeoutMs,
+					execInContainer: container,
 				},
-				env: input.appEnv,
-				limits: profile.limits,
-				timeoutMs: planned.step.timeoutMs,
-				execInContainer: container,
-			},
-			{ signal: runtime.abort.signal, onLog: (line) => this.appendLogLine(runtime, line) },
-		);
+				{ signal: runtime.abort.signal, onLog: (line) => this.appendLogLine(runtime, line) },
+			);
+		} catch (error) {
+			if (runtime.abort.signal.aborted) {
+				throw new PreviewLaunchError(
+					"cancelled",
+					`The preview launch was cancelled while it was running ${planned.id}.`,
+				);
+			}
+			throw error;
+		}
 		for (const line of result.output.split("\n").slice(-PREVIEW_MAX_LOG_LINES)) {
 			if (line.trim().length > 0) {
 				this.appendLogLine(runtime, `[${planned.id}] ${line}`);

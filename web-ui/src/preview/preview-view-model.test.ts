@@ -20,8 +20,10 @@ import {
 	previewResetDisabledReason,
 	previewStartDisabledReason,
 	previewStopLabel,
+	summarizePreviewLaunch,
 	summarizePreviewOverride,
 } from "@/preview/preview-view-model";
+import type { RuntimePreviewDependencyStatus } from "@/runtime/types";
 
 describe("preview frame capabilities (ER-03)", () => {
 	it("gives the frame what an app needs to run, and nothing that reaches outside it", () => {
@@ -203,5 +205,44 @@ describe("preview dependency lines (ER-05)", () => {
 		expect(describePreviewDependencySource("already-present")).toBe("already installed in the worktree");
 		expect(describePreviewDependencySource("skipped")).toBe("skipped");
 		expect(describePreviewDependencySource("unprepared")).toBe("not prepared");
+	});
+});
+
+describe("preview launch summary (ER-05)", () => {
+	const units = (...sources: Array<RuntimePreviewDependencyStatus["source"]>) =>
+		sources.map((source) => ({ root: source, source, detail: null, cacheKey: null }));
+
+	it("calls a cache-only launch warm and an installed launch cold", () => {
+		expect(summarizePreviewLaunch(makePreviewStatus({ dependencies: units("cache") }))?.state).toBe("warm");
+		expect(summarizePreviewLaunch(makePreviewStatus({ dependencies: units("install") }))?.state).toBe("cold");
+		// A cache hit plus an install is cold: something was actually installed.
+		expect(summarizePreviewLaunch(makePreviewStatus({ dependencies: units("cache", "install") }))?.state).toBe(
+			"cold",
+		);
+	});
+
+	it("does not call an all-already-present launch cold", () => {
+		// Nothing was installed or restored — the worktree already had its dependencies. Calling that
+		// "cold launch: something was installed" would state what the launch never did.
+		const summary = summarizePreviewLaunch(
+			makePreviewStatus({ dependencies: units("already-present", "already-present") }),
+		);
+		expect(summary?.state).toBe("neutral");
+		expect(summary?.line).toContain("2 already present");
+	});
+
+	it("does not call a launch with an unprepared root warm", () => {
+		// [cache, skipped] and [cache, failed]: a root was not prepared, so "no install and no
+		// download" would hide that — and the unprepared root is counted in the line.
+		const skipped = summarizePreviewLaunch(makePreviewStatus({ dependencies: units("cache", "skipped") }));
+		expect(skipped?.state).toBe("neutral");
+		expect(skipped?.line).toContain("1 not prepared");
+		const failed = summarizePreviewLaunch(makePreviewStatus({ dependencies: units("cache", "failed") }));
+		expect(failed?.state).toBe("neutral");
+		expect(failed?.line).toContain("1 not prepared");
+	});
+
+	it("returns null when there is nothing to report", () => {
+		expect(summarizePreviewLaunch(makePreviewStatus({ dependencies: [] }))).toBeNull();
 	});
 });

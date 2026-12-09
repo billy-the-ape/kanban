@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PREVIEW_DEPS_MAX_TREES_PER_TASK } from "../../../src/core/api-contract";
 import {
+	buildInstallerEnv,
 	buildPreviewInstallEnv,
 	getPreviewDependencyTaskDir,
 	type PreparePreviewDependenciesOptions,
@@ -682,6 +683,39 @@ describe("preview dependency trust boundaries", () => {
 		expect(env.npm_config_userconfig).toBe("/tmp/kanban-cache/empty.npmrc");
 		expect(env.npm_config_cache).toBe("/tmp/kanban-cache/npm");
 		expect(env.HUSKY).toBe("0");
+	});
+
+	it("forwards only the install allow-list to the installer, never the caller's environment", () => {
+		// The installer's base env must not be the developer's whole environment: a repo's `.npmrc`
+		// can interpolate NODE_AUTH_TOKEN and send it to a repo-chosen registry (the trusted-registry
+		// pin covers only the *default* registry, not scoped ones), and every lifecycle script would
+		// see the rest. Only what an install needs to run and reach a registry gets through.
+		const env = buildInstallerEnv({
+			PATH: "/usr/bin",
+			HOME: "/home/dev",
+			TMPDIR: "/tmp",
+			LANG: "en_US.UTF-8",
+			LC_ALL: "en_US.UTF-8",
+			HTTPS_PROXY: "http://proxy:3128",
+			NODE_AUTH_TOKEN: "secret",
+			NPM_TOKEN: "secret",
+			AWS_SECRET_ACCESS_KEY: "secret",
+			GITHUB_TOKEN: "secret",
+			KANBAN_PREVIEW_REGISTRY: "https://registry.example/",
+		} as NodeJS.ProcessEnv);
+		expect(env.PATH).toBe("/usr/bin");
+		expect(env.HOME).toBe("/home/dev");
+		expect(env.TMPDIR).toBe("/tmp");
+		expect(env.LANG).toBe("en_US.UTF-8");
+		expect(env.LC_ALL).toBe("en_US.UTF-8");
+		expect(env.HTTPS_PROXY).toBe("http://proxy:3128");
+		// Credential-shaped and unrelated variables stay out — including the registry pin, which
+		// reaches the installer as `npm_config_registry`, not as the raw variable.
+		expect(env.NODE_AUTH_TOKEN).toBeUndefined();
+		expect(env.NPM_TOKEN).toBeUndefined();
+		expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+		expect(env.GITHUB_TOKEN).toBeUndefined();
+		expect(env.KANBAN_PREVIEW_REGISTRY).toBeUndefined();
 	});
 
 	it("maps a restored output onto the container path of the root it belongs to", () => {

@@ -421,9 +421,14 @@ export function previewServiceLines(status: RuntimePreviewStatusResponse | null)
 	});
 }
 
+export type PreviewLaunchState = "warm" | "cold" | "neutral";
+
 export interface PreviewLaunchSummary {
-	/** True when every prepared root came from the cache with nothing installed. */
-	warm: boolean;
+	/**
+	 * "warm" only when at least one root came from the cache and none was installed, skipped, off,
+	 * failed or unprepared; "cold" only when something was actually installed; otherwise "neutral".
+	 */
+	state: PreviewLaunchState;
 	/** The cache/service sentence in one line, or null when there is nothing to report. */
 	line: string | null;
 }
@@ -440,18 +445,38 @@ export function summarizePreviewLaunch(status: RuntimePreviewStatusResponse | nu
 	if (units.length === 0) {
 		return null;
 	}
-	const restored = units.filter((unit) => unit.source === "cache").length;
-	const installed = units.filter((unit) => unit.source === "install").length;
-	const warm = restored > 0 && installed === 0;
+	const count = (source: RuntimePreviewDependencyStatus["source"]): number =>
+		units.filter((unit) => unit.source === source).length;
+	const restored = count("cache");
+	const installed = count("install");
+	const alreadyPresent = count("already-present");
+	const notPrepared = count("skipped") + count("off") + count("failed") + count("unprepared");
+
+	// The label must not state what the launch never did. Calling an all-`already-present` launch
+	// "cold" ("something was installed") is false, and calling a `[cache, skipped]` launch "warm …
+	// with no install and no download" hides that a root was not prepared. So: cold only when
+	// something was actually installed; warm only when at least one root came from the cache and
+	// nothing was installed, skipped, off, failed or unprepared; neutral otherwise.
+	let state: PreviewLaunchState;
+	if (installed > 0) {
+		state = "cold";
+	} else if (restored > 0 && notPrepared === 0) {
+		state = "warm";
+	} else {
+		state = "neutral";
+	}
+
 	const parts = [`${restored}/${units.length} root(s) from the cache`];
 	if (installed > 0) {
 		parts.push(`${installed} installed`);
 	}
-	const skipped = units.filter((unit) => unit.source === "skipped" || unit.source === "off").length;
-	if (skipped > 0) {
-		parts.push(`${skipped} not prepared`);
+	if (alreadyPresent > 0) {
+		parts.push(`${alreadyPresent} already present`);
 	}
-	return { warm, line: parts.join(", ") };
+	if (notPrepared > 0) {
+		parts.push(`${notPrepared} not prepared`);
+	}
+	return { state, line: parts.join(", ") };
 }
 
 /** Retained data is only worth a control when there is some, and only resettable while stopped. */

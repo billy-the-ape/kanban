@@ -89,6 +89,13 @@ export interface FakePreviewOptions {
 	setupBlocksUntilAborted?: string;
 	onSetupBlocked?: () => void;
 	/**
+	 * Throw the runner's plain cancellation Error when a setup step is aborted, the way the real
+	 * `runSetupStep` does (its abort guard, or `ensureNetwork` when the signal fires mid-create).
+	 * Off by default, which returns an aborted result; on, the lifecycle must still record a
+	 * cancellation rather than a failed launch.
+	 */
+	setupThrowsOnAbort?: boolean;
+	/**
 	 * Append the step's own env (including any generated credential) to its output — the shape a
 	 * migration script takes when it echoes its connection URL in an error. The failure message
 	 * carries that output to the status response, so the lifecycle must redact it.
@@ -496,6 +503,9 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 			events.onLog(line);
 		}
 		if (events.signal.aborted) {
+			if (this.options.setupThrowsOnAbort === true) {
+				throw new Error("The preview launch was cancelled while the engine was preparing the container.");
+			}
 			return { ok: false, exitCode: null, timedOut: false, output: `${output}\naborted` };
 		}
 		if (this.options.setupBlocksUntilAborted === request.name) {
@@ -507,6 +517,9 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 				}
 				events.signal.addEventListener("abort", () => resolve(), { once: true });
 			});
+			if (this.options.setupThrowsOnAbort === true) {
+				throw new Error("The preview launch was cancelled while the engine was preparing the container.");
+			}
 			return { ok: false, exitCode: null, timedOut: false, output: `${output}\naborted` };
 		}
 		const exitCode = this.options.setupExitCodes?.[request.name] ?? 0;

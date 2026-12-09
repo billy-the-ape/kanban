@@ -1219,6 +1219,41 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		await harness.service.stop("t1");
 	});
 
+	it("treats a Stop while a setup step is starting as a cancellation, not a failed launch", async () => {
+		// The shape the review called out: a profile with setup steps and **no services**, so the
+		// step's run is where the generation network gets created. The real runSetupStep throws the
+		// runner's plain cancellation Error when a Stop lands there (its abort guard, or
+		// ensureNetwork mid-create). Without the wrap, handleLaunchFailure would classify that plain
+		// Error as a `launch` failure and record the task `failed`; with it, the launch is a
+		// cancellation and the runtime is `stopped` with no failure.
+		harness.setProfile({
+			...getDefaultPreviewProfile(),
+			enabled: true,
+			command: "node",
+			image: "node:22-slim",
+			applicationPort: 4173,
+			setup: { migrate: { command: "node", args: ["migrate.mjs"] }, seed: null },
+		});
+		harness.runner.options.setupBlocksUntilAborted = "migrate";
+		harness.runner.options.setupThrowsOnAbort = true;
+		await harness.ensureWorktree("t1");
+		const migrationStarted = new Promise<void>((resolve) => {
+			harness.runner.options.onSetupBlocked = resolve;
+		});
+
+		const launching = harness.service.start("t1");
+		await migrationStarted;
+		const stopped = await harness.service.stop("t1");
+		await launching;
+
+		expect(stopped.state).toBe("stopped");
+		const status = await harness.service.getStatus("t1");
+		expect(status.state).toBe("stopped");
+		expect(status.failure).toBeNull();
+		expect(harness.runner.launchCount).toBe(0);
+		expect(harness.runner.liveVolumeNames).toEqual([]);
+	});
+
 	it("a timed-out seed fails the launch the same way a non-zero exit does", async () => {
 		harness.setProfile(er05Profile("ephemeral"));
 		harness.runner.options.setupTimedOut = "seed";

@@ -1048,10 +1048,16 @@ layer's detection, fingerprinting, and snapshot store:
   launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
 - **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
   an empty userconfig — a private registry `_authToken` can neither be used nor copied into a
-  snapshot), `HUSKY=0`, and no corepack auto-pin. The plan's frozen/ci flags are derived from the
-  unit's actual lockfiles — a manifest without a lockfile installs instead of failing on
-  `npm ci`. A trusted registry can be pinned with `KANBAN_PREVIEW_REGISTRY`; only `https://` URLs
-  without embedded credentials are honored, and a refused value is reported, not silently ignored.
+  snapshot), `HUSKY=0`, and no corepack auto-pin. The base env is an **allow-list**, not
+  `process.env`: only what an install needs to run and reach a registry (`PATH`, `HOME`, `TMPDIR`,
+  the locale, proxy/CA settings) is forwarded, because a cloned repo's `.npmrc` can interpolate a
+  token from the environment (`//registry/:_authToken=${NODE_AUTH_TOKEN}`) and the trusted-registry
+  pin covers only the *default* registry, not scoped ones — so passing the whole environment through
+  would hand the repo-chosen registry the developer's credentials. The plan's frozen/ci flags are
+  derived from the unit's actual lockfiles — a manifest without a lockfile installs instead of
+  failing on `npm ci`. A trusted registry can be pinned with `KANBAN_PREVIEW_REGISTRY`; only
+  `https://` URLs without embedded credentials are honored, and a refused value is reported, not
+  silently ignored.
 - **A cancelled launch cancels the install**: preparation holds the task's lifecycle chain, so the
   install runs under the launch's abort signal and is tree-killed (with the timeout's kill
   escalation) when it fires — a cold install's 15-minute budget never blocks a Stop, a worktree
@@ -1099,7 +1105,12 @@ layer's detection, fingerprinting, and snapshot store:
   not a blocker).
 - The status response carries the launch report the acceptance asks for: progress entries
   (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
-  cache key, duration), per-service states, and the retained quota.
+  cache key, duration), per-service states, and the retained quota. The pane's warm/cold sentence is
+  derived from every source the runtime reported, never from the cache count alone: **warm** only
+  when at least one root came from the cache and none was installed, skipped, off, failed or
+  unprepared; **cold** only when something was actually installed; **neutral** otherwise — so an
+  all-`already-present` launch is never called cold ("something was installed") and a launch with an
+  unprepared root is never called warm ("no install and no download").
 
 ### Adapting a real app (the operator guide)
 

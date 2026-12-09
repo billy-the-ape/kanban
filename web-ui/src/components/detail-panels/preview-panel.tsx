@@ -592,11 +592,13 @@ export function PreviewPanel({
 							<p
 								className="m-0 text-[11px] text-text-secondary"
 								data-preview-launch-summary
-								data-preview-warm={launchSummary.warm ? "true" : "false"}
+								data-preview-launch-state={launchSummary.state}
 							>
-								{launchSummary.warm
+								{launchSummary.state === "warm"
 									? "Warm launch: the dependencies came from the cache, with no install and no download."
-									: "Cold launch: something was installed or had to be prepared from scratch."}
+									: launchSummary.state === "cold"
+										? "Cold launch: something was installed or had to be prepared from scratch."
+										: "Dependency preparation: see the per-root lines below for what each root did."}
 							</p>
 						) : null}
 						{dependencyLines.length > 0 ? (

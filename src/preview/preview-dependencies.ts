@@ -259,6 +259,51 @@ export function buildPreviewInstallEnv(
 }
 
 /**
+ * The environment variables an install is allowed to inherit, exact names and `LC_` locale
+ * prefixes. The install must not receive the developer's whole environment: a cloned repo's
+ * `.npmrc` can name a registry and interpolate a token from the environment
+ * (`//registry.example/:_authToken=${NODE_AUTH_TOKEN}`), and `KANBAN_PREVIEW_REGISTRY` pins only
+ * the *default* registry, not scoped (`@scope:registry=`) ones — so passing `process.env`
+ * through would hand the repo-chosen registry the developer's credentials, and every lifecycle
+ * script would see them too. Only what an install genuinely needs to run and to reach a registry
+ * (a PATH, a writable HOME, a temp dir, the locale, proxy/CA settings) is forwarded; cloud keys,
+ * CI tokens, and auth variables stay out.
+ */
+const INSTALLER_ENV_EXACT = new Set([
+	"PATH",
+	"HOME",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"LANG",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+	"NODE_EXTRA_CA_CERTS",
+	"NODE_USE_SYSTEM_CA",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+]);
+const INSTALLER_ENV_PREFIXES = ["LC_"] as const;
+
+/** The allow-listed subset of a base environment: see `INSTALLER_ENV_EXACT`. */
+export function buildInstallerEnv(base: NodeJS.ProcessEnv): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(base)) {
+		if (value === undefined) {
+			continue;
+		}
+		if (INSTALLER_ENV_EXACT.has(key) || INSTALLER_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+			env[key] = value;
+		}
+	}
+	return env;
+}
+
+/**
  * The cache identity of a preview tree.
  *
  * It starts from the signature the worktree dependency layer already uses (`linux-x64-node22`) and
@@ -790,7 +835,9 @@ async function installForPreview(
 				// on the task's lifecycle chain.
 				signal: runOptions.signal,
 				killEscalationMs: KILL_ESCALATION_MS,
-				env: options.env ?? process.env,
+				// Never the caller's whole environment: only the install allow-list, so a repo-chosen
+				// registry cannot receive the developer's credentials (see `buildInstallerEnv`).
+				env: buildInstallerEnv(options.env ?? process.env),
 			}));
 	let install: InstallRunResult;
 	try {
