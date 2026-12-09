@@ -4,12 +4,14 @@ import type {
 	RuntimeBoardData,
 	RuntimeDirectoryListResponse,
 	RuntimeProjectAddResponse,
+	RuntimeProjectRemoveResponse,
 	RuntimeProjectSummary,
 	RuntimeProjectTaskCounts,
 	RuntimeProjectTasksResponse,
 } from "../core/api-contract";
 import { parseDirectoryListRequest, parseProjectAddRequest, parseProjectRemoveRequest } from "../core/api-validation";
 import { stopPreviewsForWorkspace } from "../preview/preview-registry";
+import type { PreviewWorkspaceDrainResult } from "../preview/preview-service";
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceContext,
@@ -199,13 +201,13 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 						workspacePath: projectToRemove.repoPath,
 					},
 					{ removeRetainedData: true },
-				).catch((error: unknown) => {
+				).catch((error: unknown): PreviewWorkspaceDrainResult => {
 					deps.warn(
 						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
 					);
 					// A drain that threw proves nothing about what is owned, so it is the same
 					// "unknown ownership" state as an unreadable record.
-					return { stopped: [] as string[], blocked: [] as [], ownershipUnknown: true };
+					return { stopped: [], blocked: [], ownershipUnknown: true };
 				});
 				const previewBlockedTaskIds = new Set(previewCleanup.blocked.map((outcome) => outcome.taskId));
 				if (previewCleanup.ownershipUnknown) {
@@ -223,6 +225,26 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				}
 				for (const taskId of previewBlockedTaskIds) {
 					taskIdsToCleanup.delete(taskId);
+				}
+
+				// ER-05: project removal is the one lane allowed to discard retained service data —
+				// and if that data could not be *proven* removed, discarding it now would delete the
+				// index entry and leave named volumes no later lane can attribute. Keep the project
+				// (its previews were already stopped by the drain, which is not destructive) and let
+				// the operator retry once the engine can reach the volumes.
+				const retainedData = previewCleanup.retainedData;
+				if (retainedData?.blocked === true) {
+					const reason = retainedData.reason ?? "the retained service data could not be removed";
+					deps.warn(
+						`[preview] Project ${body.projectId} was not removed: ${reason}. Removing it now would orphan the retained service data, so the project and its worktrees were kept.`,
+					);
+					return {
+						ok: false,
+						error:
+							`Could not remove project "${body.projectId}": ${reason}. ` +
+							"The retained service data could not be proven removed, so the project and its worktrees were kept; " +
+							"fix the container engine's access to the volumes and try again.",
+					} satisfies RuntimeProjectRemoveResponse;
 				}
 
 				const removedTerminalManager = deps.getTerminalManagerForWorkspace(body.projectId);

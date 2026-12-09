@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +23,7 @@ import {
 	findCardEligibility,
 	TaskPreviewService,
 } from "../../../src/preview/preview-service";
+import { getPreviewServiceSecretPath } from "../../../src/preview/preview-service-secrets";
 import { LoopbackFixturePreviewRunner, writeFixtureWorktreeContent } from "../../utilities/preview-fake-runner";
 
 const WORKSPACE_ID = "ws-alpha";
@@ -1157,5 +1159,69 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		// The log lane redacts it too, and the retained volume is untouched by a failed launch.
 		expect(harness.service.getRecentLogs("t1").lines.join("\n")).not.toContain(password);
 		expect(harness.runner.liveVolumeNames).toHaveLength(1);
+	});
+
+	it("hands a retained service the same generated password across generations", async () => {
+		await harness.ensureWorktree("t1");
+		const first = await harness.service.start("t1");
+		expect(first.state).toBe("ready");
+		await harness.service.stop("t1");
+		const second = await harness.service.start("t1");
+		expect(second.state).toBe("ready");
+
+		const launches = harness.runner.launchesFor("t1");
+		expect(launches).toHaveLength(2);
+		const firstPassword = launches[0]?.env.DB_PASSWORD ?? "";
+		const secondPassword = launches[1]?.env.DB_PASSWORD ?? "";
+		expect(firstPassword).toBeTruthy();
+		// The database image skips initialization on an existing data directory, so a fresh random
+		// password per generation would leave the app connecting with a credential the stored database
+		// never learned — and `pg_isready` would still pass, hiding it. A retained volume's password
+		// is derived from the workspace seed and must be stable across generations.
+		expect(secondPassword).toBe(firstPassword);
+
+		// The service container is initialized with the same password the app connects with.
+		expect(harness.runner.provisionedServices[0]?.env.DB_PASSWORD).toBe(firstPassword);
+		expect(harness.runner.provisionedServices[1]?.env.DB_PASSWORD).toBe(secondPassword);
+
+		await harness.service.stop("t1");
+	});
+
+	it("gives each ephemeral generation its own generated password", async () => {
+		harness.setProfile(er05Profile("ephemeral"));
+		await harness.ensureWorktree("t1");
+		await harness.service.start("t1");
+		await harness.service.stop("t1");
+		await harness.service.start("t1");
+
+		const launches = harness.runner.launchesFor("t1");
+		expect(launches).toHaveLength(2);
+		// An ephemeral volume dies with the generation, so every launch initializes a fresh database
+		// and can safely use a fresh random password.
+		expect(launches[0]?.env.DB_PASSWORD).toBeTruthy();
+		expect(launches[1]?.env.DB_PASSWORD).not.toBe(launches[0]?.env.DB_PASSWORD);
+
+		await harness.service.stop("t1");
+	});
+
+	it("removes the workspace seed only after retained data is proven gone", async () => {
+		await harness.ensureWorktree("t1");
+		await harness.service.start("t1");
+		await harness.service.stop("t1");
+		const seedPath = getPreviewServiceSecretPath(WORKSPACE_ID);
+		expect(existsSync(seedPath)).toBe(true);
+
+		// A blocked removal keeps the seed: deleting it while a retained volume lives would change
+		// that volume's password on the next launch and reproduce the auth failure.
+		harness.runner.options.retainedRemovalFails = true;
+		const blocked = await harness.service.removeWorkspaceRetainedData();
+		expect(blocked?.blocked).toBe(true);
+		expect(existsSync(seedPath)).toBe(true);
+
+		// A proven removal has nothing left to derive a password for, so the seed goes with it.
+		harness.runner.options.retainedRemovalFails = false;
+		const removed = await harness.service.removeWorkspaceRetainedData();
+		expect(removed?.blocked).toBe(false);
+		expect(existsSync(seedPath)).toBe(false);
 	});
 });

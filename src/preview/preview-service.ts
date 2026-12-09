@@ -70,6 +70,7 @@ import {
 	type PreviewStartedHandle,
 	type PreviewVolumeRef,
 } from "./preview-runner";
+import { derivePreviewServicePassword, removePreviewServiceSeed } from "./preview-service-secrets";
 import {
 	buildPreviewServiceCredentials,
 	buildPreviewServiceNaming,
@@ -576,6 +577,13 @@ export class TaskPreviewService {
 			return null;
 		}
 		const result = await runner.removeRetainedServiceData({ workspaceId: this.deps.workspaceId });
+		// The workspace seed only exists to derive retained-volume passwords. Once every retained
+		// volume is proven gone there is nothing left to derive a password for, so the seed goes too;
+		// a blocked removal keeps it, because deleting it while a retained volume lives would change
+		// that volume's password on the next launch.
+		if (!result.blocked) {
+			await removePreviewServiceSeed(this.deps.workspaceId);
+		}
 		return {
 			ok: !result.blocked,
 			taskId: "*",
@@ -1067,7 +1075,7 @@ export class TaskPreviewService {
 		// container exists — release, restart, task cleanup, project removal and startup reconciliation
 		// all read them from there.
 		const services = planPreviewServices(profile);
-		const servicePlan = this.planServiceGeneration(runtime, services);
+		const servicePlan = await this.planServiceGeneration(runtime, services);
 		await this.writeOwnershipRecord(ownershipId, runtime, runner, profile, {
 			backendId: null,
 			phase: "launching",
@@ -1191,14 +1199,14 @@ export class TaskPreviewService {
 	 * profile text, which is what makes "seed both, mutate one, verify the other is unaffected" true
 	 * rather than merely likely.
 	 */
-	private planServiceGeneration(
+	private async planServiceGeneration(
 		runtime: PreviewRuntime,
 		services: ReturnType<typeof planPreviewServices>,
-	): {
+	): Promise<{
 		requests: PreviewServiceRequest[];
 		volumes: PreviewVolumeRef[];
 		bindings: PreviewServiceCredentialBinding[];
-	} {
+	}> {
 		const requests: PreviewServiceRequest[] = [];
 		const volumes: PreviewVolumeRef[] = [];
 		const bindings: PreviewServiceCredentialBinding[] = [];
@@ -1212,7 +1220,16 @@ export class TaskPreviewService {
 				serviceId: service.id,
 				retained,
 			});
-			const password = service.credentials ? buildPreviewServicePassword() : "";
+			// ER-05: a retained volume is reused by name across generations, and the database image
+			// skips initialization when the data directory already exists — so a fresh random password
+			// would leave the app connecting with a credential the stored database never learned.
+			// Retained+credentialed services therefore derive a stable per-volume password from the
+			// workspace seed; ephemeral volumes (destroyed with the generation) stay random.
+			const password = service.credentials
+				? retained
+					? await derivePreviewServicePassword(this.deps.workspaceId, naming.volumeName)
+					: buildPreviewServicePassword()
+				: "";
 			const binding = service.credentials ? buildPreviewServiceCredentials(service, password, primary) : null;
 			if (binding !== null) {
 				bindings.push(binding);
@@ -1557,7 +1574,13 @@ export class TaskPreviewService {
 			return;
 		}
 		const published = await publishPreviewDependencySnapshots(pending).catch(() => 0);
-		await prunePreviewDependencyTrees(this.deps.workspaceId, runtime.taskId).catch(() => undefined);
+		// The trees this launch's dependency report named are the ones a running container may have
+		// bind-mounted (cache hits) or just materialized (installs), so they are exempt from the
+		// per-task prune; the cap bounds stale accumulation, not what the current launch needs.
+		const launchTreeKeys = new Set(
+			runtime.dependencies.map((unit) => unit.cacheKey).filter((cacheKey): cacheKey is string => cacheKey !== null),
+		);
+		await prunePreviewDependencyTrees(this.deps.workspaceId, runtime.taskId, launchTreeKeys).catch(() => undefined);
 		if (published > 0) {
 			this.appendProgress(
 				runtime,

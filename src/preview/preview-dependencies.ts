@@ -849,26 +849,47 @@ export async function publishPreviewDependencySnapshots(
  * and it exists because a preview tree is a full `node_modules` copy that nothing re-reads once the
  * lockfiles have moved on.
  *
+ * Trees the current launch resolved (`exemptTreeNames`) are never eviction candidates: the cap
+ * exists to bound **stale** accumulation, and evicting a tree a running (or just-ready) container
+ * has bind-mounted would pull `node_modules` out from under the task. The cap therefore applies to
+ * the non-exempt trees, and the floor is the exempt count so a launch with more roots than the cap
+ * keeps all of them.
+ *
+ * Eviction is least-recently-used first: a tree's own meta records `lastUsedAt`, refreshed on
+ * every reuse, and the directory mtime only reflects creation. A long-lived tree that is still
+ * being used must not be evicted for being old.
+ *
  * Trees are moved aside before being deleted, never unlinked in place: another launch of this task
  * may be resolving through one right now, and a rename leaves it with either the whole tree or ENOENT.
  */
-export async function prunePreviewDependencyTrees(workspaceId: string, taskId: string): Promise<number> {
+export async function prunePreviewDependencyTrees(
+	workspaceId: string,
+	taskId: string,
+	exemptTreeNames: ReadonlySet<string> = new Set(),
+): Promise<number> {
 	const dir = getPreviewDependencyTaskDir(workspaceId, taskId);
 	const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-	const trees = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(STAGING_PREFIX));
-	if (trees.length <= PREVIEW_DEPS_MAX_TREES_PER_TASK) {
+	const allTrees = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(STAGING_PREFIX));
+	const exempt = allTrees.filter((entry) => exemptTreeNames.has(entry.name));
+	const evictable = allTrees.filter((entry) => !exemptTreeNames.has(entry.name));
+	const target = Math.max(PREVIEW_DEPS_MAX_TREES_PER_TASK, exempt.length);
+	const removeCount = Math.min(Math.max(0, allTrees.length - target), evictable.length);
+	if (removeCount === 0) {
 		return 0;
 	}
-	const withTimes: Array<{ name: string; mtimeMs: number }> = [];
-	for (const entry of trees) {
-		const info = await stat(join(dir, entry.name)).catch(() => null);
-		if (info !== null) {
-			withTimes.push({ name: entry.name, mtimeMs: info.mtimeMs });
+	const withTimes: Array<{ name: string; lastUsedAt: number }> = [];
+	for (const entry of evictable) {
+		const meta = await readTreeMeta(join(dir, entry.name));
+		let lastUsedAt = meta !== null && meta.lastUsedAt > 0 ? meta.lastUsedAt : 0;
+		if (lastUsedAt === 0) {
+			const info = await stat(join(dir, entry.name)).catch(() => null);
+			lastUsedAt = info?.mtimeMs ?? 0;
 		}
+		withTimes.push({ name: entry.name, lastUsedAt });
 	}
-	const ordered = withTimes.sort((left, right) => right.mtimeMs - left.mtimeMs);
+	const ordered = withTimes.sort((left, right) => left.lastUsedAt - right.lastUsedAt);
 	let removed = 0;
-	for (const entry of ordered.slice(PREVIEW_DEPS_MAX_TREES_PER_TASK)) {
+	for (const entry of ordered.slice(0, removeCount)) {
 		const path = join(dir, entry.name);
 		const trash = join(dir, `${STAGING_PREFIX}${entry.name}-${Math.random().toString(36).slice(2, 8)}`);
 		try {

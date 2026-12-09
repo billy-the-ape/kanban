@@ -4,8 +4,11 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeProjectTaskCounts } from "../../../src/core/api-contract";
+import { registerPreviewRunnerForTests, resetPreviewRunner } from "../../../src/preview/preview-registry";
+import { getWorkspacesRootPath, listWorkspaceIndexEntries } from "../../../src/state/workspace-state";
 import type { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import { type CreateProjectsApiDependencies, createProjectsApi } from "../../../src/trpc/projects-api";
+import { LoopbackFixturePreviewRunner } from "../../utilities/preview-fake-runner";
 
 function createTestCwd(): string {
 	const base = join(tmpdir(), `kanban-test-dir-list-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
@@ -312,5 +315,65 @@ describe("addProject", () => {
 		expect(resolveSpy).toHaveBeenCalledWith("my-new-proj", testCwd);
 		// Crucially, it must NOT have been called with the active project path:
 		expect(resolveSpy).not.toHaveBeenCalledWith("my-new-proj", activeProjectPath);
+	});
+});
+
+describe("removeProject retained service data", () => {
+	let testCwd: string;
+
+	beforeEach(() => {
+		testCwd = createTestCwd();
+	});
+
+	afterEach(async () => {
+		resetPreviewRunner();
+		rmSync(join(getWorkspacesRootPath(), "index.json"), { force: true });
+		rmSync(testCwd, { recursive: true, force: true });
+	});
+
+	function writeIndexEntry(workspaceId: string, repoPath: string): void {
+		mkdirSync(getWorkspacesRootPath(), { recursive: true });
+		writeFileSync(
+			join(getWorkspacesRootPath(), "index.json"),
+			JSON.stringify({
+				version: 1,
+				entries: { [workspaceId]: { workspaceId, repoPath } },
+				repoPathToId: { [repoPath]: workspaceId },
+			}),
+			"utf8",
+		);
+	}
+
+	// ER-05: project removal is the one lane allowed to discard retained service data, and if that
+	// data cannot be *proven* removed, discarding it now would delete the index entry and leave named
+	// volumes no later lane can attribute. The project must be kept instead.
+	it("refuses removal while retained service data could not be proven gone", async () => {
+		const runner = new LoopbackFixturePreviewRunner({ retainedRemovalFails: true });
+		registerPreviewRunnerForTests(runner);
+		writeIndexEntry("ws-retained", "/repo/retained");
+
+		const api = createProjectsApi(createDefaultDeps(testCwd));
+		const result = await api.removeProject(null, { projectId: "ws-retained" });
+		expect(result.ok).toBe(false);
+		expect(result.error ?? "").toMatch(/retained/i);
+
+		// The index entry survives: removing it would orphan the retained volumes.
+		const entries = await listWorkspaceIndexEntries();
+		expect(entries.map((entry) => entry.workspaceId)).toContain("ws-retained");
+		await runner.dispose();
+	});
+
+	it("removes the project once retained service data is proven gone", async () => {
+		const runner = new LoopbackFixturePreviewRunner();
+		registerPreviewRunnerForTests(runner);
+		writeIndexEntry("ws-removable", "/repo/removable");
+
+		const api = createProjectsApi(createDefaultDeps(testCwd));
+		const result = await api.removeProject(null, { projectId: "ws-removable" });
+		expect(result.ok).toBe(true);
+
+		const entries = await listWorkspaceIndexEntries();
+		expect(entries.map((entry) => entry.workspaceId)).not.toContain("ws-removable");
+		await runner.dispose();
 	});
 });

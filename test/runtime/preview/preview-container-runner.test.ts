@@ -25,6 +25,7 @@ import {
 	createPreviewContainerRunner,
 	type PreviewAttachedInput,
 	type PreviewContainerRunnerOptions,
+	type PreviewEnvFileWriter,
 	writePreviewEnvFile,
 } from "../../../src/preview/preview-container-runner";
 import type { PreviewOwnershipRecord } from "../../../src/preview/preview-ownership";
@@ -32,6 +33,7 @@ import {
 	PREVIEW_LABEL_TOKEN,
 	type PreviewCommandInput,
 	type PreviewCommandResult,
+	type PreviewServiceRequest,
 	type PreviewStartedHandle,
 } from "../../../src/preview/preview-runner";
 
@@ -907,6 +909,126 @@ describe("preview container runner process handling", () => {
 		expect(outcome?.action).toBe("blocked");
 		expect(outcome?.detail).toContain("token");
 		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
+	});
+});
+
+describe("preview container runner network ordering", () => {
+	const PROVISION_EVENTS = { onLog: () => undefined, signal: new AbortController().signal };
+
+	const fakeEnvFile: PreviewEnvFileWriter = async () => ({
+		path: "/tmp/kanban-preview-fake.env",
+		dispose: async () => undefined,
+	});
+
+	function previewServiceRequest(): PreviewServiceRequest {
+		return {
+			id: "db",
+			image: "postgres:16",
+			command: "postgres",
+			args: ["-c", "listen_addresses=*"],
+			port: 5432,
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			host: "db",
+			volumeName: null,
+			volumeMountPath: null,
+			retainedVolume: false,
+			env: { POSTGRES_PASSWORD: "generated-secret" },
+			readinessCommand: "pg_isready",
+			readinessArgs: ["-U", "postgres"],
+			readinessTimeoutMs: 30_000,
+		};
+	}
+
+	// ER-05: service containers and setup runs attach to the generation network *before* the app
+	// container's `launch` runs, so the network must be ensured at those entry points too — and
+	// `network create` must tolerate a name an earlier lane already created.
+	it("creates the generation network before the first service container attaches", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "create" ? ok("svccontainer123") : null),
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+			writeEnvFile: fakeEnvFile,
+		});
+		const handles = await runner.provisionServices(
+			{
+				scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+				generationId: GENERATION_ID,
+				ownershipToken: OWNERSHIP_TOKEN,
+				networkName: createInput.networkName,
+				services: [previewServiceRequest()],
+				limits: createInput.limits,
+			},
+			PROVISION_EVENTS,
+		);
+		expect(handles).toHaveLength(1);
+		const order = stub.commands.map((entry) => entry.split(" ").slice(0, 2).join(" "));
+		const firstNetworkStep = order.indexOf("podman network");
+		const serviceCreateStep = order.indexOf("podman create");
+		expect(firstNetworkStep).toBeGreaterThanOrEqual(0);
+		expect(firstNetworkStep).toBeLessThan(serviceCreateStep);
+		expect(stub.commands.some((entry) => entry.startsWith("podman network create"))).toBe(true);
+	});
+
+	it("creates the generation network before a setup step runs as its own container", async () => {
+		const stub = createEngineStub({ responses: () => null });
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			writeEnvFile: fakeEnvFile,
+		});
+		const result = await runner.runSetupStep(
+			{
+				name: "migrate",
+				containerName: "kanban-preview-setup-a1b2c3d4e5f6-aaaaa11111-migrate-b3c4d5e6",
+				generationId: GENERATION_ID,
+				image: "node:22-slim",
+				command: "npm",
+				args: ["run", "migrate"],
+				workdir: "/srv/preview",
+				mounts: createInput.mounts,
+				networkName: createInput.networkName,
+				ownershipToken: OWNERSHIP_TOKEN,
+				scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+				env: { DB_PASSWORD: "generated-secret" },
+				limits: createInput.limits,
+				timeoutMs: 30_000,
+				execInContainer: null,
+			},
+			PROVISION_EVENTS,
+		);
+		expect(result.ok).toBe(true);
+		const order = stub.commands.map((entry) => entry.split(" ").slice(0, 2).join(" "));
+		const firstNetworkStep = order.indexOf("podman network");
+		const runStep = order.indexOf("podman run");
+		expect(firstNetworkStep).toBeGreaterThanOrEqual(0);
+		expect(firstNetworkStep).toBeLessThan(runStep);
+	});
+
+	it("reuses a network an earlier lane already created instead of failing the launch", async () => {
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("containerid123");
+				}
+				if (args[0] === "network" && args[1] === "ls") {
+					return ok(createInput.networkName);
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			writeEnvFile: fakeEnvFile,
+		});
+		const handle = await runner.launch(launchRequest(), NO_EVENTS);
+		expect(handle.backendId).toBe("containerid123");
+		// The listing proves the network exists, so no second `network create` is issued.
+		expect(stub.commands.some((entry) => entry.startsWith("podman network create"))).toBe(false);
+		expect(stub.commands.some((entry) => entry.startsWith("podman network ls"))).toBe(true);
 	});
 });
 

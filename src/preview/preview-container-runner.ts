@@ -602,20 +602,10 @@ export class PreviewContainerRunner implements PreviewRunner {
 			// a cancellation that arrives before the first engine command must not create anything.
 			throw launchCancelled();
 		}
-		const network = await this.runCommand({
-			...buildNetworkCreateCommand(engine, request.networkName, labels),
-			env: this.env,
-			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
-			signal: events.signal,
-		});
-		if (events.signal.aborted) {
-			// A cancelled `network create` leaves at most the network, which the caller's label-based
-			// release removes. Reading its output as a failure would blame the profile instead.
-			throw launchCancelled();
-		}
-		if (network.error !== null || network.exitCode !== 0) {
-			throw new Error(commandFailure(network, `creating private network ${request.networkName}`));
-		}
+		// ER-05: services and setup steps may already have created this network (they run before
+		// the app container), so `launch` only ensures it — a name this generation owns is reused,
+		// never failed on.
+		await this.ensureNetwork(engine, request.networkName, labels, events.signal);
 
 		let envFile: PreviewEnvFileHandle;
 		try {
@@ -853,6 +843,22 @@ export class PreviewContainerRunner implements PreviewRunner {
 	): Promise<PreviewServiceHandle[]> {
 		const engine = this.requireEngine();
 		const handles: PreviewServiceHandle[] = [];
+		if (input.services.length > 0) {
+			// The generation network must exist before the first service container attaches to it;
+			// `network create` fails on an existing name, so this lists-then-creates.
+			await this.ensureNetwork(
+				engine,
+				input.networkName,
+				{
+					workspaceId: input.scope.workspaceId,
+					taskId: input.scope.taskId,
+					generationId: input.generationId,
+					ownershipToken: input.ownershipToken,
+					engine,
+				},
+				events.signal,
+			);
+		}
 		for (const service of input.services) {
 			if (events.signal.aborted) {
 				throw launchCancelled();
@@ -907,6 +913,67 @@ export class PreviewContainerRunner implements PreviewRunner {
 			});
 		}
 		return handles;
+	}
+
+	/**
+	 * ER-05: make the generation's labelled network exist before the first engine object that
+	 * attaches to it — a service container, a setup run, or the app container — is created.
+	 *
+	 * `network create` fails on an existing name and a listing that cannot be read is not proof of
+	 * absence, so this lists the generation's networks by ownership token first and creates only
+	 * when the name is provably absent. A create that still fails is accepted only when a follow-up
+	 * listing proves the network is there (another process won the race between list and create),
+	 * the same create-then-explain rule `ensureVolume` uses.
+	 */
+	private async ensureNetwork(
+		engine: PreviewContainerEngine,
+		networkName: string,
+		labels: Parameters<typeof buildNetworkCreateCommand>[2],
+		signal: AbortSignal,
+	): Promise<void> {
+		const listed = await this.runCommand({
+			...buildNetworkListCommand(engine, labels.ownershipToken),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			signal,
+		});
+		if (signal.aborted) {
+			throw launchCancelled();
+		}
+		// A listing that could not be read is not proof the network is absent: fail rather than
+		// create over an object this generation cannot see.
+		if (listed.error !== null || listed.exitCode !== 0) {
+			throw new Error(commandFailure(listed, `listing preview networks before creating ${networkName}`));
+		}
+		if (parseNetworkNames(listed.stdout).includes(networkName)) {
+			return;
+		}
+		const created = await this.runCommand({
+			...buildNetworkCreateCommand(engine, networkName, labels),
+			env: this.env,
+			timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			signal,
+		});
+		if (signal.aborted) {
+			// A cancelled `network create` leaves at most the network, which the caller's label-based
+			// release removes. Reading its output as a failure would blame the profile instead.
+			throw launchCancelled();
+		}
+		if (created.error !== null || created.exitCode !== 0) {
+			const rechecked = await this.runCommand({
+				...buildNetworkListCommand(engine, labels.ownershipToken),
+				env: this.env,
+				timeoutMs: ENGINE_COMMAND_TIMEOUT_MS,
+			});
+			if (
+				rechecked.error === null &&
+				rechecked.exitCode === 0 &&
+				parseNetworkNames(rechecked.stdout).includes(networkName)
+			) {
+				return;
+			}
+			throw new Error(commandFailure(created, `creating private network ${networkName}`));
+		}
 	}
 
 	/**
@@ -1089,6 +1156,10 @@ export class PreviewContainerRunner implements PreviewRunner {
 			ownershipToken: request.ownershipToken,
 			engine,
 		};
+		// A setup step that runs as its own container attaches to the generation network, so the
+		// network must exist by the time this step starts (the service lane creates it, but a
+		// profile with only setup steps and no services must not depend on that ordering).
+		await this.ensureNetwork(engine, request.networkName, labels, events.signal);
 		// The step's env holds the generated credentials, so it uses the same private file as the
 		// app container and is disposed as soon as the container exists.
 		const envFile = await this.writeEnvFile(request.env, request.containerName);

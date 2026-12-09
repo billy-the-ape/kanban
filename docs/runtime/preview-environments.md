@@ -998,8 +998,11 @@ layer's detection, fingerprinting, and snapshot store:
 - **Task-owned writable storage**: a restored tree lives under the preview state dir
   (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
   belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
-  recreated, never dereferenced. Each task keeps at most `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2) trees;
-  eviction is oldest-first and never touches another task's tree.
+  recreated, never dereferenced. Each task keeps at most `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2)
+  *stale* trees; eviction is least-recently-used first (a tree's own meta records last use, not
+  creation) and never touches another task's tree. The trees the current launch's dependency report
+  named are exempt: the cap bounds stale accumulation, and evicting a tree a running container has
+  bind-mounted would pull `node_modules` out from under the task.
 - **Publish after readiness**: a snapshot is published only once the environment is ready, so a
   launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
 - **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
@@ -1018,15 +1021,27 @@ layer's detection, fingerprinting, and snapshot store:
   reconciliation all work from it. A failed partial launch releases what came up; an ephemeral
   volume is destroyed with its generation — including on a Stop of a ready generation, whose live
   release lane reads the volumes off the started handle.
-- Generated passwords are per-generation, never persisted (not in the profile, ownership record,
-  status responses, or logs — they join the redaction set), and the app env is composed *after* the
-  operator's entries so a profile cannot shadow where a service points.
+- Generated passwords are never persisted (not in the profile, ownership record, status responses, or
+  logs — they join the redaction set), and the app env is composed *after* the operator's entries so a
+  profile cannot shadow where a service points. An **ephemeral** volume dies with its generation, so
+  every launch initializes a fresh database and can safely use a fresh random password. A **retained**
+  volume is reused by name across generations, and the database image skips initialization when the
+  data directory already exists — a fresh random password per generation would leave the app
+  connecting with a credential the stored database never learned (and a readiness probe like
+  `pg_isready` would still pass, hiding it). Retained+credentialed services therefore derive a stable
+  per-volume password (HMAC over the volume name) from a per-workspace **seed**: random key material
+  written `0600` under the preview state dir (`<state root>/preview/service-secrets/…`), next to the
+  ownership token. The seed is not the password — the password itself is still never persisted — but
+  it must outlive the volumes it derives passwords for, so it is removed only after a *proven*
+  retained-data removal (project cleanup), never on a Stop or a task-scoped reset.
 - **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
   thing `data.mode: retained` means. Retained data is removed only by the explicit reset
   (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
   live and is scoped to one task) or by **project removal**, which is the one drain lane that passes
   `removeRetainedData`. A Kanban shutdown runs the same drain without it: restarting Kanban never
-  discards a task's database.
+  discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
+  removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
+  volumes no later lane can attribute.
 - The status response carries the launch report the acceptance asks for: progress entries
   (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
   cache key, duration), per-service states, and the retained quota.

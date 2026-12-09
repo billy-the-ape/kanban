@@ -6,7 +6,7 @@
 // tree), and a snapshot may only exist after a launch reached readiness. Everything here runs stubbed
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -377,6 +377,59 @@ describe("preview dependency preparation", () => {
 		expect(await readdir(siblingTree).catch(() => [])).not.toHaveLength(0);
 		const survivor = await preparePreviewDependencies(await harness.secondTaskOptions("task-3"));
 		expect(survivor.mounts.length).toBeGreaterThan(0);
+	});
+
+	it("never evicts the trees the current launch resolved, even past the cap", async () => {
+		// The cap bounds *stale* accumulation. A tree this launch named is bind-mounted into a
+		// running (or just-ready) container, so evicting it would pull node_modules out from under
+		// the task — the exempt set is what keeps the cap from doing that.
+		const taskDir = getPreviewDependencyTaskDir(harness.options.workspaceId, "task-1");
+		for (const name of ["tree-a", "tree-b", "tree-c"]) {
+			await mkdir(join(taskDir, name), { recursive: true });
+		}
+		// More roots than the cap: every tree is exempt, so nothing is evicted.
+		const allExempt = await prunePreviewDependencyTrees(
+			harness.options.workspaceId,
+			"task-1",
+			new Set(["tree-a", "tree-b", "tree-c"]),
+		);
+		expect(allExempt).toBe(0);
+		expect(await readdir(taskDir)).toHaveLength(3);
+		// With some trees exempt, only the non-exempt ones are eviction candidates: the cap's floor
+		// is the exempt count, so the two exempt trees survive and only tree-c goes.
+		const partial = await prunePreviewDependencyTrees(
+			harness.options.workspaceId,
+			"task-1",
+			new Set(["tree-a", "tree-b"]),
+		);
+		expect(partial).toBe(1);
+		expect((await readdir(taskDir)).sort()).toEqual(["tree-a", "tree-b"]);
+	});
+
+	it("evicts the least recently used tree, not the oldest created", async () => {
+		// tree-a is created *first* but used *most recently*; tree-b is created later but used *least*
+		// recently. Creation-order (mtime) eviction would remove tree-a; least-recently-used eviction
+		// removes tree-b — the tree a warm launch is most likely to need again next.
+		const taskDir = getPreviewDependencyTaskDir(harness.options.workspaceId, "task-1");
+		const trees: Array<{ name: string; lastUsedAt: number; mtimeMs: number }> = [
+			{ name: "tree-a", lastUsedAt: 300, mtimeMs: 1_000 },
+			{ name: "tree-b", lastUsedAt: 100, mtimeMs: 3_000 },
+			{ name: "tree-c", lastUsedAt: 200, mtimeMs: 2_000 },
+		];
+		for (const tree of trees) {
+			const dir = join(taskDir, tree.name);
+			await mkdir(dir, { recursive: true });
+			await writeFile(
+				join(dir, "meta.json"),
+				JSON.stringify({ key: tree.name, outputs: [], lastUsedAt: tree.lastUsedAt }),
+				"utf8",
+			);
+			// Pin the mtimes so creation order and use order disagree on purpose.
+			await utimes(dir, new Date(tree.mtimeMs), new Date(tree.mtimeMs));
+		}
+		const removed = await prunePreviewDependencyTrees(harness.options.workspaceId, "task-1");
+		expect(removed).toBe(1);
+		expect((await readdir(taskDir)).sort()).toEqual(["tree-a", "tree-c"]);
 	});
 
 	it("treats a vanished cache entry as a miss, not as a launch failure", async () => {
