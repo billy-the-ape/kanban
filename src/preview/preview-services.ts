@@ -403,13 +403,52 @@ export interface PreviewServiceCredentialBinding {
 }
 
 /**
+ * The image's own initialization names, derived from the **image** and not from the prefix.
+ *
+ * The prefix is the service id, so `id: "db"` owns `DB_*` while the official postgres image reads
+ * `POSTGRES_*` — and the env guard refuses those names in a profile's `env`, so the runner is the
+ * only place they can come from. Without them a postgres sidecar named anything but `postgres`
+ * exits with "superuser password is not specified", and a mysql one with no root password at all.
+ * Same lowercased image-name matching as `defaultServiceReadiness`: the family the image claims is
+ * the family the init variables belong to.
+ *
+ * Mongo is deliberately absent: its init variables create a root user in the `admin` database,
+ * while the generated connection URL points at the declared database — wiring that correctly needs
+ * an auth-source decision of its own, not a half-fix that fails authentication at first query.
+ */
+function previewServiceImageInitEnv(
+	image: string,
+	username: string,
+	password: string,
+	database: string,
+): Record<string, string> {
+	const name = image.toLowerCase();
+	if (name.includes("postgres")) {
+		return {
+			POSTGRES_USER: username,
+			POSTGRES_PASSWORD: password,
+			POSTGRES_DB: database,
+		};
+	}
+	if (name.includes("mysql") || name.includes("mariadb")) {
+		return {
+			MYSQL_ROOT_PASSWORD: password,
+			MYSQL_DATABASE: database,
+			MYSQL_USER: username,
+			MYSQL_PASSWORD: password,
+		};
+	}
+	return {};
+}
+
+/**
  * Bind one service's generated credentials to the env names both sides read.
  *
  * The app gets `<PREFIX>_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_DATABASE`, plus `<PREFIX>_URL` when
- * the profile named a scheme. The service container gets the same trio, and a Postgres-prefixed
- * service also gets the image's own `POSTGRES_USER`/`_PASSWORD`/`_DB` names, because the official
- * image cannot initialize without them and every other image takes its own configuration through
- * the profile's declared `env`.
+ * the profile named a scheme. The service container gets the same trio, plus the image's own init
+ * names (`POSTGRES_*`, `MYSQL_*`, …) for the families `previewServiceImageInitEnv` recognizes,
+ * because the official images cannot initialize without them and every other image takes its own
+ * configuration through the profile's declared `env`.
  */
 export function buildPreviewServiceCredentials(
 	service: PlannedPreviewService,
@@ -427,12 +466,8 @@ export function buildPreviewServiceCredentials(
 		[`${prefix}_USER`]: username,
 		[`${prefix}_PASSWORD`]: password,
 		[`${prefix}_DATABASE`]: database,
+		...previewServiceImageInitEnv(service.image, username, password, database),
 	};
-	if (prefix === "POSTGRES") {
-		serviceEnv.POSTGRES_USER = username;
-		serviceEnv.POSTGRES_PASSWORD = password;
-		serviceEnv.POSTGRES_DB = database;
-	}
 	const appEnv: Record<string, string> = {
 		[`${prefix}_HOST`]: host,
 		[`${prefix}_PORT`]: String(port),

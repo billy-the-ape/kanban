@@ -166,9 +166,13 @@ export function buildVolumeRemoveCommand(engine: PreviewContainerEngine, volumeN
  * which one happened. Absence is answered by a non-zero exit and a non-zero exit is also what a dead
  * engine answers, so the caller must read the *wording* before concluding anything (see
  * `isNotFoundFailure` in the runner).
+ *
+ * No `--type`: that is a flag of the top-level `inspect` (`inspect --type volume`), not of
+ * `volume inspect`, and both engines answer it with `unknown flag` — which would make this proof
+ * impossible and fail the second launch of every task with retained data.
  */
 export function buildVolumeInspectCommand(engine: PreviewContainerEngine, volumeName: string): PreviewEngineCommand {
-	return { command: engine, args: ["volume", "inspect", "--type", "volume", "-f", "{{.Name}}", volumeName] };
+	return { command: engine, args: ["volume", "inspect", "-f", "{{.Name}}", volumeName] };
 }
 
 /**
@@ -272,6 +276,19 @@ export function buildServiceCreateCommand(
 		"no-new-privileges",
 		"--cap-drop",
 		"ALL",
+		// The entrypoint init set documented above: chown the data directory, then gosu/setpriv
+		// down to the image's own uid. Dropping these is what makes a database service die at
+		// `chown: ... Operation not permitted` instead of ever answering its readiness probe.
+		"--cap-add",
+		"CHOWN",
+		"--cap-add",
+		"DAC_OVERRIDE",
+		"--cap-add",
+		"FOWNER",
+		"--cap-add",
+		"SETGID",
+		"--cap-add",
+		"SETUID",
 		"--pids-limit",
 		String(input.limits.pids),
 		"--memory",

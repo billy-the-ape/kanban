@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -11,6 +11,7 @@ import type {
 } from "../../../src/core/api-contract";
 import { PREVIEW_MIN_READINESS_TIMEOUT_MS } from "../../../src/core/api-contract";
 import {
+	buildPreviewOwnershipId,
 	getPreviewOwnershipPath,
 	listPreviewOwnershipRecords,
 	readPreviewOwnershipState,
@@ -1029,6 +1030,25 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		expect(harness.runner.readServiceData(volume)).toBe("seeded");
 
 		await harness.service.stop("t1");
+	});
+
+	it("refuses a data reset when the ownership record cannot be read", async () => {
+		await harness.ensureWorktree("t1");
+		// A record this build cannot read is not a record that is absent: without it no generation
+		// can be *shown* to own nothing (for example after a Kanban restart with a corrupt file),
+		// and the destructive lane refuses like every other one here — the repo's
+		// "absence must be proven" rule applied to the reset.
+		const ownershipPath = getPreviewOwnershipPath(buildPreviewOwnershipId(WORKSPACE_ID, "t1"));
+		await mkdir(dirname(ownershipPath), { recursive: true });
+		await writeFile(ownershipPath, "{ not json", "utf8");
+
+		const reset = await harness.service.resetTaskData("t1");
+		expect(reset.ok).toBe(false);
+		expect(reset.blocked).toBe(true);
+		expect(reset.reason).toMatch(/could not be read/i);
+		// Nothing was removed: the unreadable record is kept for an operator, not silently dropped.
+		expect(harness.runner.removedVolumeNames).toHaveLength(0);
+		expect(existsSync(ownershipPath)).toBe(true);
 	});
 
 	it("a reset after Stop removes only that task's retained data", async () => {

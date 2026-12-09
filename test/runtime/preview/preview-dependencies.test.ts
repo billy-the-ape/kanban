@@ -6,7 +6,7 @@
 // tree), and a snapshot may only exist after a launch reached readiness. Everything here runs stubbed
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
-import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -345,6 +345,91 @@ describe("preview dependency preparation", () => {
 		});
 		expect(warm.units[0]?.source).toBe("cache");
 		expect(harness.installs).toHaveLength(1);
+	});
+
+	it("restores into the writable mount without sharing inodes with the shared snapshot", async () => {
+		const cold = await preparePreviewDependencies(harness.options);
+		expect(cold.units[0]?.source).toBe("install");
+		await publishPreviewDependencySnapshots(cold.pendingPublishes);
+
+		const warm = await preparePreviewDependencies(await harness.secondTaskOptions("task-warm"));
+		expect(warm.units[0]?.source).toBe("cache");
+
+		// The restored tree is bind-mounted into the container *writable*, and the published
+		// snapshot is what every other task with the same key restores. A hardlink restore would
+		// share inodes, so an in-place rewrite under node_modules (a postinstall-style script, a
+		// dev server that patches a dependency) would edit the shared snapshot out from under
+		// everyone else. Restore copies (reflink where the filesystem offers it) for that reason.
+		const cacheKey = warm.units[0]?.cacheKey ?? "";
+		expect(cacheKey).not.toBe("");
+		const restored = await stat(
+			join(
+				getPreviewDependencyTaskDir(harness.options.workspaceId, "task-warm"),
+				cacheKey,
+				"tree",
+				"node_modules",
+				"left-pad",
+				"index.js",
+			),
+		);
+		const entry = await stat(
+			join(
+				homedir(),
+				".cline",
+				"kanban",
+				"dep-cache",
+				"entries",
+				cacheKey,
+				"tree",
+				"node_modules",
+				"left-pad",
+				"index.js",
+			),
+		);
+		expect(restored.ino).not.toBe(entry.ino);
+	});
+
+	it("derives the install plan's lockfile flag from the unit, not from an assumption", async () => {
+		// A repo with package.json but no lockfile: `npm ci` (and the frozen flags of yarn and
+		// pnpm) cannot run there — the worktree layer installs instead, and so must the preview.
+		const seenPlans: Array<{ command: string; args: string[] }> = [];
+		const recordInstall: NonNullable<PreparePreviewDependenciesOptions["runInstall"]> = async (plan, runOptions) => {
+			seenPlans.push({ command: plan.command, args: plan.args });
+			harness.installs.push(runOptions.cwd);
+			await mkdir(join(runOptions.cwd, "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(runOptions.cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;", "utf8");
+			return { ok: true, exitCode: 0, timedOut: false, output: "added 1 package", error: null };
+		};
+
+		harness.setUnits({
+			units: [
+				{
+					installPath: ".",
+					packageManager: "npm",
+					lockfiles: [],
+					inputs: [{ path: "package.json", content: MANIFEST_BYTES }],
+				},
+			],
+			projectDirectories: ["."],
+		});
+		const unlocked = await preparePreviewDependencies({ ...harness.options, runInstall: recordInstall });
+		expect(unlocked.ok).toBe(true);
+		expect(seenPlans).toHaveLength(1);
+		expect(seenPlans[0]?.args[0]).toBe("install");
+		expect(seenPlans[0]?.args).toContain("--no-package-lock");
+
+		// With a lockfile the frozen path is still the one taken — on a *fresh* worktree, because
+		// the install above put `node_modules` into the first one and an already-present tree is
+		// (correctly) never reinstalled.
+		harness.setUnits(unitsWith("lock-v1"));
+		seenPlans.length = 0;
+		const locked = await preparePreviewDependencies({
+			...(await harness.secondTaskOptions("task-with-lockfile")),
+			runInstall: recordInstall,
+		});
+		expect(locked.ok).toBe(true);
+		expect(locked.units[0]?.source).toBe("install");
+		expect(seenPlans[0]?.args[0]).toBe("ci");
 	});
 
 	it("reports a root it cannot prepare rather than failing the launch", async () => {

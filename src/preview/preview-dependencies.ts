@@ -132,7 +132,7 @@ export interface PreparePreviewDependenciesOptions {
 	detectUnits?: (reader: CheckoutReader) => Promise<DetectInstallUnitsResult>;
 	runInstall?: (
 		plan: DependencyInstallPlan,
-		runOptions: { cwd: string; timeoutMs: number; env: Record<string, string> },
+		runOptions: { cwd: string; timeoutMs: number; env: Record<string, string>; signal?: AbortSignal },
 	) => Promise<InstallRunResult>;
 	resolveExecutable?: (name: string) => Promise<string | null>;
 	env?: NodeJS.ProcessEnv;
@@ -145,6 +145,8 @@ interface UnitContext {
 	environment: string;
 	/** Checkout-relative `node_modules` directories the container needs. */
 	outputs: string[];
+	/** Whether the unit actually has a lockfile: without one, frozen/ci installs cannot run. */
+	hasLockfile: boolean;
 }
 
 interface TreeMeta {
@@ -432,7 +434,14 @@ export async function preparePreviewDependencies(
 async function runPreparation(options: PreparePreviewDependenciesOptions): Promise<PreviewDependencyPreparation> {
 	const now = options.now ?? Date.now;
 	const startedAt = now();
-	const strategy = options.transferStrategy ?? "link";
+	// Restores into a tree the container bind-mounts **writable**, so the default is `copy` (which
+	// tries reflink first): a hardlinked restore would share inodes with the published snapshot,
+	// and an in-place rewrite under `node_modules` — a postinstall-style script, a dev server that
+	// patches a dependency — would edit the snapshot every other task with the same key restores.
+	// The publish side already copies for exactly this reason ("this snapshot is what a container
+	// writes to"); restore has to obey the same rule. `transferStrategy` remains an explicit opt-in
+	// for callers that want the link farm back.
+	const strategy = options.transferStrategy ?? "copy";
 	const report = (
 		root: string,
 		source: PreviewDependencySource,
@@ -521,6 +530,9 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 			cacheKey: fingerprint.key,
 			environment: options.runnerEnvironment,
 			outputs: existingOutputs.length > 0 ? existingOutputs : [defaultOutputFor(root)],
+			// Derived, never assumed: `npm ci`/`--frozen-lockfile`/`--immutable` fail on a repo with
+			// a manifest but no lockfile, and the worktree layer installs there.
+			hasLockfile: unit.lockfiles.length > 0,
 		};
 
 		if (existingOutputs.length > 0) {
@@ -720,7 +732,7 @@ async function installForPreview(
 		...none,
 	});
 
-	const base = buildInstallPlan({ packageManager: context.packageManager, hasLockfile: true });
+	const base = buildInstallPlan({ packageManager: context.packageManager, hasLockfile: context.hasLockfile });
 	const resolveExecutable = options.resolveExecutable ?? ((name: string) => findExecutableOnPath(name, options.env));
 	if ((await resolveExecutable(base.command)) === null) {
 		return skippedWith(`${base.command} is not on this host's PATH, so dependencies could not be prepared.`);
@@ -734,10 +746,14 @@ async function installForPreview(
 	};
 	const runInstall =
 		options.runInstall ??
-		((next: DependencyInstallPlan, runOptions: { cwd: string; timeoutMs: number }) =>
+		((next: DependencyInstallPlan, runOptions: { cwd: string; timeoutMs: number; signal?: AbortSignal }) =>
 			runInstallPlan(next, {
 				cwd: runOptions.cwd,
 				timeoutMs: runOptions.timeoutMs,
+				// The launch's own abort: a cold install has a 15-minute budget, and Stop, a
+				// worktree delete, project removal and shutdown all wait behind this preparation
+				// on the task's lifecycle chain.
+				signal: runOptions.signal,
 				killEscalationMs: KILL_ESCALATION_MS,
 				env: options.env ?? process.env,
 			}));
@@ -747,6 +763,7 @@ async function installForPreview(
 			cwd: join(options.worktreePath, context.root === "." ? "" : context.root),
 			timeoutMs: options.installTimeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
 			env: installPlan.env,
+			signal: options.signal,
 		});
 	} catch (error) {
 		return failedWith(`Install failed: ${error instanceof Error ? error.message : String(error)}`);

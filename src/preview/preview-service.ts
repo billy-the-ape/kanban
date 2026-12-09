@@ -520,6 +520,21 @@ export class TaskPreviewService {
 				};
 			}
 			const stored = await readPreviewOwnershipState(buildPreviewOwnershipId(this.deps.workspaceId, taskId));
+			// A record that could not be read is not a record that is absent: without it no
+			// generation can be *shown* to own nothing (for example after a Kanban restart with a
+			// corrupt or unreadable file), so the reset refuses like every other lane here — the
+			// repo's "absence must be proven" rule applied to the destructive one.
+			if (stored.unreadable) {
+				return {
+					ok: false,
+					taskId,
+					removed: 0,
+					blocked: true,
+					reason:
+						"The task's preview ownership record could not be read, so no generation can be shown to own nothing; the retained data was not removed.",
+					retainedQuotaMb,
+				};
+			}
 			if (stored.record) {
 				return {
 					ok: false,

@@ -973,6 +973,17 @@ ER-04 profiles:
   runner registers that name as a `--network-alias` on the service container, which is how Docker
   and podman resolve it (they resolve user-defined-network names by container name or alias, never
   by the container's own `--hostname`).
+
+  Two runner-side details make the documented images actually start. The image's **init variables**
+  (`POSTGRES_USER/_PASSWORD/_DB`, `MYSQL_ROOT_PASSWORD` and friends) are derived from the *image*,
+  not from the service id: the id is the env prefix, so a postgres sidecar named `db` owns `DB_*`
+  while the official image reads `POSTGRES_*` — and the env guard refuses those names in a profile's
+  `env`, so the runner is the only place they can come from. And the service container gets
+  `--cap-drop ALL` **plus** exactly the capability set those entrypoints need to chown a data
+  directory and hand themselves over to their own uid (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
+  `SETUID`); with everything dropped they exit at `chown: ... Operation not permitted`, and a
+  readiness probe that never checks the container state would only notice after the full readiness
+  timeout — so a service whose container exits is reported as such, immediately.
 - **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
   shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
   every service ready → migrate → seed → app.
@@ -998,18 +1009,27 @@ layer's detection, fingerprinting, and snapshot store:
 - **Task-owned writable storage**: a restored tree lives under the preview state dir
   (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
   belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
-  recreated, never dereferenced. Each task keeps at most `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2)
-  *stale* trees; eviction is least-recently-used first (a tree's own meta records last use, not
-  creation) and never touches another task's tree. The trees the current launch's dependency report
-  named are exempt: the cap bounds stale accumulation, and evicting a tree a running container has
-  bind-mounted would pull `node_modules` out from under the task.
+  recreated, never dereferenced. Restores **copy** (reflink where the filesystem offers it) rather
+  than hardlink: the tree is bind-mounted writable into a running dev server, and an in-place
+  rewrite under `node_modules` would edit the shared snapshot every other task with the same key
+  restores — the publish side already copies for exactly this reason. Each task keeps at most
+  `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2) *stale* trees; eviction is least-recently-used first (a
+  tree's own meta records last use, not creation) and never touches another task's tree. The trees
+  the current launch's dependency report named are exempt: the cap bounds stale accumulation, and
+  evicting a tree a running container has bind-mounted would pull `node_modules` out from under the
+  task.
 - **Publish after readiness**: a snapshot is published only once the environment is ready, so a
   launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
 - **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
   an empty userconfig — a private registry `_authToken` can neither be used nor copied into a
-  snapshot), `HUSKY=0`, and no corepack auto-pin. A trusted registry can be pinned with
-  `KANBAN_PREVIEW_REGISTRY`; only `https://` URLs without embedded credentials are honored, and a
-  refused value is reported, not silently ignored.
+  snapshot), `HUSKY=0`, and no corepack auto-pin. The plan's frozen/ci flags are derived from the
+  unit's actual lockfiles — a manifest without a lockfile installs instead of failing on
+  `npm ci`. A trusted registry can be pinned with `KANBAN_PREVIEW_REGISTRY`; only `https://` URLs
+  without embedded credentials are honored, and a refused value is reported, not silently ignored.
+- **A cancelled launch cancels the install**: preparation holds the task's lifecycle chain, so the
+  install runs under the launch's abort signal and is tree-killed (with the timeout's kill
+  escalation) when it fires — a cold install's 15-minute budget never blocks a Stop, a worktree
+  delete, project removal, or shutdown.
 - **`KANBAN_WORKTREE_DEPS_INSTALL=off` is honored**: with installs off (or `prepare: cache_only`),
   a cache miss is reported as a miss with the reason and the fix — the launch is not pretending to
   be warm.
@@ -1037,8 +1057,9 @@ layer's detection, fingerprinting, and snapshot store:
 - **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
   thing `data.mode: retained` means. Retained data is removed only by the explicit reset
   (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
-  live and is scoped to one task) or by **project removal**, which is the one drain lane that passes
-  `removeRetainedData`. A Kanban shutdown runs the same drain without it: restarting Kanban never
+  live — or when the task's ownership record cannot be read, because then no generation can be
+  *shown* to own nothing — and is scoped to one task) or by **project removal**, which is the one
+  drain lane that passes `removeRetainedData`. A Kanban shutdown runs the same drain without it: restarting Kanban never
   discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
   removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
   volumes no later lane can attribute.

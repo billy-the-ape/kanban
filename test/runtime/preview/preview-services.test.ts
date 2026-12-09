@@ -202,6 +202,61 @@ describe("buildPreviewServiceCredentials", () => {
 		);
 		expect(previewServiceEnvPrefix(requirePlanned(renamed))).toBe("PRIMARY");
 	});
+
+	it("derives the image's init names from the image, not from the service id", () => {
+		// The prefix is the service id, so `id: "db"` owns `DB_*` — but the official postgres image
+		// initializes from `POSTGRES_*` and exits with "superuser password is not specified"
+		// without them, and the env guard refuses those names in a profile's env, so the runner is
+		// the only place they can come from. Deriving them from the image is what makes a postgres
+		// sidecar named anything but `postgres` actually start.
+		const [db] = planPreviewServices(
+			profileWith([
+				{
+					id: "db",
+					image: "postgres:16",
+					port: 5432,
+					credentials: { username: "app", database: "appdb", urlScheme: "postgresql" },
+				},
+			]),
+		);
+		const binding = buildPreviewServiceCredentials(requirePlanned(db), "pw-db", true);
+		expect(binding?.serviceEnv.DB_PASSWORD).toBe("pw-db");
+		expect(binding?.serviceEnv).toMatchObject({
+			POSTGRES_USER: "app",
+			POSTGRES_PASSWORD: "pw-db",
+			POSTGRES_DB: "appdb",
+		});
+		// The app still reads the prefix trio.
+		expect(binding?.appEnv.DB_PASSWORD).toBe("pw-db");
+
+		// mysql and mariadb need their root password the same way.
+		const [mysql] = planPreviewServices(
+			profileWith([
+				{ id: "main-db", image: "mysql:8", port: 3306, credentials: { username: "app", database: "appdb" } },
+			]),
+		);
+		const mysqlBinding = buildPreviewServiceCredentials(requirePlanned(mysql), "pw-my", true);
+		expect(mysqlBinding?.serviceEnv).toMatchObject({
+			MAIN_DB_PASSWORD: "pw-my",
+			MYSQL_ROOT_PASSWORD: "pw-my",
+			MYSQL_DATABASE: "appdb",
+			MYSQL_USER: "app",
+			MYSQL_PASSWORD: "pw-my",
+		});
+
+		// A family with no init variables gets exactly the prefix trio — nothing invented.
+		const [cache] = planPreviewServices(
+			profileWith([
+				{ id: "cache", image: "redis:7", port: 6379, credentials: { username: "default", database: "0" } },
+			]),
+		);
+		const cacheBinding = buildPreviewServiceCredentials(requirePlanned(cache), "pw-r", true);
+		expect(cacheBinding?.serviceEnv).toEqual({
+			CACHE_USER: "default",
+			CACHE_PASSWORD: "pw-r",
+			CACHE_DATABASE: "0",
+		});
+	});
 });
 
 describe("buildPreviewServiceEnvGuard", () => {

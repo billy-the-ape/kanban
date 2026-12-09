@@ -18,6 +18,7 @@ import {
 	buildPreviewLabels,
 	buildPreviewProbeUrl,
 	buildServiceCreateCommand,
+	buildVolumeInspectCommand,
 	PREVIEW_PROBE_SCRIPT,
 	parseIdNameStateLines,
 } from "../../../src/preview/preview-container-argv";
@@ -290,6 +291,54 @@ describe("preview container argv", () => {
 		expect(args[aliasIndex + 1]).toBe("db");
 	});
 
+	it("gives the service container the entrypoint capabilities a database image initializes with", () => {
+		// The official postgres, mysql/mariadb, redis and mongo entrypoints start as root, chown
+		// their data directory, and then drop privileges with gosu/setpriv. With `--cap-drop ALL`
+		// and nothing added back the container exits at start (`chown: ... Operation not permitted`),
+		// and the readiness probe only notices after the full readiness timeout. The minimal set is
+		// what those entrypoints need — nothing host-facing is added back.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: [],
+		});
+		const added: string[] = [];
+		for (let index = 0; index < args.length - 1; index += 1) {
+			if (args[index] === "--cap-add") {
+				added.push(args[index + 1]);
+			}
+		}
+		expect(added).toEqual(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]);
+		const dropIndex = args.indexOf("--cap-drop");
+		expect(args[dropIndex + 1]).toBe("ALL");
+		// Still no privilege escalation and no published port: the caps only cover the entrypoint's
+		// own chown-and-hand-over.
+		expect(args).toContain("no-new-privileges");
+		expect(args).not.toContain("--publish");
+		expect(args).not.toContain("--privileged");
+	});
+
+	it("proves a volume exists without a flag the engines do not have", () => {
+		// `--type` belongs to the top-level `inspect`, not `volume inspect`: both engines answer it
+		// with `unknown flag`, which would make the retained-volume create-then-explain impossible
+		// and fail the second launch of every task with retained data.
+		const { args } = buildVolumeInspectCommand("docker", "kanban-preview-retained-volume");
+		expect(args.slice(0, 2)).toEqual(["volume", "inspect"]);
+		expect(args).not.toContain("--type");
+		expect(args).toContain("-f");
+		expect(args.at(-1)).toBe("kanban-preview-retained-volume");
+	});
+
 	it("probes readiness from inside the private network, never from the host", () => {
 		const url = buildPreviewProbeUrl(5174, "/health/live");
 		expect(url).toBe("http://127.0.0.1:5174/health/live");
@@ -429,6 +478,36 @@ const NO_EVENTS = {
 	onExit: () => undefined,
 	signal: new AbortController().signal,
 };
+
+/** The provision/step events the service lanes take; a fresh signal per use keeps tests isolated. */
+function provisionEvents(): { onLog: () => undefined; signal: AbortSignal } {
+	return { onLog: () => undefined, signal: new AbortController().signal };
+}
+
+const fakeEnvFile: PreviewEnvFileWriter = async () => ({
+	path: "/tmp/kanban-preview-fake.env",
+	dispose: async () => undefined,
+});
+
+function previewServiceRequest(overrides: Partial<PreviewServiceRequest> = {}): PreviewServiceRequest {
+	return {
+		id: "db",
+		image: "postgres:16",
+		command: "postgres",
+		args: ["-c", "listen_addresses=*"],
+		port: 5432,
+		containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+		host: "db",
+		volumeName: null,
+		volumeMountPath: null,
+		retainedVolume: false,
+		env: { POSTGRES_PASSWORD: "generated-secret" },
+		readinessCommand: "pg_isready",
+		readinessArgs: ["-U", "postgres"],
+		readinessTimeoutMs: 30_000,
+		...overrides,
+	};
+}
 
 describe("preview container runner process handling", () => {
 	it("refuses to launch before an engine has been probed", async () => {
@@ -910,34 +989,53 @@ describe("preview container runner process handling", () => {
 		expect(outcome?.detail).toContain("token");
 		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
 	});
+
+	it("fails a service whose container exited at startup instead of waiting out the readiness timeout", async () => {
+		// A database image whose entrypoint dies at start (the capability story in the argv suite)
+		// fails every readiness probe with the same generic exec error. Without a state check the
+		// launch burns the full readiness timeout to report it; one `inspect` says why in one step.
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("svccontainer123");
+				}
+				if (args[0] === "exec") {
+					return fail("OCI runtime exec failed: container not running", 125);
+				}
+				if (args[0] === "inspect") {
+					return ok("exited|1|false|");
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+			writeEnvFile: fakeEnvFile,
+		});
+		await expect(
+			runner.provisionServices(
+				{
+					scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+					generationId: GENERATION_ID,
+					ownershipToken: OWNERSHIP_TOKEN,
+					networkName: createInput.networkName,
+					// Far beyond any test budget: if the loop waited this out instead of failing
+					// fast, the test would time out rather than assert the error.
+					services: [previewServiceRequest({ readinessTimeoutMs: 600_000 })],
+					limits: createInput.limits,
+				},
+				provisionEvents(),
+			),
+		).rejects.toThrow(/container exited with exit code 1/);
+		// Exactly one state read answered for the whole loop.
+		expect(stub.commands.filter((entry) => entry.startsWith("podman inspect")).length).toBe(1);
+	});
 });
 
 describe("preview container runner network ordering", () => {
-	const PROVISION_EVENTS = { onLog: () => undefined, signal: new AbortController().signal };
-
-	const fakeEnvFile: PreviewEnvFileWriter = async () => ({
-		path: "/tmp/kanban-preview-fake.env",
-		dispose: async () => undefined,
-	});
-
-	function previewServiceRequest(): PreviewServiceRequest {
-		return {
-			id: "db",
-			image: "postgres:16",
-			command: "postgres",
-			args: ["-c", "listen_addresses=*"],
-			port: 5432,
-			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
-			host: "db",
-			volumeName: null,
-			volumeMountPath: null,
-			retainedVolume: false,
-			env: { POSTGRES_PASSWORD: "generated-secret" },
-			readinessCommand: "pg_isready",
-			readinessArgs: ["-U", "postgres"],
-			readinessTimeoutMs: 30_000,
-		};
-	}
+	const PROVISION_EVENTS = provisionEvents();
 
 	// ER-05: service containers and setup runs attach to the generation network *before* the app
 	// container's `launch` runs, so the network must be ensured at those entry points too — and

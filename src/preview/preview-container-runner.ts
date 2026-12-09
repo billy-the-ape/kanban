@@ -1108,6 +1108,30 @@ export class PreviewContainerRunner implements PreviewRunner {
 					.split("\n")
 					.slice(-1)[0]
 					?.trim() ?? null;
+			// A service image whose entrypoint dies at startup (a command it cannot run, a data
+			// directory it cannot write) fails every probe with the same generic exec error, and
+			// without this check the launch burns the full readiness timeout to report a container
+			// that exited seconds ago. One state read says why — and an engine that cannot answer
+			// the state read is not evidence of anything, so the probe loop stays the authority.
+			const state = await this.runCommand({
+				...buildContainerInspectStateCommand(engine, containerId),
+				env: this.env,
+				timeoutMs: ENGINE_PROBE_TIMEOUT_MS,
+			});
+			if (state.error === null && state.exitCode === 0) {
+				const parsed = parseContainerStateLine(state.stdout);
+				if (parsed.status === "exited" || parsed.status === "dead") {
+					const detail = [
+						`The preview service ${service.id} container ${parsed.status}`,
+						parsed.exitCode !== null ? `with exit code ${parsed.exitCode}` : null,
+						parsed.oomKilled ? "after an OOM kill" : null,
+						parsed.engineError ? `(${parsed.engineError})` : null,
+					]
+						.filter((part): part is string => part !== null)
+						.join(" ");
+					throw new Error(`${detail}. Last probe answer: ${lastError ?? "unknown"}.`);
+				}
+			}
 			await this.waitForServiceProbe();
 		}
 		throw new Error(
