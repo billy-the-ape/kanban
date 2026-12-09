@@ -18,7 +18,7 @@
 // operator pinned one, a single trusted registry. Nothing credential-shaped is passed to an installer
 // or written into a snapshot: the installer is handed an empty user config instead of the developer's
 // `~/.npmrc`, so a private-registry token can neither leak into a shared cache nor into a launch log.
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { PREVIEW_DEPS_MAX_TREES_PER_TASK } from "../core/api-contract";
@@ -575,11 +575,19 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 		const otherInstallPaths = detected.units
 			.filter((candidate) => candidate.installPath !== unit.installPath)
 			.map((candidate) => candidate.installPath);
-		const existingOutputs = await discoverInstallUnitOutputs(
+		const discoveredOutputs = await discoverInstallUnitOutputs(
 			createFsCheckoutReader(options.worktreePath),
 			unit.installPath,
 			otherInstallPaths,
 		);
+		// A `node_modules` mirrored into the worktree as a symlink into the main checkout
+		// (syncIgnoredPathsIntoWorktree does this for ignored paths) is reported by the stat-based
+		// discovery, but it is not a real tree: the container mounts the worktree read-only and the
+		// link's host target does not exist inside it, so counting it as present would hand the dev
+		// server a dangling MODULE_NOT_FOUND while the pane reported a warm launch. Only a real
+		// directory inside the worktree counts as already-present; anything else falls through to the
+		// snapshot or install path, which mounts a real tree over the link.
+		const existingOutputs = await realInstallUnitOutputs(options.worktreePath, discoveredOutputs);
 		const context: UnitContext = {
 			root,
 			packageManager: unit.packageManager,
@@ -735,6 +743,27 @@ async function touchPreviewTree(dir: string, now: number): Promise<void> {
 
 function defaultOutputFor(root: string): string {
 	return root === "." ? "node_modules" : `${root}/node_modules`;
+}
+
+/**
+ * The discovered install-unit outputs that are real directories inside the worktree.
+ *
+ * `discoverInstallUnitOutputs` probes with `stat`, which follows symlinks, so a `node_modules`
+ * mirrored into the worktree as a symlink (the worktree layer links ignored paths into the main
+ * checkout) is reported as present. Inside the preview container the worktree is mounted
+ * read-only and an absolute link's host target does not exist, so such a link would dangle. `lstat`
+ * does not follow the link, so a symlink reports `isDirectory() === false` and is dropped here —
+ * leaving the snapshot or install path to mount a real tree over it.
+ */
+async function realInstallUnitOutputs(worktreePath: string, outputs: readonly string[]): Promise<string[]> {
+	const real: string[] = [];
+	for (const output of outputs) {
+		const info = await lstat(join(worktreePath, output)).catch(() => null);
+		if (info?.isDirectory()) {
+			real.push(output);
+		}
+	}
+	return real;
 }
 
 /** The explanation the plan asks for: a miss plus the reason nothing was installed. */

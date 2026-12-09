@@ -7,7 +7,7 @@
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -556,6 +556,28 @@ describe("preview dependency preparation", () => {
 		expect(locked.ok).toBe(true);
 		expect(locked.units[0]?.source).toBe("install");
 		expect(seenPlans[0]?.args[0]).toBe("ci");
+	});
+
+	it("does not treat a symlinked node_modules as an already-present install", async () => {
+		// syncIgnoredPathsIntoWorktree mirrors ignored paths into the task worktree as absolute
+		// symlinks into the main checkout. The stat-based discovery follows the link and reports a
+		// directory, but inside the read-only container mount the link's host target does not exist:
+		// counting it as present would dangle with MODULE_NOT_FOUND while the pane reported a warm
+		// launch. A real tree must be installed (or restored) and mounted over the link instead.
+		const checkoutNodeModules = join(harness.repoPath, "node_modules");
+		await mkdir(join(checkoutNodeModules, "left-pad"), { recursive: true });
+		await writeFile(join(checkoutNodeModules, "left-pad", "index.js"), "module.exports = 1;");
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await symlink(checkoutNodeModules, join(harness.worktreePath, "node_modules"));
+
+		const result = await preparePreviewDependencies(harness.options);
+		// The symlink is not a real tree, so the unit is not reported as already-present …
+		expect(result.units[0]?.source).not.toBe("already-present");
+		// … and a real tree is installed and mounted over the link, not the worktree's symlink.
+		expect(result.units[0]?.source).toBe("install");
+		const nodeModulesMount = result.mounts.find((mount) => mount.target.endsWith("/node_modules"));
+		expect(nodeModulesMount).toBeDefined();
+		expect(nodeModulesMount?.source).not.toContain(harness.worktreePath);
 	});
 
 	it("reports a root it cannot prepare rather than failing the launch", async () => {

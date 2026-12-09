@@ -1018,6 +1018,13 @@ layer's detection, fingerprinting, and snapshot store:
   Node major — and the **runner**: engine, runner id, and the profile's declared toolchains. A tree
   built for one ABI is never handed to a container built for another; a changed lockfile is a safe
   miss. A vanished cache entry is also a miss (the launch installs), never a failure.
+- **A symlinked `node_modules` is not an already-present install**: the worktree layer mirrors
+  ignored paths (like `node_modules`) into the task worktree as absolute symlinks into the main
+  checkout, and `stat`-based discovery follows a symlink, so such a link looks present — but inside
+  the read-only container mount the link's host target does not exist, so the dev server would get a
+  dangling MODULE_NOT_FOUND while the pane reported a warm launch. Only a real directory inside the
+  worktree counts as already-present; a symlinked output falls through to the snapshot or install
+  path, which mounts a real tree over the link.
 - **Task-owned writable storage**: a restored tree lives under the preview state dir
   (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
   belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
