@@ -314,7 +314,9 @@ worktree path, phase). Cleanup lanes:
 For the container runner, *released* means the engine objects are gone: each owned
 container is stopped **and removed** (a stopped container still pins its private network,
 which the engine then refuses to remove, and still shows in `podman ps`), and only then is
-the network removed. An engine error is never read as "already gone" — podman exits 125
+the network removed. Removal carries `--volumes` so the *anonymous* volumes an image's
+`VOLUME` directives created for the container do not outlive it; named volumes are untouched
+by the flag and stay the ownership lane's to release from the record. An engine error is never read as "already gone" — podman exits 125
 for any failure of the command itself, so only the engine's own not-found wording counts
 as proof, and everything else is `released: false`.
 
@@ -983,7 +985,10 @@ ER-04 profiles:
   directory and hand themselves over to their own uid (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
   `SETUID`); with everything dropped they exit at `chown: ... Operation not permitted`, and a
   readiness probe that never checks the container state would only notice after the full readiness
-  timeout — so a service whose container exits is reported as such, immediately.
+  timeout — so a service whose container exits is reported as such, immediately. An empty
+  `command` means "the image's own entrypoint", not "no arguments": declared `args` still reach
+  the container (everything after the image is positional, and the engines hand it to the
+  entrypoint, replacing its CMD) — they are never silently dropped.
 - **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
   shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
   every service ready → migrate → seed → app. A step that runs as its own container gets the same
@@ -1032,7 +1037,10 @@ layer's detection, fingerprinting, and snapshot store:
   half-written tree there — which the next launch's discovery would accept as already-present,
   serving a dev server that dies on missing modules with no self-healing. Every non-success path
   removes the output directories the attempt left (a *successful* install whose staging failed
-  keeps the worktree's tree: it is complete, and the next launch adopts it).
+  keeps the worktree's tree: it is complete, and the next launch adopts it). Discovery — before
+  the install, after it, and in the cleanup — excludes the other detected units' install paths: a
+  repo with a root unit *and* a nested unit has both `node_modules` trees in the same worktree,
+  and one unit's install, cleanup, or outputs must never claim or delete the other's.
 - **Publish after readiness**: a snapshot is published only once the environment is ready, so a
   launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
 - **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and

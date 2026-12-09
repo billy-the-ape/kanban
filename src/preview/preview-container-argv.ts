@@ -313,8 +313,13 @@ export function buildServiceCreateCommand(
 	}
 	args.push("--", enginePositional(input.image, "image"));
 	if (input.command.trim().length > 0) {
-		args.push(enginePositional(input.command, "command"), ...input.args);
+		args.push(enginePositional(input.command, "command"));
 	}
+	// An empty command means "the image's own entrypoint", not "no arguments": everything after
+	// the image is a positional (the `--` above terminates flag parsing), and the engines pass it
+	// to the entrypoint, replacing the image's CMD. A profile that declared args without a command
+	// asked for exactly that; dropping them silently would run the image's defaults instead.
+	args.push(...input.args);
 	return { command: engine, args };
 }
 
@@ -656,7 +661,11 @@ export function buildContainerStopCommand(
 }
 
 export function buildContainerRemoveCommand(engine: PreviewContainerEngine, containerId: string): PreviewEngineCommand {
-	return { command: engine, args: ["rm", "--force", containerId] };
+	// `--volumes` removes the *anonymous* volumes an image's VOLUME directives (or the engine)
+	// created for this container: without it they outlive the container and accumulate across
+	// launches of the same image. Named volumes are untouched by the flag and stay the ownership
+	// lane's to release from the record.
+	return { command: engine, args: ["rm", "--force", "--volumes", containerId] };
 }
 
 /** `|`-separated id/name/state, so a caller can read a listing without a parser. */

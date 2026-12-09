@@ -376,4 +376,34 @@ describe("removeProject retained service data", () => {
 		expect(entries.map((entry) => entry.workspaceId)).not.toContain("ws-removable");
 		await runner.dispose();
 	});
+
+	it("refuses removal when the preview ownership state could not be read", async () => {
+		// Ownership state that cannot be listed is not proof that nothing is retained: the drain
+		// skips the retained-data lane entirely in that state, so removing the project now would
+		// leave any volumes that exist unattributable. Same rule as the blocked removal.
+		const runner = new LoopbackFixturePreviewRunner();
+		registerPreviewRunnerForTests(runner);
+		writeIndexEntry("ws-unknown", "/repo/unknown");
+
+		// ENAMETOOLONG on the ownership directory listing is the deterministic "cannot be read"
+		// shape: the drain reports ownershipUnknown instead of "nothing owned".
+		const previousStateDir = process.env.KANBAN_PREVIEW_STATE_DIR;
+		process.env.KANBAN_PREVIEW_STATE_DIR = join(tmpdir(), "q".repeat(300));
+		try {
+			const api = createProjectsApi(createDefaultDeps(testCwd));
+			const result = await api.removeProject(null, { projectId: "ws-unknown" });
+			expect(result.ok).toBe(false);
+			expect(result.error ?? "").toMatch(/ownership/i);
+
+			const entries = await listWorkspaceIndexEntries();
+			expect(entries.map((entry) => entry.workspaceId)).toContain("ws-unknown");
+		} finally {
+			if (previousStateDir === undefined) {
+				delete process.env.KANBAN_PREVIEW_STATE_DIR;
+			} else {
+				process.env.KANBAN_PREVIEW_STATE_DIR = previousStateDir;
+			}
+		}
+		await runner.dispose();
+	});
 });

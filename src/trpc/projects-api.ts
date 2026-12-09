@@ -228,22 +228,29 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				}
 
 				// ER-05: project removal is the one lane allowed to discard retained service data —
-				// and if that data could not be *proven* removed, discarding it now would delete the
-				// index entry and leave named volumes no later lane can attribute. Keep the project
-				// (its previews were already stopped by the drain, which is not destructive) and let
-				// the operator retry once the engine can reach the volumes.
+				// and it may only do so when it can *prove* the data gone. Two shapes of "cannot
+				// prove": a blocked removal, and ownership state that could not be read at all (the
+				// drain then skips the retained-data lane entirely, and the drain-throw fallback
+				// reports the same unknown). In both, deleting the index entry now would leave named
+				// volumes no later lane can attribute. Keep the project (its previews were already
+				// stopped by the drain, which is not destructive) and let the operator retry once the
+				// state is readable or the engine can reach the volumes.
 				const retainedData = previewCleanup.retainedData;
-				if (retainedData?.blocked === true) {
-					const reason = retainedData.reason ?? "the retained service data could not be removed";
+				const refusalReason = previewCleanup.ownershipUnknown
+					? "the preview ownership state could not be read, so no retained data can be shown to be absent"
+					: retainedData?.blocked === true
+						? (retainedData.reason ?? "the retained service data could not be removed")
+						: null;
+				if (refusalReason !== null) {
 					deps.warn(
-						`[preview] Project ${body.projectId} was not removed: ${reason}. Removing it now would orphan the retained service data, so the project and its worktrees were kept.`,
+						`[preview] Project ${body.projectId} was not removed: ${refusalReason}. Removing it now would orphan the retained service data, so the project and its worktrees were kept.`,
 					);
 					return {
 						ok: false,
 						error:
-							`Could not remove project "${body.projectId}": ${reason}. ` +
+							`Could not remove project "${body.projectId}": ${refusalReason}. ` +
 							"The retained service data could not be proven removed, so the project and its worktrees were kept; " +
-							"fix the container engine's access to the volumes and try again.",
+							"resolve the preview state (or the container engine's access to the volumes) and try again.",
 					} satisfies RuntimeProjectRemoveResponse;
 				}
 

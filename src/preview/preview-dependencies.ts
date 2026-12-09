@@ -147,6 +147,13 @@ interface UnitContext {
 	outputs: string[];
 	/** Whether the unit actually has a lockfile: without one, frozen/ci installs cannot run. */
 	hasLockfile: boolean;
+	/**
+	 * The other detected units' install paths. Discovery must exclude them: a repo with a root
+	 * unit *and* a nested unit has both `node_modules` trees in the same worktree, and a root
+	 * unit's install, its cleanup, and its outputs must never claim (or delete) the nested
+	 * unit's tree.
+	 */
+	otherInstallPaths: string[];
 }
 
 interface TreeMeta {
@@ -537,6 +544,7 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 			// Derived, never assumed: `npm ci`/`--frozen-lockfile`/`--immutable` fail on a repo with
 			// a manifest but no lockfile, and the worktree layer installs there.
 			hasLockfile: unit.lockfiles.length > 0,
+			otherInstallPaths,
 		};
 
 		if (existingOutputs.length > 0) {
@@ -748,7 +756,9 @@ async function installForPreview(
 		const leftover = await discoverInstallUnitOutputs(
 			createFsCheckoutReader(options.worktreePath),
 			context.root,
-			[],
+			// Exclusions matter: a failed *root* install must never delete a nested unit's
+			// `node_modules` (the same rule the pre-install discovery follows).
+			context.otherInstallPaths,
 		).catch(() => [] as string[]);
 		const candidates = new Set(leftover);
 		candidates.add(defaultOutputFor(context.root));
@@ -810,7 +820,9 @@ async function installForPreview(
 	const installedOutputs = await discoverInstallUnitOutputs(
 		createFsCheckoutReader(options.worktreePath),
 		context.root,
-		[],
+		// This unit's outputs are what this install produced for *this* unit: a nested unit's
+		// tree belongs to that unit's own launch path, not to this root's report or mounts.
+		context.otherInstallPaths,
 	);
 	if (installedOutputs.length === 0) {
 		await removePartialInstall();

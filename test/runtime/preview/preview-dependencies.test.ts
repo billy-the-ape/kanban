@@ -348,6 +348,57 @@ describe("preview dependency preparation", () => {
 		expect(retry.units[0]?.source).toBe("install");
 	});
 
+	it("never lets a failed root install delete a nested unit's node_modules", async () => {
+		// A repo with a root unit *and* a nested unit has two node_modules trees in the same
+		// worktree. The root unit's install, its cleanup, and its outputs must never claim (or
+		// delete) the nested unit's tree — that tree belongs to the nested unit's own launch path.
+		harness.setUnits({
+			units: [
+				{
+					installPath: ".",
+					packageManager: "npm",
+					lockfiles: ["package-lock.json"],
+					inputs: [
+						{ path: "package.json", content: MANIFEST_BYTES },
+						{ path: "package-lock.json", content: "lock-v1" },
+					],
+				},
+				{
+					installPath: "web-ui",
+					packageManager: "npm",
+					lockfiles: ["web-ui/package-lock.json"],
+					inputs: [
+						{ path: "web-ui/package.json", content: MANIFEST_BYTES },
+						{ path: "web-ui/package-lock.json", content: "lock-v1" },
+					],
+				},
+			],
+			projectDirectories: [".", "web-ui"],
+		});
+		// The nested unit's tree is already in place (this launch's earlier unit, or the worktree
+		// dependency layer, put it there).
+		await mkdir(join(harness.worktreePath, "web-ui", "node_modules", "left-pad"), { recursive: true });
+		await writeFile(
+			join(harness.worktreePath, "web-ui", "node_modules", "left-pad", "index.js"),
+			"module.exports = 1;",
+		);
+		// The root unit's install fails mid-way, leaving a partial tree of its own.
+		harness.setInstaller(async (cwd) => {
+			await mkdir(join(cwd, "node_modules"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", "half-written"), "x");
+			return { ok: false, log: "npm ERR!" };
+		});
+
+		const result = await preparePreviewDependencies({
+			...harness.options,
+			dependencies: { roots: [".", "web-ui"], toolchains: ["node22"], prepare: "auto" },
+		});
+		expect(result.units.map((unit) => unit.source)).toEqual(["failed", "already-present"]);
+		// The root's partial tree is cleaned up; the nested unit's tree is untouched.
+		expect(existsSync(join(harness.worktreePath, "node_modules"))).toBe(false);
+		expect(existsSync(join(harness.worktreePath, "web-ui", "node_modules"))).toBe(true);
+	});
+
 	it("removes the partial tree a cancelled install leaves in the worktree", async () => {
 		const controller = new AbortController();
 		harness.setInstaller(async (cwd) => {

@@ -12,6 +12,7 @@ import {
 	buildContainerFollowLogsCommand,
 	buildContainerListByTokenCommand,
 	buildContainerProbeCommand,
+	buildContainerRemoveCommand,
 	buildEngineVersionCommand,
 	buildNetworkCreateCommand,
 	buildNetworkListCommand,
@@ -326,6 +327,40 @@ describe("preview container argv", () => {
 		expect(args).toContain("no-new-privileges");
 		expect(args).not.toContain("--publish");
 		expect(args).not.toContain("--privileged");
+	});
+
+	it("passes a service's declared args even when the command is the image's own", () => {
+		// An empty command means "the image's own entrypoint", not "no arguments": everything after
+		// the image is positional (the `--` terminates flag parsing), and the engines hand it to the
+		// entrypoint. Dropping declared args silently would run the image's defaults instead.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: ["-c", "listen_addresses=*"],
+		});
+		const separator = args.indexOf("--");
+		expect(separator).toBeGreaterThan(-1);
+		expect(args[separator + 1]).toBe("postgres:16");
+		expect(args[separator + 2]).toBe("-c");
+		expect(args[separator + 3]).toBe("listen_addresses=*");
+	});
+
+	it("removes a container together with its anonymous volumes", () => {
+		// Without `--volumes`, an image's VOLUME directives leave anonymous volumes that outlive
+		// the container and accumulate across launches of the same image. Named volumes are
+		// unaffected by the flag and stay the ownership lane's to release from the record.
+		expect(buildContainerRemoveCommand("docker", "abc123").args).toEqual(["rm", "--force", "--volumes", "abc123"]);
+		expect(buildContainerRemoveCommand("podman", "abc123").args).toEqual(["rm", "--force", "--volumes", "abc123"]);
 	});
 
 	it("proves a volume exists without a flag the engines do not have", () => {
@@ -910,7 +945,7 @@ describe("preview container runner process handling", () => {
 			},
 		]);
 		expect(outcome?.action).toBe("released");
-		expect(stub.commands.some((entry) => entry.includes(" rm --force c1"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes(" rm --force --volumes c1"))).toBe(true);
 		expect(stub.commands.some((entry) => entry.includes(" start "))).toBe(false);
 		expect(stub.commands.some((entry) => entry.includes(" run "))).toBe(false);
 	});
@@ -1487,7 +1522,7 @@ describe("launch cancellation and recorded engines", () => {
 		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
 		const [outcome] = await runner.reconcileOrphans([orphanRecord("docker")]);
 		expect(outcome?.action).toBe("released");
-		expect(stub.commands.some((entry) => entry.includes("docker rm --force c9"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes("docker rm --force --volumes c9"))).toBe(true);
 		// Narrowed to the recorded engine: no scan of the preferred one.
 		expect(stub.commands.some((entry) => entry.startsWith("podman ps"))).toBe(false);
 	});
