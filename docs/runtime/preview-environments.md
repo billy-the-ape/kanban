@@ -1059,7 +1059,10 @@ layer's detection, fingerprinting, and snapshot store:
   (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
   live — or when the task's ownership record cannot be read, because then no generation can be
   *shown* to own nothing — and is scoped to one task) or by **project removal**, which is the one
-  drain lane that passes `removeRetainedData`. A Kanban shutdown runs the same drain without it: restarting Kanban never
+  drain lane that passes `removeRetainedData`. The status reports the retained quota from the
+  in-memory runtime when one exists and derives it from the effective profile otherwise, so the
+  reset control stays reachable across a Kanban restart: a retained volume outlives both a Stop
+  and a restart, but no runtime exists in the new process. A Kanban shutdown runs the same drain without it: restarting Kanban never
   discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
   removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
   volumes no later lane can attribute.

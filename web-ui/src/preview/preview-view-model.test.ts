@@ -14,6 +14,8 @@ import {
 	PREVIEW_FRAME_SANDBOX,
 	previewFrameUrl,
 	previewMayBeStopped,
+	previewMayResetData,
+	previewResetDisabledReason,
 	previewStartDisabledReason,
 	previewStopLabel,
 	summarizePreviewOverride,
@@ -146,5 +148,31 @@ describe("per-task override labeling (ER-03)", () => {
 		expect(isPreviewOverrideEmpty(null)).toBe(true);
 		const partial = clearPreviewOverrideField({ command: "pnpm", entryPath: "/x" }, "command");
 		expect(partial).toEqual({ entryPath: "/x" });
+	});
+});
+
+describe("preview reset gating (ER-05)", () => {
+	it("keeps the reset control reachable when a stopped task reports a retained quota", () => {
+		// The post-restart shape: no runtime exists in this process, so the status says "absent",
+		// but the retained volume outlived the Stop and the restart, and the runtime derives the
+		// quota from the profile. The reset lane exists for exactly this case.
+		const stopped = makePreviewStatus({ state: "absent", retainedQuotaMb: 256 });
+		expect(previewMayResetData(stopped)).toBe(true);
+		expect(previewResetDisabledReason(stopped)).toBeNull();
+
+		const failed = makePreviewStatus({ state: "failed", retainedQuotaMb: 256 });
+		expect(previewMayResetData(failed)).toBe(true);
+	});
+
+	it("hides the reset control when nothing retained is declared, and says so", () => {
+		const absent = makePreviewStatus({ state: "absent", retainedQuotaMb: null });
+		expect(previewMayResetData(absent)).toBe(false);
+		expect(previewResetDisabledReason(absent)).toMatch(/no retained service data/i);
+	});
+
+	it("refuses the reset while a generation is live", () => {
+		const live = makePreviewStatus({ state: "ready", retainedQuotaMb: 256 });
+		expect(previewMayResetData(live)).toBe(false);
+		expect(previewResetDisabledReason(live)).toMatch(/stop the environment/i);
 	});
 });

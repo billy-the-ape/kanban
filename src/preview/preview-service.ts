@@ -403,7 +403,14 @@ export class TaskPreviewService {
 			progress: [...(runtime?.progress ?? [])],
 			dependencies: [...(runtime?.dependencies ?? [])],
 			services: [...(runtime?.services ?? [])],
-			retainedQuotaMb: runtime?.retainedQuotaMb ?? null,
+			// ER-05: a runtime exists only after a `start` in *this* process, but a retained volume
+			// outlives both a Stop and a Kanban restart. Without a profile-derived fallback, a
+			// stopped task whose retained data is still on the engine would report a null quota
+			// after a restart, and the Reset data control — which the reset lane exists for exactly
+			// that case — would be unreachable. Same derivation the launch path uses.
+			retainedQuotaMb:
+				runtime?.retainedQuotaMb ??
+				(context.profile !== null ? previewRetainedQuotaMb(planPreviewServices(context.profile)) : null),
 			// ER-02: the clean per-generation gateway origin once reserved, plus the
 			// reason a ready generation has none. Reads never reserve anything.
 			gatewayUrl: runtime?.gatewayUrl ?? null,

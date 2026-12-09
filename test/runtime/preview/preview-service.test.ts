@@ -1016,6 +1016,25 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		await harness.service.stop("t2");
 	});
 
+	it("reports the retained quota from the profile when no runtime exists", async () => {
+		// A runtime exists only after a `start` in *this* process, but a retained volume outlives
+		// both a Stop and a Kanban restart. Without the profile-derived fallback the status would
+		// report a null quota after a restart, and the Reset data control would be unreachable in
+		// exactly the case the reset lane exists for.
+		await harness.ensureWorktree("t1");
+
+		const status = await harness.service.getStatus("t1");
+		expect(status.state).toBe("absent");
+		// The ER-05 profile declares one retained service with a 256 MB quota.
+		expect(status.retainedQuotaMb).toBe(256);
+
+		// And the reset lane itself works with no runtime in memory: it removes only this task's
+		// retained data (none exists yet here, which is a proven removal, not a failure).
+		const reset = await harness.service.resetTaskData("t1");
+		expect(reset.ok).toBe(true);
+		expect(reset.taskId).toBe("t1");
+	});
+
 	it("refuses a data reset while the generation is live", async () => {
 		await harness.ensureWorktree("t1");
 		await harness.service.start("t1");
