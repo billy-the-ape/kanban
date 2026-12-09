@@ -536,6 +536,55 @@ describe("TaskPreviewService lifecycle", () => {
 		expect(harness.runner.launchCount).toBe(0);
 	});
 
+	it("resolves a service env secret reference at launch and redacts it from logs", async () => {
+		// A service's env is validated with the same rules as the app's, so a secret_ref there is a
+		// legitimate declaration — it must be resolved and handed to the sidecar, not silently
+		// dropped (the bug: only `kind === "plain"` entries reached the container).
+		const secret = "service-secret-token-value";
+		const resolver: PreviewSecretResolver = {
+			id: "test",
+			resolve: async (reference) => (reference === "cache/token" ? secret : null),
+		};
+		const service = new TaskPreviewService({
+			workspaceId: WORKSPACE_ID,
+			workspacePath: WORKSPACE_PATH,
+			getRunner: async () => harness.runner,
+			getProjectProfile: async () => ({
+				...getDefaultPreviewProfile(),
+				enabled: true,
+				command: "node",
+				image: "node:22-slim",
+				services: [
+					{
+						id: "cache",
+						image: "redis:7",
+						port: 6379,
+						readiness: { command: "redis-cli", args: ["ping"] },
+						env: [{ kind: "secret_ref", name: "CACHE_TOKEN", secretRef: "cache/token" }],
+					},
+				],
+			}),
+			getTaskOverride: async () => null,
+			getSecretResolver: () => resolver,
+			readBoard: async () => boardWith("t1", "in_progress"),
+			inspectWorktree: async () => ({ path: await harness.ensureWorktree("t1"), exists: true, prepared: true }),
+			probeIntervalMs: 5,
+		});
+		const started = await service.start("t1");
+		expect(started.ok).toBe(true);
+		// The sidecar is provisioned with the resolved value, not silently missing it.
+		const provisioned = harness.runner.provisionedServices;
+		expect(provisioned).toHaveLength(1);
+		expect(provisioned[0]?.env.CACHE_TOKEN).toBe(secret);
+		// The resolved secret joins this launch's redaction set: a sidecar log that prints its env
+		// cannot leak it into a status read.
+		harness.runner.emitLog(started.generationId ?? "", `cache booting with CACHE_TOKEN=${secret}`);
+		const logs = service.getRecentLogs("t1");
+		expect(logs.lines.join("\n")).toContain("[redacted]");
+		expect(logs.lines.join("\n")).not.toContain(secret);
+		await service.stop("t1");
+	});
+
 	it("a cleanup that cannot prove its release is a blocker, not a silent success", async () => {
 		await harness.service.start("t1");
 		harness.releaseBlocked();

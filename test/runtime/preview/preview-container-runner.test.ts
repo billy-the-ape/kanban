@@ -1552,3 +1552,75 @@ describe("launch cancellation and recorded engines", () => {
 		expect(stub.commands.some((entry) => entry.startsWith("docker ps"))).toBe(true);
 	});
 });
+
+describe("preview container runner retained-data engine scan", () => {
+	// ER-05: retained volumes record no engine, so the cleanup must ask every engine the host could
+	// provide — and treat an installed-but-unaskable engine as unproven absence, while an engine
+	// that is not installed cannot hold data and must not block a single-engine or engine-less host.
+	it("finds a retained volume under an engine that is not the preferred one", async () => {
+		const stub = engineAwareStub((engine, args) => {
+			if (args[0] === "version") {
+				return ok(`${engine} 5.0`);
+			}
+			if (args[0] === "volume" && args[1] === "ls") {
+				// The volume lives under docker; `auto` resolves podman as the preferred engine.
+				return engine === "docker" ? ok("kanban-preview-vol-ws-alpha-t1-db") : ok("");
+			}
+			return ok("");
+		});
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+
+		const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+		expect(result.blocked).toBe(false);
+		expect(result.removed).toBe(1);
+		// The scan reached docker (where the volume actually is), not just the preferred podman.
+		expect(stub.commands.some((entry) => entry.startsWith("docker volume ls"))).toBe(true);
+		expect(
+			stub.commands.some((entry) => entry.startsWith("docker volume remove kanban-preview-vol-ws-alpha-t1-db")),
+		).toBe(true);
+	});
+
+	it("blocks when an installed engine cannot be asked, rather than claim nothing retained", async () => {
+		const binDir = await mkdtemp(join(tmpdir(), "kanban-preview-retained-bin-"));
+		await writeFile(join(binDir, "docker"), "#!/bin/sh\nexit 1\n", "utf8");
+		await chmod(join(binDir, "docker"), 0o755);
+		const previousPath = process.env.PATH;
+		process.env.PATH = binDir;
+		try {
+			const stub = engineAwareStub((engine, args) => {
+				if (args[0] === "version") {
+					return engine === "docker" ? fail("docker: cannot connect to the Docker daemon", 1) : ok("podman 5.0");
+				}
+				return ok("");
+			});
+			const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+			const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+			// podman answered with nothing, but docker is installed and could not be asked, so its
+			// retained volumes are not proven absent and the cleanup must not report success.
+			expect(result.blocked).toBe(true);
+			expect(result.reason ?? "").toContain("docker");
+		} finally {
+			process.env.PATH = previousPath;
+			await rm(binDir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not block when the engine that cannot be asked is not installed at all", async () => {
+		// A host with no container engine has nothing that could hold retained data. Blocking here
+		// would make project removal impossible on every engine-less host.
+		const binDir = await mkdtemp(join(tmpdir(), "kanban-preview-retained-empty-bin-"));
+		const previousPath = process.env.PATH;
+		process.env.PATH = binDir;
+		try {
+			const stub = engineAwareStub(() => fail("command not found", 127));
+			const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+			const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+			expect(result.blocked).toBe(false);
+			expect(result.removed).toBe(0);
+		} finally {
+			process.env.PATH = previousPath;
+			await rm(binDir, { recursive: true, force: true });
+		}
+	});
+});

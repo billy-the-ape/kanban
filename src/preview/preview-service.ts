@@ -24,6 +24,7 @@ import {
 	type RuntimePreviewActionResponse,
 	type RuntimePreviewDependencyStatus,
 	type RuntimePreviewEffectiveProfile,
+	type RuntimePreviewEnvEntry,
 	type RuntimePreviewFailure,
 	type RuntimePreviewIssue,
 	type RuntimePreviewLogsResponse,
@@ -596,6 +597,14 @@ export class TaskPreviewService {
 	async removeWorkspaceRetainedData(): Promise<RuntimePreviewResetDataResponse | null> {
 		const runner = await this.deps.getRunner();
 		if (!runner?.removeRetainedServiceData) {
+			// A null runner means the preview feature is off (it is opt-in via
+			// KANBAN_PREVIEW_ENABLED) or this host has no usable engine — so nothing Kanban started
+			// is holding retained data *here*, and this returns before the seed removal below, so the
+			// seed is untouched. Returning null and letting project removal proceed is deliberate:
+			// blocking on a null runner would refuse removal on every host that never opted into
+			// previews, which is far worse than the rare host that disabled the feature *after*
+			// creating a retained volume. Where absence is actually proven is
+			// `removeRetainedServiceData`'s engine scan, which only runs when a runner exists.
 			return null;
 		}
 		const result = await runner.removeRetainedServiceData({ workspaceId: this.deps.workspaceId });
@@ -1249,6 +1258,10 @@ export class TaskPreviewService {
 		const requests: PreviewServiceRequest[] = [];
 		const volumes: PreviewVolumeRef[] = [];
 		const bindings: PreviewServiceCredentialBinding[] = [];
+		// Service env secret references are resolved here (the app env resolves its own in
+		// applyLaunchEnv), and the resolved values join this launch's redaction set so a sidecar
+		// that prints its env cannot leak them into a status read or a log line.
+		const serviceSecretValues: string[] = [];
 		let primary = true;
 		for (const service of services) {
 			const retained = service.data?.mode === "retained";
@@ -1279,6 +1292,8 @@ export class TaskPreviewService {
 			if (service.data && naming.volumeName.length > 0) {
 				volumes.push({ name: naming.volumeName, retained });
 			}
+			const resolvedServiceEnv = await this.resolveServiceEnv(service.env ?? [], service.id);
+			serviceSecretValues.push(...resolvedServiceEnv.secretValues);
 			requests.push({
 				id: service.id,
 				image: service.image,
@@ -1291,9 +1306,7 @@ export class TaskPreviewService {
 				volumeMountPath: service.data ? service.data.mountPath : null,
 				retainedVolume: retained,
 				env: {
-					...(service.env ?? [])
-						.filter((entry) => entry.kind === "plain")
-						.reduce<Record<string, string>>((acc, entry) => ({ ...acc, [entry.name]: entry.value }), {}),
+					...resolvedServiceEnv.env,
 					...(binding?.serviceEnv ?? {}),
 				},
 				readinessCommand: service.readiness.command,
@@ -1301,7 +1314,51 @@ export class TaskPreviewService {
 				readinessTimeoutMs: service.readiness.timeoutMs,
 			});
 		}
+		this.addSecretValues(runtime.taskId, serviceSecretValues);
 		return { requests, volumes, bindings };
+	}
+
+	/**
+	 * Resolve one service's declared env entries the same way the app's profile env is resolved:
+	 * plain values pass through, secret references go through the resolver, and a reference that
+	 * cannot be resolved fails the launch ("secret") rather than starting a sidecar that is silently
+	 * missing a variable. The returned `secretValues` are the resolved secret references only — those
+	 * join the redaction set; plain values are not secrets and are not redacted.
+	 */
+	private async resolveServiceEnv(
+		entries: readonly RuntimePreviewEnvEntry[],
+		serviceId: string,
+	): Promise<{ env: Record<string, string>; secretValues: string[] }> {
+		const resolver = this.deps.getSecretResolver();
+		const env: Record<string, string> = {};
+		const secretValues: string[] = [];
+		const problems: string[] = [];
+		for (const entry of entries) {
+			if (entry.kind === "plain") {
+				env[entry.name] = entry.value ?? "";
+				continue;
+			}
+			const reference = entry.secretRef ?? "";
+			if (!resolver) {
+				problems.push(
+					`service "${serviceId}" env "${entry.name}" needs the secret reference ${reference} but no resolver is configured.`,
+				);
+				continue;
+			}
+			const value = await resolver.resolve(reference);
+			if (value === null) {
+				problems.push(
+					`service "${serviceId}" env "${entry.name}" could not resolve the secret reference ${reference}.`,
+				);
+				continue;
+			}
+			env[entry.name] = value;
+			secretValues.push(value);
+		}
+		if (problems.length > 0) {
+			throw new PreviewLaunchError("secret", problems.join(" "));
+		}
+		return { env, secretValues };
 	}
 
 	/**

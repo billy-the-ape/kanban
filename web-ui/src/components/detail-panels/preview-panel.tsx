@@ -625,7 +625,12 @@ export function PreviewPanel({
 								data-preview-progress
 							>
 								{progressLines.map((entry) => (
-									<li key={`${entry.at}-${entry.stage}`}>{entry.message}</li>
+									// `at`+`stage` alone collide: dependency preparation appends one
+									// `dependencies_preparing` entry per root in a synchronous loop, so a
+									// multi-root profile shares a timestamp and stage across rows. The
+									// message is stable across polls (the list is a sliding window), so it
+									// keeps keys unique without the remount churn an index key would cause.
+									<li key={`${entry.at}-${entry.stage}-${entry.message}`}>{entry.message}</li>
 								))}
 							</ol>
 						) : null}

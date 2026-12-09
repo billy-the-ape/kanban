@@ -243,7 +243,10 @@ appear in a response, in argv, or in stored logs (`[redacted]`). Browser-exposed
 inside the bundle: `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `SVELTE_PUBLIC_`,
 `NUXT_PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `PUBLIC_`, `PREACT_APP_`, `ANGULAR_ENV`. A profile with a
 `secret_ref` and no configured resolver is refused at **save** time and again at
-launch, never silently launched without it.
+launch, never silently launched without it. A declared **service's** `env` is resolved the same
+way: its `secret_ref` entries are resolved at launch and handed to the sidecar through the same
+private env file, and the resolved values join the same redaction set — a service is never
+silently started without a variable its profile declared.
 
 The launch environment is built by the runner and applied last, so an operator entry
 cannot spoof it: `PATH`, `HOME`, `PWD`, `PORT` (the internal port), `HOST=0.0.0.0`,
@@ -1088,7 +1091,12 @@ layer's detection, fingerprinting, and snapshot store:
   and a restart, but no runtime exists in the new process. A Kanban shutdown runs the same drain without it: restarting Kanban never
   discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
   removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
-  volumes no later lane can attribute.
+  volumes no later lane can attribute. The scan that proves it asks **every engine the host could
+  provide** — a retained volume records no engine, so narrowing to the one this process prefers
+  could miss a volume under the other — and treats an engine that is installed but cannot be driven
+  as unproven absence. An engine that is not installed cannot hold data, so it never blocks a
+  single-engine host or an engine-less one (preview is opt-in, and a null runner is the default,
+  not a blocker).
 - The status response carries the launch report the acceptance asks for: progress entries
   (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
   cache key, duration), per-service states, and the retained quota.

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makePreviewEffective, makePreviewStatus } from "@/preview/preview-test-fixtures";
 import {
 	clearPreviewOverrideField,
+	describePreviewDependencySource,
 	describePreviewEnvEntry,
 	describePreviewHost,
 	describePreviewStage,
@@ -12,6 +13,7 @@ import {
 	isTransientPreviewState,
 	PREVIEW_FRAME_ALLOW,
 	PREVIEW_FRAME_SANDBOX,
+	previewDependencyLines,
 	previewFrameUrl,
 	previewMayBeStopped,
 	previewMayResetData,
@@ -174,5 +176,32 @@ describe("preview reset gating (ER-05)", () => {
 		const live = makePreviewStatus({ state: "ready", retainedQuotaMb: 256 });
 		expect(previewMayResetData(live)).toBe(false);
 		expect(previewResetDisabledReason(live)).toMatch(/stop the environment/i);
+	});
+});
+
+describe("preview dependency lines (ER-05)", () => {
+	it("names the source for every unit, even when the runtime reports no detail", () => {
+		// `already-present` units always carry a null detail, so a label gated on the detail would
+		// render those rows as the bare root name — indistinguishable from "not prepared" — instead
+		// of saying what the runtime actually reported.
+		const status = makePreviewStatus({
+			dependencies: [
+				{ root: ".", source: "cache", detail: "restored in 0.9s", cacheKey: "k1" },
+				{ root: "web-ui", source: "already-present", detail: null, cacheKey: "k2" },
+				{ root: "packages", source: "install", detail: "cold install", cacheKey: "k3" },
+			],
+		});
+		expect(previewDependencyLines(status)).toEqual([
+			". — restored from the cache (restored in 0.9s)",
+			"web-ui — already installed in the worktree",
+			"packages — installed (cold install)",
+		]);
+	});
+
+	it("labels each dependency source in the operator's terms", () => {
+		expect(describePreviewDependencySource("cache")).toBe("restored from the cache");
+		expect(describePreviewDependencySource("already-present")).toBe("already installed in the worktree");
+		expect(describePreviewDependencySource("skipped")).toBe("skipped");
+		expect(describePreviewDependencySource("unprepared")).toBe("not prepared");
 	});
 });

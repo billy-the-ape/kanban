@@ -402,11 +402,14 @@ export function describePreviewDependencySource(source: RuntimePreviewDependency
 	return DEPENDENCY_SOURCE_LABELS[source];
 }
 
-/** One line per prepared root: `web-ui — restored from the cache (0.9s)`. */
+/** One line per prepared root: `web-ui — restored from the cache (0.9s)`, or `web-ui — already installed in the worktree` when the runtime reports no detail. */
 export function previewDependencyLines(status: RuntimePreviewStatusResponse | null): string[] {
 	return (status?.dependencies ?? []).map((unit) => {
-		const detail = unit.detail ? ` — ${describePreviewDependencySource(unit.source)} (${unit.detail})` : "";
-		return `${unit.root}${detail}`;
+		// The source label is unconditional: `already-present` units always carry a null detail, so
+		// gating the label on it would render those rows as the bare root name — indistinguishable
+		// from "not prepared" — instead of saying what the runtime actually reported.
+		const detail = unit.detail ? ` (${unit.detail})` : "";
+		return `${unit.root} — ${describePreviewDependencySource(unit.source)}${detail}`;
 	});
 }
 

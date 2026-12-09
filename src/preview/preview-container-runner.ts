@@ -27,6 +27,7 @@ import { constants, type FileHandle, mkdir, open, readdir, rm, stat } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { findExecutableOnPath } from "../workspace/dependencies/install-plan";
 import {
 	buildContainerCreateCommand,
 	buildContainerExecCommand,
@@ -494,6 +495,7 @@ export class PreviewContainerRunner implements PreviewRunner {
 	 * has not been proven absent.
 	 */
 	private async enginesForOrphanScan(recorded: string | null | undefined): Promise<{
+		candidates: PreviewContainerEngine[];
 		usable: PreviewContainerEngine[];
 		unusable: string[];
 	}> {
@@ -513,7 +515,18 @@ export class PreviewContainerRunner implements PreviewRunner {
 				unusable.push(`${candidate}: ${availability.reason ?? "unavailable"}`);
 			}
 		}
-		return { usable, unusable };
+		return { candidates, usable, unusable };
+	}
+
+	/**
+	 * Whether an engine that could not be driven is at least installed on this host. An engine whose
+	 * binary is absent can never hold (or be asked about) retained data, so it must not block a
+	 * cleanup; an installed engine that cannot be driven might be holding the data, and only it makes
+	 * absence unproven. The binary check is deliberately separate from the probe: `docker version`
+	 * answers even with the daemon down, so "unusable" alone cannot tell the two apart.
+	 */
+	private async engineIsInstalled(engine: PreviewContainerEngine): Promise<boolean> {
+		return (await findExecutableOnPath(engine, process.env)) !== null;
 	}
 
 	private get env(): Record<string, string> {
@@ -1225,16 +1238,11 @@ export class PreviewContainerRunner implements PreviewRunner {
 		workspaceId: string;
 		taskId?: string;
 	}): Promise<PreviewRetainedDataResult> {
-		// Which engine holds the data is not recorded per volume, so every engine this host offers is
-		// asked; one that cannot be driven is reported as blocked rather than as "nothing retained".
-		const engines = await this.enginesForOrphanScan(this.resolvedEngine);
-		if (engines.usable.length === 0) {
-			return {
-				removed: 0,
-				blocked: true,
-				reason: engines.unusable.join("; ") || "no container engine is usable on this host",
-			};
-		}
+		// Which engine holds the data is not recorded per volume, so the scan must not narrow to the
+		// engine this process happens to prefer: the volume may live under either. Every engine the
+		// host could provide is asked, and an installed one that cannot be driven is reported as
+		// blocked rather than as "nothing retained", because its volumes are not proven absent.
+		const engines = await this.enginesForOrphanScan(null);
 		let removed = 0;
 		for (const engine of engines.usable) {
 			const listed = await this.runCommand({
@@ -1263,6 +1271,26 @@ export class PreviewContainerRunner implements PreviewRunner {
 				}
 				removed += 1;
 			}
+		}
+		// Absence is only proven where a scan ran. An installed engine that could not be asked may
+		// well hold this workspace's retained volumes; an engine that is not installed cannot, so it
+		// does not block — a docker-only host must not be blocked by podman's absence, and a host
+		// with no engine at all has nothing that could hold data.
+		const unasked: string[] = [];
+		for (const candidate of engines.candidates) {
+			if (engines.usable.includes(candidate)) {
+				continue;
+			}
+			if (await this.engineIsInstalled(candidate)) {
+				unasked.push(candidate);
+			}
+		}
+		if (unasked.length > 0) {
+			return {
+				removed,
+				blocked: true,
+				reason: `${unasked.join(", ")} could not be asked, so any retained preview volumes they hold are not proven absent.`,
+			};
 		}
 		return { removed, blocked: false, reason: null };
 	}

@@ -245,6 +245,33 @@ describe("PreviewPanel: opening the pane is inert (ER-03 acceptance)", () => {
 		await flush();
 		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
 	});
+
+	it("renders one progress row per entry when they share a timestamp and stage", async () => {
+		// Dependency preparation appends one `dependencies_preparing` entry per root in a
+		// synchronous loop, so a multi-root profile shares a timestamp and stage across rows. Each
+		// row needs a distinct key (the message is part of it) or React can drop or duplicate them
+		// as the sliding window shifts on each poll.
+		setReads(
+			statusResponse({
+				state: "starting",
+				progress: [
+					{ stage: "dependencies_preparing", message: ".: cache — restored (12ms)", at: 1000 },
+					{ stage: "dependencies_preparing", message: "web-ui: cache — restored (9ms)", at: 1000 },
+				],
+			}),
+		);
+		await renderPanel();
+		// The timeline lives in the launch report, a collapsed section: open it to reach the rows.
+		const section = container.querySelector('[data-preview-section="launch-report"]');
+		expect(section).not.toBeNull();
+		click(section?.querySelector("button") ?? null);
+		await flush();
+		const progress = byAttr("data-preview-progress");
+		expect(progress).not.toBeNull();
+		expect(progress?.querySelectorAll("li")).toHaveLength(2);
+		expect(progress?.textContent).toContain(".: cache");
+		expect(progress?.textContent).toContain("web-ui: cache");
+	});
 });
 
 describe("PreviewPanel: explicit lifecycle (ER-03 acceptance)", () => {
