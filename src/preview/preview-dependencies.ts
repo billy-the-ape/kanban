@@ -18,7 +18,7 @@
 // operator pinned one, a single trusted registry. Nothing credential-shaped is passed to an installer
 // or written into a snapshot: the installer is handed an empty user config instead of the developer's
 // `~/.npmrc`, so a private-registry token can neither leak into a shared cache nor into a launch log.
-import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { PREVIEW_DEPS_MAX_TREES_PER_TASK } from "../core/api-contract";
@@ -726,13 +726,10 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 			continue;
 		}
 
-		// The install runs in place in the worktree. A `node_modules` mirrored as a symlink into the
-		// main checkout (kept out of "already-present" above) must be unlinked first: pnpm, yarn,
-		// bun and `npm install --no-package-lock` follow the link and would rewrite the user's main
-		// checkout to match the task's lockfile — only `npm ci` removes it first. Unlinking the link
-		// leaves its target untouched, and the install then creates a real tree in the worktree.
-		await unlinkSymlinkedOutputs(options.worktreePath, discoveredOutputs);
-		const outcome = await installForPreview(options, context, taskTreeDir, unitStartedAt, now);
+		// The symlink unlinking (a `node_modules` mirrored into the worktree as a symlink into the
+		// main checkout) happens inside installForPreview, after the package manager is known to
+		// exist, so a skipped install leaves the link alone and a failed one restores it.
+		const outcome = await installForPreview(options, context, discoveredOutputs, taskTreeDir, unitStartedAt, now);
 		units.push(outcome.report);
 		mounts.push(...outcome.mounts);
 		installed = installed || outcome.report.source === "install";
@@ -798,18 +795,48 @@ async function realInstallUnitOutputs(worktreePath: string, outputs: readonly st
 	return real;
 }
 
+/** A symlink removed before an in-place install, remembered so a skipped/failed install can put it back. */
+interface RemovedOutputSymlink {
+	output: string;
+	target: string;
+}
+
 /**
  * Unlink every discovered output that is a symlink, so an in-place install creates a real tree in
  * the worktree instead of writing through the link into the user's main checkout. Removing a
- * symlink removes the link itself, never its target.
+ * symlink removes the link itself, never its target. The removed links (and their targets) are
+ * returned so an install that never produces a real tree can restore them.
  */
-async function unlinkSymlinkedOutputs(worktreePath: string, outputs: readonly string[]): Promise<void> {
+async function unlinkSymlinkedOutputs(
+	worktreePath: string,
+	outputs: readonly string[],
+): Promise<RemovedOutputSymlink[]> {
+	const removed: RemovedOutputSymlink[] = [];
 	for (const output of outputs) {
 		const path = join(worktreePath, output);
 		const info = await lstat(path).catch(() => null);
 		if (info?.isSymbolicLink()) {
+			const target = await readlink(path).catch(() => null);
 			await rm(path, { force: true }).catch(() => undefined);
+			if (target !== null) {
+				removed.push({ output, target });
+			}
 		}
+	}
+	return removed;
+}
+
+/**
+ * Put back the symlinks an install removed but never replaced with a real tree. The worktree's
+ * `node_modules` may be a symlink into the main checkout that the task's agent (typecheck, tests)
+ * relies on; an install that is skipped, cancelled or failed must not leave the worktree without it.
+ */
+async function restoreSymlinkedOutputs(
+	worktreePath: string,
+	removed: ReadonlyArray<RemovedOutputSymlink>,
+): Promise<void> {
+	for (const { output, target } of removed) {
+		await symlink(target, join(worktreePath, output)).catch(() => undefined);
 	}
 }
 
@@ -835,6 +862,7 @@ interface InstallOutcome {
 async function installForPreview(
 	options: PreparePreviewDependenciesOptions,
 	context: UnitContext,
+	discoveredOutputs: readonly string[],
 	taskTreeDir: string,
 	startedAt: number,
 	now: () => number,
@@ -893,6 +921,16 @@ async function installForPreview(
 	if ((await resolveExecutable(base.command)) === null) {
 		return skippedWith(`${base.command} is not on this host's PATH, so dependencies could not be prepared.`);
 	}
+	// The install is about to run in place, so a `node_modules` mirrored as a symlink into the main
+	// checkout is unlinked first: pnpm, yarn, bun and `npm install --no-package-lock` follow the link
+	// and would rewrite the user's main checkout (only `npm ci` removes it first). The link is
+	// removed *here*, after the package manager is known to exist, so a skipped install leaves it
+	// alone; if the install then fails or is cancelled, the link is put back so the task's agent
+	// (typecheck, tests) still has its dependencies.
+	const removedLinks = await unlinkSymlinkedOutputs(options.worktreePath, discoveredOutputs);
+	const restoreLinks = async (): Promise<void> => {
+		await restoreSymlinkedOutputs(options.worktreePath, removedLinks);
+	};
 	// The install runs against the real manifest in the worktree, because that is the only place the
 	// package manager may resolve it from; the task-owned copy is a transfer of the result, and the
 	// snapshot is a copy of that (never an inode share of the agent's tree).
@@ -925,11 +963,13 @@ async function installForPreview(
 		});
 	} catch (error) {
 		await removePartialInstall();
+		await restoreLinks();
 		return failedWith(`Install failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (options.signal?.aborted === true) {
 		// A cancelled launch must not publish a tree, and must not report a failure it did not cause.
 		await removePartialInstall();
+		await restoreLinks();
 		return skippedWith("The launch was cancelled while dependencies were being installed.");
 	}
 	if (!install.ok) {
@@ -938,6 +978,7 @@ async function installForPreview(
 				? install.output.trim().split("\n").slice(-3).join(" ")
 				: (install.error ?? "unknown error");
 		await removePartialInstall();
+		await restoreLinks();
 		return failedWith(`Install failed: ${detail}`);
 	}
 	const installedOutputs = await discoverInstallUnitOutputs(
@@ -949,6 +990,7 @@ async function installForPreview(
 	);
 	if (installedOutputs.length === 0) {
 		await removePartialInstall();
+		await restoreLinks();
 		return failedWith("Install produced no node_modules directory.");
 	}
 	try {

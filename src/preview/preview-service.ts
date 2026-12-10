@@ -580,7 +580,7 @@ export class TaskPreviewService {
 			// A reset also drops the trees this task prepared for itself: they are its own copy of a
 			// dependency snapshot, and the shared cache keeps its entries for every other task. A
 			// prune would only trim to the cap and keep the two newest, so the whole task tree goes.
-			await removePreviewDependencyTaskTree(this.deps.workspaceId, taskId).catch(() => undefined);
+			await removePreviewDependencyTaskTree(this.deps.workspaceId, taskId);
 			return {
 				ok: !result.blocked,
 				taskId,

@@ -7,7 +7,7 @@
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -604,6 +604,60 @@ describe("preview dependency preparation", () => {
 		const target = await readdir(checkoutNodeModules);
 		expect(target).toContain("user-package");
 		expect(target).not.toContain("left-pad");
+	});
+
+	it("leaves a symlinked node_modules alone when the install is skipped", async () => {
+		// The unlink now happens inside the install, after the package manager is known to exist: a
+		// skipped install (package manager not on PATH) never reaches it, so the worktree keeps the
+		// symlinked node_modules its agent's typecheck and tests still use.
+		const checkoutNodeModules = join(harness.repoPath, "node_modules");
+		await mkdir(checkoutNodeModules, { recursive: true });
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await symlink(checkoutNodeModules, join(harness.worktreePath, "node_modules"));
+
+		const result = await preparePreviewDependencies({ ...harness.options, resolveExecutable: async () => null });
+		expect(result.units[0]?.source).toBe("skipped");
+		expect((await lstat(join(harness.worktreePath, "node_modules"))).isSymbolicLink()).toBe(true);
+	});
+
+	it("restores a symlinked node_modules when the install fails", async () => {
+		// The install unlinks the symlink to build a real tree, but a failed install must put the
+		// symlink back: the task's agent still uses it, and a failed preview must not leave the
+		// worktree without its dependencies.
+		const checkoutNodeModules = join(harness.repoPath, "node_modules");
+		await mkdir(join(checkoutNodeModules, "user-package"), { recursive: true });
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await symlink(checkoutNodeModules, join(harness.worktreePath, "node_modules"));
+		harness.setInstaller(async (cwd) => {
+			await mkdir(join(cwd, "node_modules", "left-pad"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", "left-pad", "index.js"), "module.exports = 1;");
+			return { ok: false, log: "npm ERR!" };
+		});
+
+		const result = await preparePreviewDependencies(harness.options);
+		expect(result.units[0]?.source).toBe("failed");
+		// The partial tree is gone and the symlink is back, pointing at the untouched checkout.
+		const link = join(harness.worktreePath, "node_modules");
+		expect((await lstat(link)).isSymbolicLink()).toBe(true);
+		expect(await readlink(link)).toBe(checkoutNodeModules);
+		expect(existsSync(join(checkoutNodeModules, "user-package"))).toBe(true);
+		expect(existsSync(join(checkoutNodeModules, "left-pad"))).toBe(false);
+	});
+
+	it("restores a symlinked node_modules when the install is cancelled", async () => {
+		const controller = new AbortController();
+		const checkoutNodeModules = join(harness.repoPath, "node_modules");
+		await mkdir(checkoutNodeModules, { recursive: true });
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await symlink(checkoutNodeModules, join(harness.worktreePath, "node_modules"));
+		harness.setInstaller(async () => {
+			controller.abort();
+			return { ok: false, log: "" };
+		});
+
+		const result = await preparePreviewDependencies({ ...harness.options, signal: controller.signal });
+		expect(result.units[0]?.source).toBe("skipped");
+		expect((await lstat(join(harness.worktreePath, "node_modules"))).isSymbolicLink()).toBe(true);
 	});
 
 	it("removePreviewDependencyTaskTree drops the whole task tree directory, not just to the cap", async () => {

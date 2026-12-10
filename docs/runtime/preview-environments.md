@@ -1026,7 +1026,12 @@ layer's detection, fingerprinting, and snapshot store:
   the read-only container mount the link's host target does not exist, so the dev server would get a
   dangling MODULE_NOT_FOUND while the pane reported a warm launch. Only a real directory inside the
   worktree counts as already-present; a symlinked output falls through to the snapshot or install
-  path, which mounts a real tree over the link.
+  path, which mounts a real tree over the link. Because the install runs in place, a symlinked
+  output is unlinked before the package manager runs (pnpm/yarn/bun follow the link and would
+  rewrite the main checkout); the unlink happens only once the package manager is known to exist, so
+  a **skipped** install leaves the link alone, and a **failed or cancelled** install puts the link
+  back — the task's agent (typecheck, tests) never loses its dependencies to a preview that did not
+  produce a tree.
 - **Task-owned writable storage**: a restored tree lives under the preview state dir
   (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
   belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
