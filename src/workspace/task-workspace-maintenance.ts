@@ -69,12 +69,21 @@ export interface TaskWorkspaceMaintenanceReport {
 	preservationBytes: number;
 }
 
+/**
+ * ER-01: drain a task's preview environment before its worktree is removed.
+ * `released: false` means cleanup could not prove its resources were released,
+ * so the caller must keep the worktree contents instead of deleting them.
+ */
+export type TaskPreviewCleanupHook = (taskId: string) => Promise<{ released: boolean; reason: string | null }>;
+
 export interface RunTaskWorkspaceMaintenanceInput {
 	repoPath: string;
 	board: RuntimeBoardData;
 	readDeliveryReceipt: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
 	/** B-5.5: true while the task's agent session is still writing (cleanup is skipped). */
 	isTaskWriterActive?: (taskId: string) => Promise<boolean>;
+	/** ER-01: stop-and-drain the task's preview before removing its worktree. */
+	stopTaskPreview?: TaskPreviewCleanupHook;
 	policy?: TaskWorkspaceRetentionPolicy;
 	now?: number;
 }
@@ -154,6 +163,16 @@ export async function runTaskWorkspaceMaintenance(
 		if (await isWriterActive(taskId)) {
 			report.blockedCleanups.push({ taskId, reason: "The task's agent session is still running." });
 			continue;
+		}
+		if (input.stopTaskPreview) {
+			const preview = await input.stopTaskPreview(taskId);
+			if (!preview.released) {
+				report.blockedCleanups.push({
+					taskId,
+					reason: preview.reason ?? "The task's preview environment could not be released.",
+				});
+				continue;
+			}
 		}
 		const deleted = await deleteTaskWorktree({ repoPath: input.repoPath, taskId });
 		if (deleted.ok && deleted.removed) {

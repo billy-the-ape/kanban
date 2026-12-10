@@ -349,6 +349,16 @@ export const runtimePrCommentDispatchSchema = z.object({
 	fingerprint: runtimePrFeedbackFingerprintSchema,
 	/** Restore on an unsuccessful admitted turn so explicit Resume can retry its batch. */
 	previousFeedbackFingerprint: runtimePrFeedbackFingerprintSchema.nullable().optional(),
+	/**
+	 * PR head and published-identity count observed when the turn was
+	 * authorized. A later head move plus a published identity added since then
+	 * proves the turn pushed and replied even when its outcome was recorded as
+	 * failed (the #180 sequence), so Resume can clear without re-dispatching.
+	 */
+	baseHeadSha: z.string().nullable().optional(),
+	baselinePublishedCount: z.number().int().nonnegative().optional(),
+	/** The failed dispatch this instruction retries when an explicit Resume replaced it. */
+	retryOfDispatchId: z.string().optional(),
 	/** Ownership revision the instruction was dispatched under. */
 	ownerRevision: z.number().int().nonnegative(),
 	status: runtimePrCommentDispatchStatusSchema,
@@ -4865,3 +4875,415 @@ export const runtimeTaskTranscriptResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeTaskTranscriptResponse = z.infer<typeof runtimeTaskTranscriptResponseSchema>;
+
+// --- ER-01: task preview environments ---------------------------------------
+//
+// A preview environment is one bounded dev server for one task, launched only by
+// an explicit operator action. Every value below is runner-side configuration:
+// `applicationPort` is the port inside the runner's private network and is never
+// a host, gateway, or Kanban control-plane port (ER-02 owns those).
+
+/** Stored profiles are versioned so an unrecognized shape is reported, not guessed. */
+export const PREVIEW_PROFILE_SCHEMA_VERSION = 1;
+
+/** Privileged ports are never preview ports: the runner maps nothing to the host. */
+export const PREVIEW_MIN_APPLICATION_PORT = 1024;
+export const PREVIEW_MAX_APPLICATION_PORT = 65535;
+export const PREVIEW_DEFAULT_APPLICATION_PORT = 5173;
+export const PREVIEW_DEFAULT_READINESS_TIMEOUT_MS = 30_000;
+export const PREVIEW_MIN_READINESS_TIMEOUT_MS = 1_000;
+export const PREVIEW_MAX_READINESS_TIMEOUT_MS = 600_000;
+export const PREVIEW_MAX_COMMAND_ARGS = 64;
+export const PREVIEW_MAX_ENV_ENTRIES = 64;
+export const PREVIEW_MAX_WRITABLE_PATHS = 16;
+export const PREVIEW_MAX_LOG_LINES = 500;
+export const PREVIEW_DEFAULT_LOG_LINES = 200;
+export const PREVIEW_DEFAULT_LIMIT_CPUS = 1;
+export const PREVIEW_DEFAULT_LIMIT_MEMORY_MB = 1024;
+export const PREVIEW_DEFAULT_LIMIT_PIDS = 256;
+export const PREVIEW_MIN_LIMIT_CPUS = 0.1;
+export const PREVIEW_MIN_LIMIT_MEMORY_MB = 128;
+export const PREVIEW_MIN_LIMIT_PIDS = 32;
+export const PREVIEW_MAX_LIMIT_CPUS = 16;
+export const PREVIEW_MAX_LIMIT_MEMORY_MB = 32_768;
+export const PREVIEW_MAX_LIMIT_PIDS = 8192;
+
+/**
+ * One development environment variable. Secrets are stored as references only:
+ * a plain value is written to disk, a secret reference is resolved at launch by
+ * a configured resolver, and neither resolved secret value is ever returned.
+ */
+export const runtimePreviewEnvEntrySchema = z.discriminatedUnion("kind", [
+	z.object({
+		kind: z.literal("plain"),
+		name: z.string(),
+		value: z.string(),
+	}),
+	z.object({
+		kind: z.literal("secret_ref"),
+		name: z.string(),
+		secretRef: z.string(),
+	}),
+]);
+export type RuntimePreviewEnvEntry = z.infer<typeof runtimePreviewEnvEntrySchema>;
+
+/**
+ * Structural only on purpose: the *ranges* live in `inspectPreviewProfile`
+ * (`src/preview/preview-profile.ts`), which is the single validation owner shared by
+ * the settings save and a launch. Encoding the bounds here too made a profile with one
+ * out-of-range number fail the parse, so it read as *absent*: the range messages could
+ * never surface, and the next unrelated project-config save wrote `preview: null` and
+ * erased what the operator had stored. A stored value must stay readable to be refused
+ * with a reason.
+ */
+export const runtimePreviewResourceLimitsSchema = z.object({
+	cpus: z.number().optional(),
+	memoryMb: z.number().int().optional(),
+	pids: z.number().int().optional(),
+});
+export type RuntimePreviewResourceLimits = z.infer<typeof runtimePreviewResourceLimitsSchema>;
+
+/**
+ * Settings-save shape for the resource limits, and the only place these three are nullable.
+ * `undefined` means "the operator did not touch this field", which the merge leaves exactly as
+ * stored; **`null` means "clear it", so the documented runner default applies again** — the same
+ * signal `applicationPort` uses. Sending `undefined` to reset a limit is a silent no-op: the merge
+ * keeps the stored number, the save answers `ok: true`, and the next read puts the old value back
+ * in the field. The stored and fully-resolved shapes above stay numeric.
+ */
+export const runtimePreviewResourceLimitsSaveSchema = z.object({
+	cpus: z.number().nullable().optional(),
+	memoryMb: z.number().int().nullable().optional(),
+	pids: z.number().int().nullable().optional(),
+});
+export type RuntimePreviewResourceLimitsSave = z.infer<typeof runtimePreviewResourceLimitsSaveSchema>;
+
+/**
+ * The stored project profile. Every field is present after normalization;
+ * `applicationPort` null means "use the profile default".
+ */
+export const runtimePreviewProfileSchema = z.object({
+	schemaVersion: z.number().int().positive(),
+	enabled: z.boolean(),
+	/** Worktree-relative directory the dev server starts in. */
+	directory: z.string(),
+	/** Image-resolved executable name, or a worktree-relative path. */
+	command: z.string(),
+	args: z.array(z.string()),
+	/** Range-checked by `inspectPreviewProfile`, not here (see the note above). */
+	applicationPort: z.number().int().nullable(),
+	entryPath: z.string(),
+	readinessPath: z.string(),
+	readinessTimeoutMs: z.number().int(),
+	/** Explicit runner image/toolchain. Runner-side: never a task override. */
+	image: z.string(),
+	writablePaths: z.array(z.string()),
+	env: z.array(runtimePreviewEnvEntrySchema),
+	limits: runtimePreviewResourceLimitsSchema,
+});
+export type RuntimePreviewProfile = z.infer<typeof runtimePreviewProfileSchema>;
+
+/** Settings-save shape: absent fields are untouched, nulls clear to defaults. */
+export const runtimePreviewProfileSaveSchema = z.object({
+	schemaVersion: z.number().int().positive().optional(),
+	enabled: z.boolean().optional(),
+	directory: z.string().optional(),
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	applicationPort: z.number().int().nullable().optional(),
+	entryPath: z.string().optional(),
+	readinessPath: z.string().optional(),
+	/** Nullable like `applicationPort`: `null` clears the timeout back to its documented default. */
+	readinessTimeoutMs: z.number().int().nullable().optional(),
+	image: z.string().optional(),
+	writablePaths: z.array(z.string()).optional(),
+	env: z.array(runtimePreviewEnvEntrySchema).optional(),
+	limits: runtimePreviewResourceLimitsSaveSchema.optional(),
+});
+export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
+
+/**
+ * Operator-controlled per-task override. Deliberately narrower than the project
+ * profile: a task may not choose the runner image or raise resource limits.
+ */
+export const runtimePreviewTaskOverrideSaveSchema = z.object({
+	enabled: z.boolean().optional(),
+	directory: z.string().optional(),
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	applicationPort: z.number().int().nullable().optional(),
+	entryPath: z.string().optional(),
+	readinessPath: z.string().optional(),
+	readinessTimeoutMs: z.number().int().optional(),
+	writablePaths: z.array(z.string()).optional(),
+	env: z.array(runtimePreviewEnvEntrySchema).optional(),
+});
+export type RuntimePreviewTaskOverrideSave = z.infer<typeof runtimePreviewTaskOverrideSaveSchema>;
+
+/** A stored task override on the board card. */
+export const runtimePreviewTaskOverrideSchema = runtimePreviewTaskOverrideSaveSchema;
+export type RuntimePreviewTaskOverride = z.infer<typeof runtimePreviewTaskOverrideSchema>;
+
+/** Fully resolved launch inputs: defaults applied, port never null. */
+export const runtimePreviewEffectiveProfileSchema = z.object({
+	enabled: z.boolean(),
+	directory: z.string(),
+	command: z.string(),
+	args: z.array(z.string()),
+	applicationPort: z.number().int(),
+	entryPath: z.string(),
+	readinessPath: z.string(),
+	readinessTimeoutMs: z.number().int(),
+	image: z.string(),
+	writablePaths: z.array(z.string()),
+	limits: z.object({
+		cpus: z.number(),
+		memoryMb: z.number().int(),
+		pids: z.number().int(),
+	}),
+	env: z.array(
+		z
+			.object({
+				name: z.string(),
+				kind: z.enum(["plain", "secret_ref"]),
+				/** Plain value only; resolved secret values are never exposed. */
+				value: z.string().nullable(),
+				/** The reference itself, never the secret. */
+				secretRef: z.string().nullable(),
+				/** False when no resolver could resolve the reference at read time. */
+				resolved: z.boolean(),
+			})
+			.passthrough(),
+	),
+});
+export type RuntimePreviewEffectiveProfile = z.infer<typeof runtimePreviewEffectiveProfileSchema>;
+
+export const runtimePreviewStateSchema = z.enum(["absent", "stopped", "starting", "ready", "stopping", "failed"]);
+export type RuntimePreviewState = z.infer<typeof runtimePreviewStateSchema>;
+
+/** Redacted launch stage. Never a path, command line, environment, or credential. */
+export const runtimePreviewStageSchema = z.enum([
+	"idle",
+	"validated",
+	"worktree_ready",
+	"mounts_planned",
+	"secrets_resolved",
+	"container_starting",
+	"readiness_waiting",
+	"ready",
+	"stopping",
+	"stopped",
+	"failed",
+]);
+export type RuntimePreviewStage = z.infer<typeof runtimePreviewStageSchema>;
+
+export const runtimePreviewIssueSchema = z.object({
+	field: z.string(),
+	message: z.string(),
+});
+export type RuntimePreviewIssue = z.infer<typeof runtimePreviewIssueSchema>;
+
+export const runtimePreviewFailureSchema = z.object({
+	kind: z.enum([
+		"disabled",
+		"runner_unavailable",
+		"configuration",
+		"worktree",
+		"secret",
+		"launch",
+		"readiness",
+		"exit",
+		"cancelled",
+		"ownership",
+	]),
+	stage: runtimePreviewStageSchema,
+	message: z.string(),
+	at: z.number(),
+});
+export type RuntimePreviewFailure = z.infer<typeof runtimePreviewFailureSchema>;
+
+export const runtimePreviewTaskRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimePreviewTaskRequest = z.infer<typeof runtimePreviewTaskRequestSchema>;
+
+export const runtimePreviewLogsRequestSchema = z.object({
+	taskId: z.string().min(1),
+	limit: z.number().int().min(1).max(PREVIEW_MAX_LOG_LINES).optional(),
+});
+export type RuntimePreviewLogsRequest = z.infer<typeof runtimePreviewLogsRequestSchema>;
+
+export const runtimePreviewStatusResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** False when no runner is configured, so the feature is off for every task. */
+	featureEnabled: z.boolean(),
+	runnerId: z.string().nullable(),
+	state: runtimePreviewStateSchema,
+	stage: runtimePreviewStageSchema,
+	/** Current generation. Absent means no launch has ever been owned here. */
+	generationId: z.string().nullable(),
+	image: z.string().nullable(),
+	applicationPort: z.number().int().nullable(),
+	entryPath: z.string().nullable(),
+	readinessPath: z.string().nullable(),
+	startedAt: z.number().nullable(),
+	readyAt: z.number().nullable(),
+	/** How the current generation's process ended (never a secret). */
+	exitReason: z.string().nullable(),
+	failure: runtimePreviewFailureSchema.nullable(),
+	/** Live worktree state, re-read for every start but reported here read-only. */
+	worktreePath: z.string(),
+	worktreeExists: z.boolean(),
+	/** True when the runtime prepared/registered the task's worktree. */
+	worktreePrepared: z.boolean(),
+	/** True when the card exists outside Backlog/Trash, so a preview may be launched. */
+	taskEligible: z.boolean(),
+	/** Human-readable reasons a start would be refused right now. */
+	blockers: z.array(z.string()),
+	/** Validation problems in the stored/effective profile (reported, never guessed). */
+	profileIssues: z.array(runtimePreviewIssueSchema),
+	/** True when the effective profile changed since the live generation started. */
+	staleProfile: z.boolean(),
+	/**
+	 * ER-02: the clean gateway origin reserved for the ready generation, or null
+	 * when no gateway is configured, the generation is not ready, or its runner
+	 * records no gateway-reachable endpoint. Reads never reserve one.
+	 */
+	gatewayUrl: z.string().nullable(),
+	/** Why the ready generation has no gateway origin, in one operator-facing sentence. */
+	gatewayError: z.string().nullable(),
+	logLines: z.number().int().nonnegative(),
+	logsTruncated: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewStatusResponse = z.infer<typeof runtimePreviewStatusResponseSchema>;
+
+export const runtimePreviewLogsResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	state: runtimePreviewStateSchema,
+	generationId: z.string().nullable(),
+	/** Oldest first; every line already redacted and bounded. */
+	lines: z.array(z.string()),
+	truncated: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewLogsResponse = z.infer<typeof runtimePreviewLogsResponseSchema>;
+
+export const runtimePreviewActionResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	state: runtimePreviewStateSchema,
+	generationId: z.string().nullable(),
+	/** False for an idempotent duplicate (a second Start, a Stop of nothing). */
+	changed: z.boolean(),
+	failure: runtimePreviewFailureSchema.nullable(),
+	blockers: z.array(z.string()),
+	error: z.string().optional(),
+});
+export type RuntimePreviewActionResponse = z.infer<typeof runtimePreviewActionResponseSchema>;
+
+export const runtimePreviewEffectiveProfileRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimePreviewEffectiveProfileRequest = z.infer<typeof runtimePreviewEffectiveProfileRequestSchema>;
+
+// ER-02: the one-time bootstrap grant for a ready generation. The response's
+// `grant` must be POSTed once to `bootstrapUrl` (the exact preview host); it is
+// never embedded in a link, so it stays out of the address bar and access logs.
+export const runtimePreviewGatewayOpenRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimePreviewGatewayOpenRequest = z.infer<typeof runtimePreviewGatewayOpenRequestSchema>;
+
+export const runtimePreviewGatewayOpenResponseSchema = z.object({
+	ok: z.boolean(),
+	/** Clean preview origin (no grant) for the live generation. */
+	url: z.string().nullable(),
+	/** Exact-host one-time POST endpoint for the grant. */
+	bootstrapUrl: z.string().nullable(),
+	grant: z.string().nullable(),
+	expiresAt: z.number().nullable(),
+	/** Why no grant was issued (no live generation, gateway off, ...). */
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
+
+export const runtimePreviewEffectiveProfileResponseSchema = z.object({
+	/**
+	 * True when the **read** succeeded. Nothing configured (no project profile, no task
+	 * override) is absence, reported as `profile: null` with no issues and no error — not a
+	 * failed read — because that is the state of every project that never enabled previews.
+	 */
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Null when nothing is configured (absent) or the merge is unusable; read `issues` for the latter. */
+	profile: runtimePreviewEffectiveProfileSchema.nullable(),
+	issues: z.array(runtimePreviewIssueSchema),
+	/** True when a secret reference exists but no resolver is configured. */
+	secretResolverConfigured: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewEffectiveProfileResponse = z.infer<typeof runtimePreviewEffectiveProfileResponseSchema>;
+
+export const runtimePreviewProfileGetResponseSchema = z.object({
+	ok: z.boolean(),
+	/** Stored project profile. Null means absent (the feature is off for old projects). */
+	profile: runtimePreviewProfileSchema.nullable(),
+	/** Defaults a newly saved profile would receive, so the UI can show them. */
+	defaults: runtimePreviewProfileSchema,
+	issues: z.array(runtimePreviewIssueSchema),
+	error: z.string().optional(),
+});
+export type RuntimePreviewProfileGetResponse = z.infer<typeof runtimePreviewProfileGetResponseSchema>;
+
+export const runtimePreviewProfileSaveRequestSchema = z.object({
+	/** Null removes the project profile entirely (back to the absent default). */
+	profile: runtimePreviewProfileSaveSchema.nullable(),
+});
+export type RuntimePreviewProfileSaveRequest = z.infer<typeof runtimePreviewProfileSaveRequestSchema>;
+
+export const runtimePreviewProfileSaveResponseSchema = z.object({
+	ok: z.boolean(),
+	profile: runtimePreviewProfileSchema.nullable(),
+	issues: z.array(runtimePreviewIssueSchema),
+	error: z.string().optional(),
+});
+export type RuntimePreviewProfileSaveResponse = z.infer<typeof runtimePreviewProfileSaveResponseSchema>;
+
+export const runtimePreviewTaskOverrideSaveRequestSchema = z.object({
+	taskId: z.string().min(1),
+	/** Null removes the task override, falling back to the project profile. */
+	override: runtimePreviewTaskOverrideSaveSchema.nullable(),
+});
+export type RuntimePreviewTaskOverrideSaveRequest = z.infer<typeof runtimePreviewTaskOverrideSaveRequestSchema>;
+
+export const runtimePreviewTaskOverrideSaveResponseSchema = z.object({
+	/** False only when nothing was written. A written override whose merged profile is unusable reports `issues` with `ok: true`. */
+	ok: z.boolean(),
+	taskId: z.string(),
+	override: runtimePreviewTaskOverrideSchema.nullable(),
+	effective: runtimePreviewEffectiveProfileSchema.nullable(),
+	issues: z.array(runtimePreviewIssueSchema),
+	/** True when the live generation no longer matches the saved profile (explicit restart applies it). */
+	staleProfile: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewTaskOverrideSaveResponse = z.infer<typeof runtimePreviewTaskOverrideSaveResponseSchema>;
+
+/**
+ * ER-03: the *stored* per-task override, read on its own so the Preview pane can
+ * label each field inherited or overridden. The effective profile alone cannot
+ * answer that: an override that happens to equal the project default is
+ * indistinguishable from an unset field once merged.
+ */
+export const runtimePreviewTaskOverrideGetResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Null when the task has no override, so every field is inherited. */
+	override: runtimePreviewTaskOverrideSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewTaskOverrideGetResponse = z.infer<typeof runtimePreviewTaskOverrideGetResponseSchema>;

@@ -1,7 +1,17 @@
 import type { DropResult } from "@hello-pangea/dnd";
 import { isTaskTranscriptAgent } from "@runtime-agent-transcript-support";
 import { getOrderedTaskPullRequests } from "@runtime-pull-request-links";
-import { Files, GitCompareArrows, GitPullRequest, Link, Maximize2, MessageSquare, Minimize2, X } from "lucide-react";
+import {
+	Files,
+	GitCompareArrows,
+	GitPullRequest,
+	Globe,
+	Link,
+	Maximize2,
+	MessageSquare,
+	Minimize2,
+	X,
+} from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
@@ -15,6 +25,7 @@ import { ClineAgentChatPanel, type ClineAgentChatPanelHandle } from "@/component
 import { ColumnContextPanel } from "@/components/detail-panels/column-context-panel";
 import { type DiffLineComment, DiffViewerPanel } from "@/components/detail-panels/diff-viewer-panel";
 import { FileTreePanel } from "@/components/detail-panels/file-tree-panel";
+import { PreviewPanel } from "@/components/detail-panels/preview-panel";
 import { TaskDiagnosticsPanel } from "@/components/detail-panels/task-diagnostics-panel";
 import { TaskLaunchFailureBanner } from "@/components/detail-panels/task-launch-failure-banner";
 import { TaskPromptSection } from "@/components/detail-panels/task-prompt-section";
@@ -235,12 +246,17 @@ function WorkspaceChangesEmptyPanel({ title }: { title: string }): React.ReactEl
 	);
 }
 
-type MobileTab = "chat" | "diff" | "files";
+type MobileTab = "chat" | "diff" | "files" | "preview";
 
+// ER-03: Preview sits immediately before the trailing PR anchors, which is the
+// mobile equivalent of the desktop segment living next to PRs. It is a peer tab and
+// not a segment inside Diff, because **Start environment** is the primary action of
+// a stopped environment, and a stopped environment has no diff to reach it through.
 const MOBILE_TABS: { id: MobileTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "chat", label: "Chat", icon: <MessageSquare size={14} /> },
 	{ id: "diff", label: "Diff", icon: <GitCompareArrows size={14} /> },
 	{ id: "files", label: "Files", icon: <Files size={14} /> },
+	{ id: "preview", label: "Preview", icon: <Globe size={14} /> },
 ];
 
 function MobileDetailTabBar({
@@ -363,7 +379,13 @@ function DiffModeButton({
 	);
 }
 
-type ToolbarOptions = RuntimeWorkspaceChangesMode | "pull_requests";
+type ToolbarOptions = RuntimeWorkspaceChangesMode | "pull_requests" | "preview";
+
+/**
+ * The three lanes of the detail content. Several diff modes share the changes lane, so the
+ * lane — not the option — is what the full-width expand claim belongs to.
+ */
+type DetailLane = "changes" | "pull_requests" | "preview";
 
 function DiffToolbar({
 	mode,
@@ -372,6 +394,7 @@ function DiffToolbar({
 	isExpanded,
 	onToggleExpand,
 	hideExpand,
+	hidePreview,
 	reviewControl,
 }: {
 	mode: ToolbarOptions;
@@ -381,12 +404,21 @@ function DiffToolbar({
 	isExpanded: boolean;
 	onToggleExpand: () => void;
 	hideExpand?: boolean;
+	/**
+	 * ER-03: mobile gets Preview as a peer tab beside the PR anchors instead of a
+	 * segment here, so the segment is not offered twice for the same card.
+	 */
+	hidePreview?: boolean;
 	/** B-6: review action + verdict, shown for Review-column tasks. */
 	reviewControl?: ReactNode;
 }): React.ReactElement {
+	// ER-03: the Preview segment never owns an expand control. The pane carries its
+	// own (with its own accessible name and focus restoration), so two affordances
+	// for the same full-viewport toggle could not agree about which one to press.
+	const ownsExpand = mode !== "preview";
 	return (
 		<div className="flex items-center gap-1 border-b border-divider px-2 py-1">
-			{isExpanded ? (
+			{isExpanded && ownsExpand ? (
 				<Button
 					variant="ghost"
 					size="sm"
@@ -406,9 +438,14 @@ function DiffToolbar({
 				<DiffModeButton active={mode === "pull_requests"} onClick={() => onModeChange("pull_requests")}>
 					PRs ({prCount})
 				</DiffModeButton>
+				{!hidePreview ? (
+					<DiffModeButton active={mode === "preview"} onClick={() => onModeChange("preview")}>
+						<span data-testid="detail-preview-segment">Preview</span>
+					</DiffModeButton>
+				) : null}
 			</div>
 			{reviewControl ? <div className="ml-auto">{reviewControl}</div> : null}
-			{!hideExpand ? (
+			{!hideExpand && ownsExpand ? (
 				<Button
 					variant="ghost"
 					size="sm"
@@ -420,6 +457,17 @@ function DiffToolbar({
 			) : null}
 		</div>
 	);
+}
+
+/**
+ * Which lane a toolbar option belongs to. The changes lane carries several diff modes, so
+ * moving between them is *not* a lane change and must not disturb the layout.
+ */
+function detailLaneOf(option: ToolbarOptions): DetailLane {
+	if (option === "preview") {
+		return "preview";
+	}
+	return option === "pull_requests" ? "pull_requests" : "changes";
 }
 
 export function CardDetailView({
@@ -586,9 +634,13 @@ export function CardDetailView({
 	const [diffComments, setDiffComments] = useState<Map<string, DiffLineComment>>(new Map());
 	// PRLINK-10: the detail content view is independent of the diff mode so
 	// selecting PRs does not clobber the remembered diff mode.
-	const [detailView, setDetailView] = useState<"changes" | "pull_requests">("changes");
+	const [detailView, setDetailView] = useState<DetailLane>("changes");
 	const [diffMode, setDiffMode] = useState<RuntimeWorkspaceChangesMode>("working_copy");
 	const [isDiffExpanded, setIsDiffExpanded] = useState(false);
+	// ER-03: Preview has its own selection state (it is not a diff mode) and its own
+	// full-viewport toggle, but the two never expand at once: one detail column can
+	// be full-width at a time.
+	const [isPreviewExpanded, setIsPreviewExpanded] = useState(false);
 	const {
 		taskCardsPanelRatio,
 		setTaskCardsPanelRatio,
@@ -651,6 +703,11 @@ export function CardDetailView({
 			? mobileTab === "files" || (mobileTab === "diff" && detailView === "changes")
 			: detailView === "changes");
 	const prViewVisible = detailView === "pull_requests" && (isMobile ? mobileTab === "diff" : true);
+	// ER-03: the Preview pane polls only while it is the view on screen, so switching
+	// to the changes view (or away from the card) costs no reads and, crucially, no
+	// mutations. A hidden pane that stays mounted keeps its loaded frame alive.
+	const previewViewVisible =
+		isDocumentVisible && !gitHistoryPanel && (isMobile ? mobileTab === "preview" : detailView === "preview");
 	const {
 		changes: workspaceChanges,
 		isRuntimeAvailable,
@@ -694,6 +751,10 @@ export function CardDetailView({
 	const detailDiffFileTreePanelPercent = `${(detailDiffFileTreeRatio * 100).toFixed(1)}%`;
 	const detailDiffContentPanelPercent = `${((1 - detailDiffFileTreeRatio) * 100).toFixed(1)}%`;
 	const detailDiffFileTreePanelFlex = `0 0 ${detailDiffFileTreePanelPercent}`;
+	// ER-03: one detail column is full-width at a time, whether the expanded view is
+	// the diff or the preview, and the layout is driven by that shared flag so the
+	// neighbouring panels hide in the same way for both.
+	const isDetailContentExpanded = isDiffExpanded || isPreviewExpanded;
 	const showMoveToTrashActions = selection.column.id === "review" || selection.column.id === "in_progress";
 	const showCompleteActions =
 		selection.column.id === "review" ||
@@ -799,12 +860,18 @@ export function CardDetailView({
 				if (isTypingTarget(event.target)) {
 					return;
 				}
+				if (isPreviewExpanded) {
+					// The pane restores focus to its own collapse control on the way out.
+					event.preventDefault();
+					setIsPreviewExpanded(false);
+					return;
+				}
 				if (isDiffExpanded) {
 					event.preventDefault();
 					setIsDiffExpanded(false);
 				}
 			},
-			[gitHistoryPanel, isDiffExpanded, onCloseGitHistory],
+			[gitHistoryPanel, isDiffExpanded, isPreviewExpanded, onCloseGitHistory],
 		),
 	);
 
@@ -836,29 +903,67 @@ export function CardDetailView({
 		setSelectedPath(null);
 		setDiffMode("working_copy");
 		setDetailView("changes");
+		setIsPreviewExpanded(false);
 		setMobileTab("chat");
 	}, [selection.card.id, currentProjectId]);
 
 	// PRLINK-10: selecting PRs only switches the content view (the last diff
 	// mode is retained); selecting All Changes / Last Turn sets the diff mode
-	// and returns to the changes view.
-	const handleToolbarModeChange = useCallback((next: ToolbarOptions) => {
-		if (next === "pull_requests") {
-			setDetailView("pull_requests");
-			return;
-		}
-		setChangesPageOffset(0);
-		setSelectedPath(null);
-		setDiffMode(next);
-		setDetailView("changes");
-	}, []);
+	// and returns to the changes view. ER-03: Preview behaves like PRs here — its own
+	// selection, the remembered changes mode untouched.
+	const handleToolbarModeChange = useCallback(
+		(next: ToolbarOptions) => {
+			// ER-03: changing lane has to release the lane being left, and only one lane may claim
+			// the full width. An expanded preview that survives a click on All Changes keeps the
+			// column stretched with the agent panel hidden while the preview's own collapse control is
+			// display:none with the pane — the toolbar then offers an Expand that appears to do
+			// nothing. Mirrored the other way: expanding the diff and clicking Preview left the preview
+			// full-width while its toggle still read "Expand". Staying inside a lane is never a layout
+			// reset: All Changes -> Last Turn is a mode switch.
+			if (detailView !== detailLaneOf(next)) {
+				setIsPreviewExpanded(false);
+				// The diff's expansion is released only when preview takes the width. Changes and PRs
+				// share `isDiffExpanded` (DiffToolbar owns the expand control in both modes), so
+				// collapsing it on Changes <-> PRs would regress long-standing behavior.
+				if (next === "preview") {
+					setIsDiffExpanded(false);
+				}
+			}
+			if (next === "pull_requests" || next === "preview") {
+				setDetailView(next);
+				return;
+			}
+			setChangesPageOffset(0);
+			setSelectedPath(null);
+			setDiffMode(next);
+			setDetailView("changes");
+		},
+		[detailView],
+	);
 
 	const handleToggleDiffExpand = useCallback(() => {
-		if (!isDiffExpanded && bottomTerminalOpen) {
-			onBottomTerminalClose();
+		if (!isDiffExpanded) {
+			if (bottomTerminalOpen) {
+				onBottomTerminalClose();
+			}
+			setIsPreviewExpanded(false);
 		}
 		setIsDiffExpanded((previous) => !previous);
 	}, [bottomTerminalOpen, isDiffExpanded, onBottomTerminalClose]);
+
+	// ER-03: expanding the preview is a layout change in place. The pane (and with it
+	// the live frame, its route, and anything typed into the previewed app) is never
+	// unmounted by the toggle, which is the property the acceptance calls
+	// "expand or collapse it without reloading".
+	const handleTogglePreviewExpand = useCallback(() => {
+		if (!isPreviewExpanded) {
+			if (bottomTerminalOpen) {
+				onBottomTerminalClose();
+			}
+			setIsDiffExpanded(false);
+		}
+		setIsPreviewExpanded((previous) => !previous);
+	}, [bottomTerminalOpen, isPreviewExpanded, onBottomTerminalClose]);
 
 	const handleAddDiffComments = useCallback(
 		(formatted: string) => {
@@ -1059,16 +1164,28 @@ export function CardDetailView({
 	if (isMobile) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface-0">
-				<MobileDetailTabBar
-					key={`${selection.card.id}:${currentProjectId ?? "none"}`}
-					activeTab={mobileTab}
-					onTabChange={setMobileTab}
-					taskId={selection.card.id}
-					workspaceId={currentProjectId}
-					pullRequests={selection.card.pullRequests ?? []}
-				/>
+				{/* ER-03: while the preview is expanded the tab bar steps aside; the
+					pane's own collapse control stays on screen. */}
+				{!isPreviewExpanded ? (
+					<MobileDetailTabBar
+						key={`${selection.card.id}:${currentProjectId ?? "none"}`}
+						activeTab={mobileTab}
+						onTabChange={setMobileTab}
+						taskId={selection.card.id}
+						workspaceId={currentProjectId}
+						pullRequests={selection.card.pullRequests ?? []}
+					/>
+				) : null}
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-					<div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+					{/* The chat/diff/files stack. It is a `flex-1` sibling of the Preview lane
+							below, so it has to be hidden *as a whole* on the Preview tab: hiding
+							its three children leaves this box in the flex column taking half the
+							height, and the preview would render under an empty panel. Hidden, not
+							unmounted — the same reason the live frame stays mounted. */}
+					<div
+						className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+						style={{ display: mobileTab === "preview" ? "none" : "flex" }}
+					>
 						{/* Chat panel */}
 						<div
 							className="min-h-0 min-w-0 flex-1 flex-col"
@@ -1089,6 +1206,7 @@ export function CardDetailView({
 								isExpanded={false}
 								onToggleExpand={handleToggleDiffExpand}
 								hideExpand
+								hidePreview
 								reviewControl={reviewControl}
 							/>
 							<div className="flex min-h-0 flex-1">
@@ -1158,6 +1276,24 @@ export function CardDetailView({
 							)}
 						</div>
 					</div>
+					{/* ER-03: Preview panel. Kept mounted like the other mobile panes so a
+							live frame survives leaving the tab, while every read stays gated on
+							the tab actually being visible. */}
+					<div
+						className="min-h-0 min-w-0 flex-1 flex-col"
+						style={{ display: mobileTab === "preview" ? "flex" : "none" }}
+					>
+						<PreviewPanel
+							key={`${currentProjectId ?? "none"}:${selection.card.id}`}
+							workspaceId={currentProjectId}
+							taskId={selection.card.id}
+							taskTitle={selection.card.title ?? null}
+							visible={previewViewVisible}
+							mobile
+							isExpanded={isPreviewExpanded}
+							onToggleExpand={handleTogglePreviewExpand}
+						/>
+					</div>
 					{/* Terminal panel — bottom overlay */}
 					{showBottomTerminal ? (
 						<div className="absolute bottom-0 left-0 right-0 z-20">
@@ -1187,7 +1323,7 @@ export function CardDetailView({
 
 	return (
 		<div ref={detailLayoutRef} className="flex min-h-0 flex-1 overflow-hidden bg-surface-0">
-			{!isDiffExpanded ? (
+			{!isDetailContentExpanded ? (
 				<>
 					<div className="flex min-h-0 min-w-0" style={{ width: taskCardsPanelPercent }}>
 						<ColumnContextPanel
@@ -1227,7 +1363,7 @@ export function CardDetailView({
 			) : null}
 			<div
 				className="flex min-h-0 min-w-0 flex-col overflow-hidden"
-				style={{ width: isDiffExpanded ? "100%" : detailContentPanelPercent }}
+				style={{ width: isDetailContentExpanded ? "100%" : detailContentPanelPercent }}
 			>
 				{/* B-10: collapsible diagnostics strip (phase, git, preserved work, context, actions). */}
 				<TaskDiagnosticsPanel workspaceId={currentProjectId} taskId={selection.card.id} />
@@ -1240,7 +1376,7 @@ export function CardDetailView({
 						<div ref={mainRowRef} className="flex min-h-0 flex-1 overflow-hidden">
 							<div
 								className="flex min-h-0 min-w-0 flex-col"
-								style={{ display: isDiffExpanded ? "none" : "flex", width: agentPanelPercent }}
+								style={{ display: isDetailContentExpanded ? "none" : "flex", width: agentPanelPercent }}
 							>
 								{/* AA-UNSUPPORTED: banner + prompt strip above the agent panel. The
 									panel stays a direct flex child so its own `flex: 1 1 0` sizing
@@ -1249,7 +1385,7 @@ export function CardDetailView({
 								{agentLaunchStrip}
 								{agentChatPanel}
 							</div>
-							{!isDiffExpanded ? (
+							{!isDetailContentExpanded ? (
 								<ResizeHandle
 									orientation="vertical"
 									ariaLabel="Resize agent and diff panels"
@@ -1259,17 +1395,44 @@ export function CardDetailView({
 							) : null}
 							<div
 								className="flex min-h-0 min-w-0 flex-col"
-								style={{ width: isDiffExpanded ? "100%" : diffPanelPercent }}
+								style={{ width: isDetailContentExpanded ? "100%" : diffPanelPercent }}
 							>
 								<DiffToolbar
-									mode={detailView === "pull_requests" ? "pull_requests" : diffMode}
+									mode={
+										detailView === "preview"
+											? "preview"
+											: detailView === "pull_requests"
+												? "pull_requests"
+												: diffMode
+									}
 									onModeChange={handleToolbarModeChange}
 									prCount={(selection.card.pullRequests ?? []).length}
 									isExpanded={isDiffExpanded}
 									onToggleExpand={handleToggleDiffExpand}
 									reviewControl={reviewControl}
 								/>
-								<div className="flex min-h-0 flex-1">
+								{/* ER-03: the preview lane. It stays mounted (like the mobile panes) so an
+									authorized frame survives switching to the changes view and back; the
+									read-only polls behind it stop the moment it is not the visible view. */}
+								<div
+									className="min-h-0 min-w-0 flex-1 flex-col"
+									style={{ display: detailView === "preview" ? "flex" : "none" }}
+								>
+									<PreviewPanel
+										key={`${currentProjectId ?? "none"}:${selection.card.id}`}
+										workspaceId={currentProjectId}
+										taskId={selection.card.id}
+										taskTitle={selection.card.title ?? null}
+										visible={previewViewVisible}
+										mobile={false}
+										isExpanded={isPreviewExpanded}
+										onToggleExpand={handleTogglePreviewExpand}
+									/>
+								</div>
+								<div
+									className="flex min-h-0 flex-1"
+									style={{ display: detailView === "preview" ? "none" : "flex" }}
+								>
 									{detailView === "pull_requests" ? (
 										<TaskPrTrackingPanel
 											workspaceId={currentProjectId}

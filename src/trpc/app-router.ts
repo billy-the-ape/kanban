@@ -245,6 +245,21 @@ import {
 	runtimePrConflictRecheckResponseSchema,
 	runtimePrConflictRepairRequestSchema,
 	runtimePrConflictRepairResponseSchema,
+	runtimePreviewActionResponseSchema,
+	runtimePreviewEffectiveProfileRequestSchema,
+	runtimePreviewEffectiveProfileResponseSchema,
+	runtimePreviewGatewayOpenRequestSchema,
+	runtimePreviewGatewayOpenResponseSchema,
+	runtimePreviewLogsRequestSchema,
+	runtimePreviewLogsResponseSchema,
+	runtimePreviewProfileGetResponseSchema,
+	runtimePreviewProfileSaveRequestSchema,
+	runtimePreviewProfileSaveResponseSchema,
+	runtimePreviewStatusResponseSchema,
+	runtimePreviewTaskOverrideGetResponseSchema,
+	runtimePreviewTaskOverrideSaveRequestSchema,
+	runtimePreviewTaskOverrideSaveResponseSchema,
+	runtimePreviewTaskRequestSchema,
 	runtimePrOperationReleaseRequestSchema,
 	runtimePrOperationReservationRequestSchema,
 	runtimePrOperationReservationResponseSchema,
@@ -358,6 +373,8 @@ import {
 	runtimeWorktreeEnsureResponseSchema,
 } from "../core/api-contract";
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
+import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
+import type { PreviewApi } from "./preview-api";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -705,6 +722,15 @@ export interface RuntimeTrpcContext {
 	hooksApi: {
 		ingest: (input: RuntimeHookIngestRequest) => Promise<RuntimeHookIngestResponse>;
 	};
+	// ER-01: task preview environments. Named type (not an inline block) because
+	// every procedure is the same three-scoped-argument shape.
+	previewApi: PreviewApi;
+	/**
+	 * ER-02: how this request authenticated (board session / local bypass /
+	 * internal bearer). A bootstrap grant is bound to it, so a grant minted under
+	 * one access lane cannot be redeemed after the runtime's lane changed.
+	 */
+	previewAccessPolicy: PreviewGatewayAccessPolicy;
 	prTrackingApi: {
 		setTaskPrSettings: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -1420,6 +1446,79 @@ export const runtimeAppRouter = t.router({
 					return await ctx.prTrackingApi.readPrSnapshotEvents(ctx.workspaceScope, input);
 				}),
 		}),
+	}),
+	// ER-01: task preview environments. The three reads never start anything, and
+	// the three mutations are separate procedures so no page read, shortcut, or
+	// agent start can reach a launch by accident.
+	preview: t.router({
+		getProjectProfile: workspaceProcedure.output(runtimePreviewProfileGetResponseSchema).query(async ({ ctx }) => {
+			return await ctx.previewApi.getProjectProfile(ctx.workspaceScope);
+		}),
+		saveProjectProfile: workspaceProcedure
+			.input(runtimePreviewProfileSaveRequestSchema)
+			.output(runtimePreviewProfileSaveResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.saveProjectProfile(ctx.workspaceScope, input);
+			}),
+		getTaskProfile: workspaceProcedure
+			.input(runtimePreviewEffectiveProfileRequestSchema)
+			.output(runtimePreviewEffectiveProfileResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getTaskProfile(ctx.workspaceScope, input);
+			}),
+		// ER-03: the stored override is its own read so the pane can label each
+		// field inherited or overridden instead of guessing from the merged value.
+		getTaskOverride: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewTaskOverrideGetResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getTaskOverride(ctx.workspaceScope, input);
+			}),
+		saveTaskOverride: workspaceProcedure
+			.input(runtimePreviewTaskOverrideSaveRequestSchema)
+			.output(runtimePreviewTaskOverrideSaveResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.saveTaskOverride(ctx.workspaceScope, input);
+			}),
+		getTaskStatus: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewStatusResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getStatus(ctx.workspaceScope, input);
+			}),
+		getTaskLogs: workspaceProcedure
+			.input(runtimePreviewLogsRequestSchema)
+			.output(runtimePreviewLogsResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getLogs(ctx.workspaceScope, input);
+			}),
+		startTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.start(ctx.workspaceScope, input);
+			}),
+		stopTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.stop(ctx.workspaceScope, input);
+			}),
+		restartTaskEnvironment: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewActionResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.restart(ctx.workspaceScope, input);
+			}),
+		// ER-02: the only way a browser gets a preview session: a mutation from an
+		// already-authenticated board request, bound to that access lane. It never
+		// starts or stops a generation — with none live it refuses with a reason.
+		openGatewayEnvironment: workspaceProcedure
+			.input(runtimePreviewGatewayOpenRequestSchema)
+			.output(runtimePreviewGatewayOpenResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.openGateway(ctx.workspaceScope, input, ctx.previewAccessPolicy);
+			}),
 	}),
 	projects: t.router({
 		list: t.procedure.output(runtimeProjectsResponseSchema).query(async ({ ctx }) => {

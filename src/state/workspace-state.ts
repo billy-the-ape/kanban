@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFile, realpath, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 
@@ -22,10 +21,8 @@ import { createGitProcessEnv } from "../core/git-process-env";
 import { updateTaskDependencies } from "../core/task-board-mutations";
 import { mergeSessionSummaries } from "../core/task-display-state";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
+import { resolveRuntimeHomePath, resolveTaskWorktreesHomePath } from "./runtime-home-paths";
 
-const RUNTIME_HOME_PARENT_DIR = ".cline";
-const RUNTIME_HOME_DIR = "kanban";
-const RUNTIME_WORKTREES_DIR = "worktrees";
 const WORKSPACES_DIR = "workspaces";
 const INDEX_FILENAME = "index.json";
 const BOARD_FILENAME = "board.json";
@@ -194,12 +191,17 @@ function createEmptyWorkspaceIndex(): WorkspaceIndexFile {
 	};
 }
 
+/**
+ * Both state roots are relocatable (ER-04) so a preview can run an inner Kanban against its own
+ * disposable state. The rules live in `runtime-home-paths.ts`, which only reads node built-ins —
+ * see that file for why an override must be absolute and why the two roots are independent.
+ */
 export function getRuntimeHomePath(): string {
-	return join(homedir(), RUNTIME_HOME_PARENT_DIR, RUNTIME_HOME_DIR);
+	return resolveRuntimeHomePath();
 }
 
 export function getTaskWorktreesHomePath(): string {
-	return join(homedir(), RUNTIME_HOME_PARENT_DIR, RUNTIME_WORKTREES_DIR);
+	return resolveTaskWorktreesHomePath();
 }
 
 export function getWorkspacesRootPath(): string {

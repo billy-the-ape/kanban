@@ -8,10 +8,10 @@ Each document is one PR and one Kanban task. Set each task to depend on the prec
 
 | Order | Plan | Result |
 | --- | --- | --- |
-| 01 | [ER-01](ER-01.md) | Project configuration and a task-scoped runtime with explicit start and stop |
-| 02 | [ER-02](ER-02.md) | Private preview origin and HTTP/WebSocket gateway |
-| 03 | [ER-03](ER-03.md) | Preview tab, environment editor, browser controls, and full-viewport layout |
-| 04 | [ER-04](ER-04.md) | Kanban previews Kanban from an isolated task worktree |
+| 01 | [ER-01](ER-01.md) — implemented | Project configuration and a task-scoped runtime with explicit start and stop |
+| 02 | [ER-02](ER-02.md) — implemented | Private preview origin and HTTP/WebSocket gateway |
+| 03 | [ER-03](ER-03.md) — implemented | Preview tab, environment editor, browser controls, and full-viewport layout |
+| 04 | [ER-04](ER-04.md) — implemented | Kanban previews Kanban from an isolated task worktree |
 | 05 | [ER-05](ER-05.md) | Cached dependency preparation, disposable services, and seeded test data |
 | 06 | [ER-06](ER-06.md) | Optional network sharing with authentication and expiration |
 | 07 | [ER-07](ER-07.md) | Task-scoped Playwright checks initiated by agents |
@@ -40,6 +40,7 @@ Each document is one PR and one Kanban task. Set each task to depend on the prec
 | Project config and typed runtime endpoints | [runtime-config.ts](../../../src/config/runtime-config.ts), [app-router.ts](../../../src/trpc/app-router.ts), [projects-api.ts](../../../src/trpc/projects-api.ts) |
 | Worktree resolution and deletion | [task-worktree.ts](../../../src/workspace/task-worktree.ts), [shutdown-coordinator.ts](../../../src/server/shutdown-coordinator.ts) |
 | HTTP/WS handling and runtime access | [runtime-server.ts](../../../src/server/runtime-server.ts), [middleware.ts](../../../src/server/middleware.ts), [request-auth-gate.ts](../../../src/server/request-auth-gate.ts) |
+| Preview runner, lifecycle, and deployment | [preview-environments.md](../../runtime/preview-environments.md), [preview-service.ts](../../../src/preview/preview-service.ts), [preview-container-runner.ts](../../../src/preview/preview-container-runner.ts) |
 | Dependency preparation | [prepare-task-worktree-dependencies.ts](../../../src/workspace/dependencies/prepare-task-worktree-dependencies.ts), [ensure-worktree-dependencies.ts](../../../src/workspace/dependencies/ensure-worktree-dependencies.ts) |
 | Kanban dev entry point | [dev-full.mjs](../../../scripts/dev-full.mjs), [vite.config.ts](../../../web-ui/vite.config.ts) |
 | Browser test conventions | [playwright.config.ts](../../../web-ui/playwright.config.ts) |
