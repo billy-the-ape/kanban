@@ -744,6 +744,13 @@ export class PreviewGatewayService implements PreviewGatewayBridge, PreviewShare
 	 * ER-06: expiry is lazy on the request path, but an open WebSocket must not
 	 * keep streaming through an expired or revoked grant. The sweep drops those
 	 * sessions (closing their sockets) without touching operator sessions.
+	 *
+	 * Two lanes, because a session record does not prove its tunnels are gone:
+	 * the record lane drops the share sessions of every settled grant, and the
+	 * tunnel lane closes the grant's sockets even when the records that opened
+	 * them are already deleted (supersede, eviction, or session expiry) — a
+	 * revoked recipient can reopen the link on purpose, and the grant-keyed
+	 * socket index is what closes that orphaned tunnel.
 	 */
 	private sweepShareGrants(): void {
 		if (this.closing || !this.shareGrants) {
@@ -751,12 +758,24 @@ export class PreviewGatewayService implements PreviewGatewayBridge, PreviewShare
 		}
 		this.shareGrants.sweep();
 		for (const session of this.sessions.listShareSessions()) {
-			const grant = this.shareGrants.lookupById(session.grantId);
-			const state = grant ? previewShareGrantState(grant, this.now()) : "expired";
-			if (state !== "active") {
-				this.sessions.dropSession(session.token);
+			if (this.shareGrantState(session.grantId) !== "active") {
+				this.sessions.dropShareSessionsByGrant(session.grantId);
 			}
 		}
+		for (const grantId of this.sessions.shareGrantIdsWithSockets()) {
+			if (this.shareGrantState(grantId) !== "active") {
+				this.sessions.closeShareSocketsByGrant(grantId);
+			}
+		}
+	}
+
+	/**
+	 * The grant's state, failing closed: a grant the store no longer holds cannot
+	 * be proven active, so it reads as expired.
+	 */
+	private shareGrantState(grantId: string): "active" | "expired" | "revoked" {
+		const grant = this.shareGrants?.lookupById(grantId);
+		return grant ? previewShareGrantState(grant, this.now()) : "expired";
 	}
 
 	/**

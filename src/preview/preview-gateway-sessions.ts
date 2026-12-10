@@ -100,6 +100,15 @@ export class PreviewGatewaySessions {
 	private readonly socketsByGeneration = new Map<string, Set<Duplex>>();
 	/** ER-06: live upgraded sockets per session token, so a share revoke closes just its tunnels. */
 	private readonly socketsBySession = new Map<string, Set<Duplex>>();
+	/**
+	 * ER-06: live upgraded sockets per *share grant*. This index is the authority
+	 * for revoke/expiry, not the session records: a session record can be deleted
+	 * while its tunnel is still open (the join POST supersedes its own cookie,
+	 * the per-generation cap evicts the stalest record, a session expires), and a
+	 * grant-keyed index closes every tunnel the grant ever opened regardless of
+	 * which records survived.
+	 */
+	private readonly shareSocketsByGrant = new Map<string, Set<Duplex>>();
 	private readonly revokedGenerations = new Set<string>();
 
 	constructor(
@@ -255,6 +264,7 @@ export class PreviewGatewaySessions {
 		const generations = new Set(Array.from(this.byToken.values()).map((record) => record.generationId));
 		this.byToken.clear();
 		this.socketsBySession.clear();
+		this.shareSocketsByGrant.clear();
 		for (const generationId of generations) {
 			this.revokedGenerations.add(generationId);
 			this.closeGenerationSockets(generationId);
@@ -263,22 +273,53 @@ export class PreviewGatewaySessions {
 	}
 
 	/**
-	 * ER-06: close every live tunnel opened through one share grant, without
+	 * ER-06: close every live tunnel one share grant ever opened, without
 	 * deleting the session records: the gateway's per-request grant check then
 	 * answers the next HTTP request with the distinct "revoked" state (instead of
 	 * an opaque "session required"), and the expiry sweep drops the records. The
 	 * tunnels themselves end now, so a revoked share stops streaming immediately.
-	 * Operator sessions of the same generation are untouched.
+	 *
+	 * The grant-keyed socket index — not the session records — is the authority
+	 * here: a record can be deleted while its tunnel is still open (the join POST
+	 * supersedes its own cookie, the per-generation cap evicts the stalest
+	 * record, a session expires), and walking `byToken` would miss exactly those
+	 * tunnels. Operator sessions of the same generation are untouched.
 	 */
 	closeShareSocketsByGrant(grantId: string): number {
+		const sockets = this.shareSocketsByGrant.get(grantId);
+		this.shareSocketsByGrant.delete(grantId);
+		if (!sockets || sockets.size === 0) {
+			return 0;
+		}
 		let closed = 0;
-		for (const [token, record] of Array.from(this.byToken.entries())) {
-			if (record.share?.grantId !== grantId) {
-				continue;
-			}
-			closed += this.closeSessionSockets(token);
+		for (const socket of Array.from(sockets)) {
+			closed += 1;
+			socket.destroy();
 		}
 		return closed;
+	}
+
+	/**
+	 * ER-06: the expiry sweep's record lane — drop every share session of one
+	 * grant and close its tunnels (grant-keyed, so superseded/evicted/expired
+	 * records that left tunnels behind are closed too).
+	 */
+	dropShareSessionsByGrant(grantId: string): number {
+		let removed = 0;
+		for (const [token, record] of Array.from(this.byToken.entries())) {
+			if (record.share?.grantId === grantId) {
+				this.byToken.delete(token);
+				this.closeSessionSockets(token);
+				removed += 1;
+			}
+		}
+		this.closeShareSocketsByGrant(grantId);
+		return removed;
+	}
+
+	/** ER-06: grants with live tunnels, for the sweep's orphan-tunnel lane. */
+	shareGrantIdsWithSockets(): string[] {
+		return Array.from(this.shareSocketsByGrant.keys());
 	}
 
 	/** ER-06: the share-session tokens, for the gateway's expiry sweep. */
@@ -316,7 +357,10 @@ export class PreviewGatewaySessions {
 	/**
 	 * Track an admitted upgrade. `sessionToken` (ER-06) is recorded too, so
 	 * revoking one share grant can close exactly the sockets its sessions
-	 * opened instead of tearing down the generation's other tunnels.
+	 * opened instead of tearing down the generation's other tunnels. A share
+	 * session's tunnel is indexed by its *grant* as well, resolved now while the
+	 * record is still live, so revoke/expiry closes it even if the record is
+	 * superseded, evicted, or expired before the grant ends.
 	 */
 	trackSocket(generationId: string, socket: Duplex, sessionToken?: string | null): boolean {
 		const sockets = this.socketsByGeneration.get(generationId) ?? new Set<Duplex>();
@@ -325,20 +369,31 @@ export class PreviewGatewaySessions {
 		}
 		sockets.add(socket);
 		this.socketsByGeneration.set(generationId, sockets);
+		const shareGrantId = sessionToken ? (this.byToken.get(sessionToken)?.share?.grantId ?? null) : null;
 		if (sessionToken) {
 			const sessionSockets = this.socketsBySession.get(sessionToken) ?? new Set<Duplex>();
 			sessionSockets.add(socket);
 			this.socketsBySession.set(sessionToken, sessionSockets);
 		}
+		if (shareGrantId !== null) {
+			const grantSockets = this.shareSocketsByGrant.get(shareGrantId) ?? new Set<Duplex>();
+			grantSockets.add(socket);
+			this.shareSocketsByGrant.set(shareGrantId, grantSockets);
+		}
 		const release = () => {
-			this.untrackSocket(generationId, socket, sessionToken);
+			this.untrackSocket(generationId, socket, sessionToken, shareGrantId);
 		};
 		socket.once("close", release);
 		socket.once("error", release);
 		return true;
 	}
 
-	untrackSocket(generationId: string, socket: Duplex, sessionToken?: string | null): void {
+	untrackSocket(
+		generationId: string,
+		socket: Duplex,
+		sessionToken?: string | null,
+		shareGrantId?: string | null,
+	): void {
 		const sockets = this.socketsByGeneration.get(generationId);
 		if (sockets) {
 			sockets.delete(socket);
@@ -352,6 +407,15 @@ export class PreviewGatewaySessions {
 				sessionSockets.delete(socket);
 				if (sessionSockets.size === 0) {
 					this.socketsBySession.delete(sessionToken);
+				}
+			}
+		}
+		if (shareGrantId) {
+			const grantSockets = this.shareSocketsByGrant.get(shareGrantId);
+			if (grantSockets) {
+				grantSockets.delete(socket);
+				if (grantSockets.size === 0) {
+					this.shareSocketsByGrant.delete(shareGrantId);
 				}
 			}
 		}

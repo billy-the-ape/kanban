@@ -234,6 +234,62 @@ describe("PreviewGatewaySessions share bindings (ER-06)", () => {
 		});
 	});
 
+	it("closes a grant's tunnel even when the session record was superseded (ER-06 review)", () => {
+		const { sessions } = clocked();
+		// The recipient joins and opens an HMR tunnel under session A...
+		const tokenA = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const socketA = new PassThrough();
+		expect(sessions.trackSocket("gen-1", socketA, tokenA)).toBe(true);
+
+		// ...then reopens the same share link: the join POST carries cookie A, so
+		// A's record is superseded by B while A's tunnel is still open.
+		const tokenB = sessions.issue(HOST_A, "gen-1", tokenA, { grantId: "grant-1", audienceId: "tailnet" });
+		expect(sessions.validateDetailed(tokenA, HOST_A, "gen-1").status).toBe("unknown");
+		expect(sessions.validateDetailed(tokenB, HOST_A, "gen-1").status).toBe("ok");
+		expect(socketA.destroyed).toBe(false);
+
+		// Revoking the grant must close the tunnel the *superseded* record opened:
+		// the grant-keyed socket index, not the surviving records, is the authority.
+		expect(sessions.closeShareSocketsByGrant("grant-1")).toBe(1);
+		expect(socketA.destroyed).toBe(true);
+		socketA.emit("close");
+		expect(sessions.liveUpgradeCount("gen-1")).toBe(0);
+		// B's record survives for the distinct "revoked" request state...
+		expect(sessions.validateDetailed(tokenB, HOST_A, "gen-1").status).toBe("ok");
+	});
+
+	it("closes a grant's tunnel even when the session record expired (ER-06 review)", () => {
+		const clock = clocked();
+		const token = clock.sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const socket = new PassThrough();
+		expect(clock.sessions.trackSocket("gen-1", socket, token)).toBe(true);
+		// The session record expires on its own TTL (idle window) long before the
+		// grant does; validate drops the record without touching the tunnel.
+		clock.advance(9 * 60 * 60 * 1000);
+		expect(clock.sessions.validate(token, HOST_A, "gen-1")).toBe("expired");
+		expect(socket.destroyed).toBe(false);
+		// The sweep's orphan-tunnel lane still finds the grant and closes it.
+		expect(clock.sessions.shareGrantIdsWithSockets()).toEqual(["grant-1"]);
+		expect(clock.sessions.closeShareSocketsByGrant("grant-1")).toBe(1);
+		expect(socket.destroyed).toBe(true);
+	});
+
+	it("drops every share session of a grant and closes its tunnels together", () => {
+		const { sessions } = clocked();
+		const tokenA = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const tokenB = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const operatorToken = sessions.issue(HOST_A, "gen-1"); // same generation, no grant
+		const socket = new PassThrough();
+		expect(sessions.trackSocket("gen-1", socket, tokenA)).toBe(true);
+
+		expect(sessions.dropShareSessionsByGrant("grant-1")).toBe(2);
+		expect(socket.destroyed).toBe(true);
+		expect(sessions.listShareSessions()).toEqual([]);
+		expect(sessions.shareGrantIdsWithSockets()).toEqual([]);
+		// The operator session of the same generation is untouched.
+		expect(sessions.validate(operatorToken, HOST_A, "gen-1")).toBe("ok");
+	});
+
 	it("lists share sessions for the expiry sweep and drops them individually", () => {
 		const { sessions } = clocked();
 		const shareToken = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
@@ -242,4 +298,5 @@ describe("PreviewGatewaySessions share bindings (ER-06)", () => {
 		sessions.dropSession(shareToken);
 		expect(sessions.listShareSessions()).toEqual([]);
 	});
+
 });

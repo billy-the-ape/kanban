@@ -11,6 +11,7 @@
 // Like the ER-02 suite, everything runs against a real TLS listener and a real
 // lifecycle; the fixture runner models the private dev-server network.
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -192,6 +193,7 @@ async function joinShare(input: {
 	hostname: string;
 	url: string;
 	headers?: Record<string, string>;
+	cookie?: string | null;
 }): Promise<{ status: number; body: string; sessionCookie: string | null }> {
 	const token = new URL(input.url).hash.slice(1);
 	const response = await gatewayRequest({
@@ -200,7 +202,11 @@ async function joinShare(input: {
 		hostname: input.hostname,
 		path: "/__kanban/share",
 		method: "POST",
-		headers: { "content-type": "application/json", ...input.headers },
+		headers: {
+			"content-type": "application/json",
+			...(input.cookie ? { cookie: input.cookie } : {}),
+			...input.headers,
+		},
 		body: JSON.stringify({ token }),
 	});
 	const setCookie = response.headers["set-cookie"];
@@ -529,5 +535,52 @@ describe("preview network sharing", () => {
 		if (!tooLong.ok) {
 			expect(tooLong.reason).toContain("maximum");
 		}
+	});
+
+	it("closes a share tunnel whose session record was superseded when the grant is revoked (ER-06 review)", async () => {
+		const url = await startTask("task-1", "preview one\n");
+		const hostname = new URL(url).hostname;
+		const created = await createShare({ taskId: "task-1" });
+		if (!created.ok) {
+			throw new Error(created.reason);
+		}
+
+		// The recipient joins (session A) and opens an HMR tunnel while A is the
+		// live session, then reopens the same link carrying cookie A — the join
+		// POST supersedes A's record with B, exactly the reload a recipient (or a
+		// hostile one) can trigger.
+		const first = await joinShare({ hostname, url: created.url, headers: edgeHeaders() });
+		expect(first.status).toBe(200);
+		const generationId = gateway.service.registry.findByTask(WORKSPACE_ID, "task-1")?.generationId;
+		expect(generationId).toBeTruthy();
+		const tokenA = (first.sessionCookie ?? "").split("=")[1] ?? "";
+		expect(tokenA.length).toBeGreaterThan(0);
+		const orphanedSocket = new PassThrough();
+		expect(gateway.service.sessions.trackSocket(generationId ?? "", orphanedSocket, tokenA)).toBe(true);
+
+		const second = await joinShare({
+			hostname,
+			url: created.url,
+			headers: edgeHeaders(),
+			cookie: first.sessionCookie,
+		});
+		expect(second.status).toBe(200);
+		expect(second.sessionCookie).not.toBe(first.sessionCookie);
+
+		// A's record is gone (superseded), yet its tunnel is closed by the revoke.
+		const revoked = gateway.service.revokeShareGrant(WORKSPACE_ID, "task-1", created.shareId);
+		expect(revoked.revoked).toBe(true);
+		expect(orphanedSocket.destroyed).toBe(true);
+
+		// And the surviving session B cannot reach the app anymore either.
+		const afterRevoke = await gatewayRequest({
+			port: gateway.port,
+			ca: gateway.ca,
+			hostname,
+			path: "/report",
+			headers: { cookie: second.sessionCookie ?? "", ...edgeHeaders() },
+		});
+		expect(afterRevoke.status).toBe(401);
+		expect(afterRevoke.body).toContain("revoked");
 	});
 });
