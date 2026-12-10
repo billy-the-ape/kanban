@@ -2881,7 +2881,7 @@ export class PrCommentAutomationService {
 			record.accessScopeId,
 			snapshot,
 			nowMs,
-			automation.dispatch?.dispatchId,
+			failedDispatch?.dispatchId,
 		);
 		if (outcome.status === "held") {
 			return { ok: false, error: outcome.reason, dispatched: false };
