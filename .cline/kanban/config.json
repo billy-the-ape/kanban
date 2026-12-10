@@ -58,6 +58,7 @@
     "setup": {
       "migrate": null,
       "seed": null
-    }
+    },
+    "shareSafeForWan": false
   }
 }

@@ -198,3 +198,48 @@ describe("PreviewGatewaySessions", () => {
 		expect(sessions.validate(token, HOST_A, "gen-9")).toBe("unknown");
 	});
 });
+
+describe("PreviewGatewaySessions share bindings (ER-06)", () => {
+	it("carries the share binding through validation and reports none for operator sessions", () => {
+		const { sessions } = clocked();
+		const shareToken = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const operatorToken = sessions.issue(HOST_A, "gen-1");
+
+		const shareValidation = sessions.validateDetailed(shareToken, HOST_A, "gen-1");
+		expect(shareValidation).toEqual({ status: "ok", share: { grantId: "grant-1", audienceId: "tailnet" } });
+		const operatorValidation = sessions.validateDetailed(operatorToken, HOST_A, "gen-1");
+		expect(operatorValidation).toEqual({ status: "ok", share: null });
+	});
+
+	it("closing a grant's share sockets ends its tunnels but keeps the records for the revoked state", () => {
+		const { sessions } = clocked();
+		const shareToken = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		const operatorSocket = new PassThrough();
+		const shareSocket = new PassThrough();
+		expect(sessions.trackSocket("gen-1", operatorSocket)).toBe(true);
+		expect(sessions.trackSocket("gen-1", shareSocket, shareToken)).toBe(true);
+
+		expect(sessions.closeShareSocketsByGrant("grant-1")).toBe(1);
+		expect(shareSocket.destroyed).toBe(true);
+		// The destroyed socket's close event untracks it, exactly as the runtime does.
+		shareSocket.emit("close");
+		// The operator's tunnel of the same generation is untouched...
+		expect(operatorSocket.destroyed).toBe(false);
+		expect(sessions.liveUpgradeCount("gen-1")).toBe(1);
+		// ...and the share session record survives so the next request can be
+		// answered with the distinct "revoked" state instead of "session required".
+		expect(sessions.validateDetailed(shareToken, HOST_A, "gen-1")).toEqual({
+			status: "ok",
+			share: { grantId: "grant-1", audienceId: "tailnet" },
+		});
+	});
+
+	it("lists share sessions for the expiry sweep and drops them individually", () => {
+		const { sessions } = clocked();
+		const shareToken = sessions.issue(HOST_A, "gen-1", null, { grantId: "grant-1", audienceId: "tailnet" });
+		sessions.issue(HOST_A, "gen-1");
+		expect(sessions.listShareSessions()).toEqual([{ token: shareToken, grantId: "grant-1" }]);
+		sessions.dropSession(shareToken);
+		expect(sessions.listShareSessions()).toEqual([]);
+	});
+});

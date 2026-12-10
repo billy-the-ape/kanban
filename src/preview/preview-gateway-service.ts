@@ -25,11 +25,14 @@ import type { Duplex } from "node:stream";
 import {
 	PREVIEW_GATEWAY_BOOTSTRAP_PATH,
 	PREVIEW_GATEWAY_ROUTE_PREFIX,
+	PREVIEW_GATEWAY_SHARE_PATH,
 	type PreviewGatewayAccessPolicy,
 	type PreviewGatewayAccessResult,
 	type PreviewGatewayBridge,
 	type PreviewGatewayTarget,
 	type PreviewGatewayUpstream,
+	type PreviewShareBridge,
+	type PreviewShareGrantView,
 } from "./preview-gateway-contract";
 import {
 	isSafeInternalRedirectPath,
@@ -49,9 +52,22 @@ import { PreviewGatewayRegistry } from "./preview-gateway-registry";
 import {
 	buildPreviewSessionCookie,
 	PreviewGatewaySessions,
+	type PreviewSessionShareBinding,
 	readPreviewSessionCookie,
 } from "./preview-gateway-sessions";
 import type { PreviewGatewaySettings } from "./preview-gateway-settings";
+import { type PreviewShareGrantLookup, PreviewShareGrantStore, previewShareGrantState } from "./preview-share-grants";
+import {
+	authenticateShareEdgeRequest,
+	findShareAudience,
+	isWorkspaceShareEligible,
+	type PreviewSharePolicy,
+	shareAudienceSummaries,
+	shareEdgeProofHeaderNames,
+} from "./preview-share-policy";
+
+/** How often the expiry sweep checks share sessions against their grants. */
+const PREVIEW_SHARE_SWEEP_INTERVAL_MS = 30_000;
 
 /** Bootstrap bodies are tiny form payloads; anything larger is refused unread. */
 const MAX_BOOTSTRAP_BODY_BYTES = 4096;
@@ -76,19 +92,26 @@ export interface PreviewGatewayServiceDeps {
 	resolveCurrentPolicy: () => PreviewGatewayAccessPolicy;
 	/** The exact board origin allowed to frame/bootstrap previews. */
 	boardOrigin: string;
+	/**
+	 * ER-06: the administrator's network-sharing policy. Null (or disabled) keeps
+	 * the gateway exactly as ER-02 shipped it: the share lane refuses, and no
+	 * share grant can be created.
+	 */
+	sharePolicy?: PreviewSharePolicy | null;
 	warn: (message: string) => void;
 	/** Injectable so unit tests drive the pipeline without TLS material twice removed. */
 	now?: () => number;
 }
 
 export interface RunningPreviewGateway {
-	readonly bridge: PreviewGatewayBridge;
+	/** The lifecycle bridge; also the ER-06 share bridge (one service, two faces). */
+	readonly bridge: PreviewGatewayBridge & PreviewShareBridge;
 	readonly port: number;
 	readonly wildcardOrigin: string;
 	close: () => Promise<void>;
 }
 
-export class PreviewGatewayService implements PreviewGatewayBridge {
+export class PreviewGatewayService implements PreviewGatewayBridge, PreviewShareBridge {
 	readonly enabled = true;
 	readonly disabledReason: string | null = null;
 
@@ -99,6 +122,10 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 	private server: ReturnType<typeof createHttpsServer> | null = null;
 	private listeningPort: number;
 	private closing = false;
+	private readonly sharePolicy: PreviewSharePolicy | null;
+	private readonly shareGrants: PreviewShareGrantStore | null;
+	private readonly now: () => number;
+	private shareSweepTimer: ReturnType<typeof setInterval> | null = null;
 
 	constructor(private readonly deps: PreviewGatewayServiceDeps) {
 		const suffix = deps.settings.suffix;
@@ -109,6 +136,21 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 		this.registry = new PreviewGatewayRegistry(suffix, deps.settings.port);
 		this.grants = new PreviewGatewayGrants(deps.now);
 		this.sessions = new PreviewGatewaySessions(deps.now);
+		this.now = deps.now ?? (() => Date.now());
+		this.sharePolicy = deps.sharePolicy ?? null;
+		this.shareGrants = this.sharePolicy ? new PreviewShareGrantStore(this.now) : null;
+		if (this.sharePolicy?.enabled) {
+			// Expiry is lazy on the request path, but a share session whose grant
+			// expired must not keep an open tunnel: the sweep drops those sessions
+			// and closes their sockets even while nobody navigates.
+			this.shareSweepTimer = setInterval(() => this.sweepShareGrants(), PREVIEW_SHARE_SWEEP_INTERVAL_MS);
+			this.shareSweepTimer.unref?.();
+		}
+	}
+
+	/** ER-06: headers the proxy must strip so edge proofs never reach task code. */
+	private get edgeProofHeaders(): readonly string[] {
+		return this.sharePolicy ? shareEdgeProofHeaderNames(this.sharePolicy) : [];
 	}
 
 	get wildcardOrigin(): string {
@@ -135,6 +177,9 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 	onGenerationRetired(generationId: string): void {
 		this.registry.retireByGeneration(generationId);
 		this.grants.revokeByGeneration(generationId);
+		// ER-06: every share grant of the generation dies with it — Stop, Restart,
+		// task cleanup, and project removal all reach this lane.
+		this.shareGrants?.revokeByGeneration(generationId);
 		// Closes live upgrades too: "revoke the grant and session, close upgrades".
 		this.sessions.revokeByGeneration(generationId);
 	}
@@ -151,6 +196,7 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 			return;
 		}
 		this.grants.revokeByWorkspaceHostnamePredicate((hostname) => hosts.has(hostname));
+		this.shareGrants?.revokeByHostnamePredicate((hostname) => hosts.has(hostname));
 		this.sessions.revokeByHostnamePredicate((hostname) => hosts.has(hostname));
 	}
 
@@ -214,6 +260,7 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 	revokeAll(reason: string): void {
 		this.deps.warn(`preview gateway revoking all grants/sessions: ${reason}`);
 		this.grants.revokeAll();
+		this.shareGrants?.revokeAll();
 		this.sessions.revokeAll();
 	}
 
@@ -253,8 +300,13 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 
 	async close(): Promise<void> {
 		this.closing = true;
+		if (this.shareSweepTimer) {
+			clearInterval(this.shareSweepTimer);
+			this.shareSweepTimer = null;
+		}
 		this.sessions.closeAllSockets();
 		this.grants.revokeAll();
+		this.shareGrants?.revokeAll();
 		this.sessions.revokeAll();
 		this.registry.retireAll();
 		const server = this.server;
@@ -320,6 +372,22 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 				respondGatewayError(response, 405, "bootstrap is POST-only", "open the preview from Kanban again.");
 				return;
 			}
+			if (pathname === PREVIEW_GATEWAY_SHARE_PATH) {
+				// ER-06: the share lane. GET serves the token-free join page (the
+				// grant token rides in the URL fragment, never in a server log);
+				// POST redeems it for a share session after the edge identity is
+				// verified. Nothing else may use this path.
+				if (request.method === "GET" || request.method === "HEAD") {
+					respondShareJoinPage(response);
+					return;
+				}
+				if (request.method === "POST") {
+					await this.handleShareJoin(request, response, target);
+					return;
+				}
+				respondGatewayError(response, 405, "share lane is GET/POST-only", "open the share link from Kanban again.");
+				return;
+			}
 			// Reserved prefix: never proxied, so an upstream cannot host this path.
 			respondGatewayError(response, 404, "reserved route", "this path belongs to the Kanban preview gateway.");
 			return;
@@ -343,17 +411,29 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 		}
 
 		const sessionToken = readPreviewSessionCookie(headerValue(request.headers.cookie));
-		const validation = this.sessions.validate(sessionToken, target.hostname, target.generationId);
-		if (validation !== "ok") {
+		const validation = this.sessions.validateDetailed(sessionToken, target.hostname, target.generationId);
+		if (validation.status !== "ok") {
 			respondGatewayError(
 				response,
 				401,
 				"session required",
-				validation === "absent"
+				validation.status === "absent"
 					? "open the preview from Kanban to start a session."
 					: "the preview session is not valid for this host or generation; open the preview from Kanban again.",
 			);
 			return;
+		}
+
+		// ER-06: a share session is re-checked on *every* request — the grant must
+		// still be active for this exact generation, and the request must still
+		// carry the audience's trusted-edge identity. "A URL alone must not grant
+		// access" holds here, not just at join time.
+		if (validation.share !== null) {
+			const shareCheck = this.validateShareSession(validation.share, target, request);
+			if (!shareCheck.ok) {
+				respondGatewayError(response, 401, "share access refused", shareCheck.reason);
+				return;
+			}
 		}
 
 		await proxyPreviewHttpRequest(request, response, {
@@ -361,6 +441,7 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 			previewOrigin,
 			boardOrigin: this.deps.boardOrigin,
 			limiter: this.limiter,
+			edgeProofHeaders: this.edgeProofHeaders,
 			warn: this.deps.warn,
 		});
 	}
@@ -456,13 +537,24 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 			return;
 		}
 		const sessionToken = readPreviewSessionCookie(headerValue(request.headers.cookie));
-		const validation = this.sessions.validate(sessionToken, target.hostname, target.generationId);
-		if (validation !== "ok") {
+		const validation = this.sessions.validateDetailed(sessionToken, target.hostname, target.generationId);
+		if (validation.status !== "ok") {
 			socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
 			socket.destroy();
 			return;
 		}
-		if (!this.sessions.trackSocket(target.generationId, socket)) {
+		// ER-06: upgrades carry the same per-request share check as HTTP — a share
+		// grant that expired or was revoked mid-tunnel must not keep streaming.
+		if (validation.share !== null) {
+			const shareCheck = this.validateShareSession(validation.share, target, request);
+			if (!shareCheck.ok) {
+				this.deps.warn(`preview share upgrade refused for ${target.hostname}: ${shareCheck.reason}`);
+				socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+				socket.destroy();
+				return;
+			}
+		}
+		if (!this.sessions.trackSocket(target.generationId, socket, sessionToken)) {
 			socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
 			socket.destroy();
 			return;
@@ -471,8 +563,278 @@ export class PreviewGatewayService implements PreviewGatewayBridge {
 			target,
 			previewOrigin,
 			limiter: this.limiter,
+			edgeProofHeaders: this.edgeProofHeaders,
 			warn: this.deps.warn,
 		});
+	}
+
+	// --- ER-06: network sharing ---------------------------------------------
+
+	get shareEnabled(): boolean {
+		return this.sharePolicy?.enabled === true;
+	}
+
+	shareDisabledReason(): string | null {
+		return this.sharePolicy?.disabledReason ?? "network sharing is not configured on this gateway.";
+	}
+
+	sharePolicySummary(): { audiences: { id: string; label: string; network: string }[]; maxGrantLifetimeMs: number } {
+		if (!this.sharePolicy) {
+			return { audiences: [], maxGrantLifetimeMs: 0 };
+		}
+		return {
+			audiences: shareAudienceSummaries(this.sharePolicy).map((audience) => ({
+				id: audience.id,
+				label: audience.label,
+				network: audience.network,
+			})),
+			maxGrantLifetimeMs: this.sharePolicy.maxGrantLifetimeMs,
+		};
+	}
+
+	isProjectShareEligible(workspaceId: string, workspacePath: string | null): boolean {
+		if (!this.sharePolicy) {
+			return false;
+		}
+		return isWorkspaceShareEligible(this.sharePolicy, { workspaceId, workspacePath });
+	}
+
+	async createShareGrant(input: {
+		workspaceId: string;
+		workspacePath: string | null;
+		taskId: string;
+		audienceId: string;
+		lifetimeMs: number;
+		wanProfileApproved: boolean;
+	}): Promise<{ ok: true; shareId: string; url: string; expiresAt: number } | { ok: false; reason: string }> {
+		const policy = this.sharePolicy;
+		if (!policy?.enabled) {
+			return {
+				ok: false,
+				reason: this.shareDisabledReason() ?? "network sharing is not configured on this gateway.",
+			};
+		}
+		if (!isWorkspaceShareEligible(policy, { workspaceId: input.workspaceId, workspacePath: input.workspacePath })) {
+			return { ok: false, reason: "this project is not on the network-sharing allowlist." };
+		}
+		const audience = findShareAudience(policy, input.audienceId);
+		if (!audience) {
+			return { ok: false, reason: "that audience is not configured on this gateway." };
+		}
+		if (audience.network === "wan" && !input.wanProfileApproved) {
+			// The plan's WAN rule: an internet-facing audience is only ever opened
+			// for a profile whose dev surface the operator explicitly approved as
+			// share-safe. The tRPC layer reads the profile; the gateway refuses
+			// without its vouch, because dev servers expose source, maps, and
+			// diagnostics by default.
+			return {
+				ok: false,
+				reason:
+					"WAN sharing requires a preview profile with explicitly approved share-safe exposure (shareSafeForWan).",
+			};
+		}
+		const target = this.registry.findByTask(input.workspaceId, input.taskId);
+		if (!target) {
+			return { ok: false, reason: "this task has no live preview hostname; start the environment first." };
+		}
+		if (!this.deps.isGenerationLive(target)) {
+			this.onGenerationRetired(target.generationId);
+			return { ok: false, reason: "the preview generation ended; start the environment again." };
+		}
+		const issued = this.shareGrants?.issue({
+			hostname: target.hostname,
+			generationId: target.generationId,
+			workspaceId: input.workspaceId,
+			taskId: input.taskId,
+			audienceId: audience.id,
+			ttlMs: input.lifetimeMs,
+			maxLifetimeMs: policy.maxGrantLifetimeMs,
+		}) ?? { ok: false as const, reason: "the share store is unavailable." };
+		if (!issued.ok) {
+			return { ok: false, reason: issued.reason };
+		}
+		// The token rides in the URL *fragment*: browsers never send it to a
+		// server, so it stays out of access logs, and the link still grants
+		// nothing without the audience's edge identity.
+		const url = `${previewOriginFor(target, this.listeningPort)}${PREVIEW_GATEWAY_SHARE_PATH}#${issued.grant.token}`;
+		this.deps.warn(
+			`preview share grant ${issued.grant.id} created for ${target.hostname} (audience ${audience.id}, ${Math.round(input.lifetimeMs / 1000)}s).`,
+		);
+		return { ok: true, shareId: issued.grant.id, url, expiresAt: issued.grant.expiresAt };
+	}
+
+	listShareGrants(workspaceId: string, taskId: string): PreviewShareGrantView[] {
+		const policy = this.sharePolicy;
+		const grants = this.shareGrants?.listForTask(workspaceId, taskId) ?? [];
+		return grants.map((grant) => ({
+			id: grant.id,
+			audienceId: grant.audienceId,
+			audienceLabel: policy
+				? (findShareAudience(policy, grant.audienceId)?.label ?? grant.audienceId)
+				: grant.audienceId,
+			generationId: grant.generationId,
+			createdAt: grant.createdAt,
+			expiresAt: grant.expiresAt,
+			state: grant.state,
+		}));
+	}
+
+	revokeShareGrant(workspaceId: string, taskId: string, shareId: string): { revoked: boolean; reason: string | null } {
+		const shareGrants = this.shareGrants;
+		const grant = shareGrants?.lookupById(shareId) ?? null;
+		if (!shareGrants || !grant) {
+			return { revoked: false, reason: "that share no longer exists on this gateway." };
+		}
+		if (grant.workspaceId !== workspaceId || grant.taskId !== taskId) {
+			return { revoked: false, reason: "that share belongs to a different task." };
+		}
+		const revoked = shareGrants.revokeById(shareId);
+		if (revoked) {
+			// Closes the live tunnels now; the session records stay just long
+			// enough for the next request to receive the distinct "revoked" state,
+			// and the sweep drops them.
+			this.sessions.closeShareSocketsByGrant(shareId);
+			this.deps.warn(`preview share grant ${shareId} revoked by the operator.`);
+			return { revoked: true, reason: null };
+		}
+		return { revoked: false, reason: "that share was already revoked." };
+	}
+
+	/**
+	 * The per-request share check: the grant must still be active for this exact
+	 * host/generation, the audience must still be configured, and the request
+	 * must carry the audience's trusted-edge identity. Never echoes the token or
+	 * the identity value.
+	 */
+	private validateShareSession(
+		binding: PreviewSessionShareBinding,
+		target: PreviewGatewayTarget,
+		request: IncomingMessage,
+	): { ok: true } | { ok: false; reason: string } {
+		const policy = this.sharePolicy;
+		if (!policy?.enabled || !this.shareGrants) {
+			return { ok: false, reason: "network sharing is no longer configured on this gateway." };
+		}
+		const grant = this.shareGrants.lookupById(binding.grantId);
+		if (!grant) {
+			return { ok: false, reason: "that share link no longer exists; ask the operator to share it again." };
+		}
+		const state = previewShareGrantState(grant, this.now());
+		if (state === "revoked") {
+			return { ok: false, reason: "the operator revoked this share link." };
+		}
+		if (state === "expired") {
+			return { ok: false, reason: "this share link has expired." };
+		}
+		if (grant.hostname !== target.hostname || grant.generationId !== target.generationId) {
+			return { ok: false, reason: "that share link belongs to a different preview generation." };
+		}
+		const audience = findShareAudience(policy, binding.audienceId);
+		if (!audience) {
+			return { ok: false, reason: "the audience for this share is no longer configured." };
+		}
+		const auth = authenticateShareEdgeRequest(policy, audience, request.headers);
+		if (!auth.ok) {
+			return { ok: false, reason: shareEdgeFailureMessage(auth.reason) };
+		}
+		return { ok: true };
+	}
+
+	/**
+	 * ER-06: expiry is lazy on the request path, but an open WebSocket must not
+	 * keep streaming through an expired or revoked grant. The sweep drops those
+	 * sessions (closing their sockets) without touching operator sessions.
+	 */
+	private sweepShareGrants(): void {
+		if (this.closing || !this.shareGrants) {
+			return;
+		}
+		this.shareGrants.sweep();
+		for (const session of this.sessions.listShareSessions()) {
+			const grant = this.shareGrants.lookupById(session.grantId);
+			const state = grant ? previewShareGrantState(grant, this.now()) : "expired";
+			if (state !== "active") {
+				this.sessions.dropSession(session.token);
+			}
+		}
+	}
+
+	/**
+	 * ER-06: redeem a share join token for a generation-scoped share session.
+	 * The token is verified against the grant store, the grant against this
+	 * exact generation, and the recipient against the audience's edge identity
+	 * — in that order, and every failure is a distinct operator-facing state.
+	 */
+	private async handleShareJoin(
+		request: IncomingMessage,
+		response: ServerResponse,
+		target: PreviewGatewayTarget,
+	): Promise<void> {
+		const policy = this.sharePolicy;
+		if (!policy?.enabled || !this.shareGrants) {
+			respondShareJoinError(
+				response,
+				410,
+				"sharing disabled",
+				this.shareDisabledReason() ?? "network sharing is not configured on this gateway.",
+			);
+			return;
+		}
+		const body = await readSmallBody(request);
+		if (body === null) {
+			respondShareJoinError(response, 413, "join body too large", "the share join request was unexpectedly large.");
+			return;
+		}
+		const lookup: PreviewShareGrantLookup = this.shareGrants.lookupByToken(parseShareJoinToken(body));
+		if (!lookup.ok) {
+			respondShareJoinError(response, 401, "share refused", shareJoinFailureMessage(lookup.reason));
+			return;
+		}
+		const grant = lookup.grant;
+		if (grant.hostname !== target.hostname || grant.generationId !== target.generationId) {
+			respondShareJoinError(
+				response,
+				401,
+				"share refused",
+				"that share link belongs to a different preview generation; ask the operator to share it again.",
+			);
+			return;
+		}
+		const audience = findShareAudience(policy, grant.audienceId);
+		if (!audience) {
+			respondShareJoinError(
+				response,
+				401,
+				"share refused",
+				"the audience for this share is no longer configured; ask the operator to share it again.",
+			);
+			return;
+		}
+		const auth = authenticateShareEdgeRequest(policy, audience, request.headers);
+		if (!auth.ok) {
+			this.deps.warn(`preview share join refused for ${target.hostname}: ${auth.reason}`);
+			respondShareJoinError(response, 401, "share refused", shareEdgeFailureMessage(auth.reason));
+			return;
+		}
+		const sessionToken = this.sessions.issue(
+			target.hostname,
+			target.generationId,
+			readPreviewSessionCookie(headerValue(request.headers.cookie)),
+			{
+				grantId: grant.id,
+				audienceId: audience.id,
+			},
+		);
+		const destination = normalizePurposePath(isSafeInternalRedirectPath(target.entryPath) ? target.entryPath : "/");
+		response.writeHead(200, {
+			"Content-Type": "application/json; charset=utf-8",
+			"Cache-Control": "no-store",
+			"Referrer-Policy": "no-referrer",
+			"X-Content-Type-Options": "nosniff",
+			"Set-Cookie": buildPreviewSessionCookie(sessionToken, true),
+		});
+		// The token is never echoed: only the destination the page should navigate to.
+		response.end(JSON.stringify({ ok: true, destination }));
 	}
 }
 
@@ -553,6 +915,145 @@ export function parseBootstrapGrant(body: string): string | null {
 	return null;
 }
 
+/** ER-06: the join page's HTML — deliberately token-free; the token is a fragment. */
+function respondShareJoinPage(response: ServerResponse): void {
+	response.writeHead(200, {
+		"Content-Type": "text/html; charset=utf-8",
+		"Cache-Control": "no-store",
+		"Referrer-Policy": "no-referrer",
+		"X-Content-Type-Options": "nosniff",
+	});
+	response.end(SHARE_JOIN_PAGE_HTML);
+}
+
+function respondShareJoinError(response: ServerResponse, status: number, code: string, detail: string): void {
+	response.writeHead(status, {
+		"Content-Type": "application/json; charset=utf-8",
+		"Cache-Control": "no-store",
+		"Referrer-Policy": "no-referrer",
+		"X-Content-Type-Options": "nosniff",
+	});
+	// The reason text is operator-facing and carries no token and no identity.
+	response.end(JSON.stringify({ ok: false, code, reason: detail }));
+}
+
+/** Accepts the join page's JSON post or a form post; both `token`. */
+export function parseShareJoinToken(body: string): string | null {
+	const trimmed = body.trim();
+	if (trimmed.startsWith("{")) {
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			if (parsed !== null && typeof parsed === "object" && "token" in parsed) {
+				const value = (parsed as { token: unknown }).token;
+				return typeof value === "string" ? value : null;
+			}
+			return null;
+		} catch {
+			return null;
+		}
+	}
+	for (const pair of trimmed.split("&")) {
+		const eq = pair.indexOf("=");
+		if (eq < 0) {
+			continue;
+		}
+		if (pair.slice(0, eq) !== "token") {
+			continue;
+		}
+		try {
+			return decodeURIComponent(pair.slice(eq + 1));
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+
+function shareJoinFailureMessage(reason: "unknown" | "expired" | "revoked"): string {
+	switch (reason) {
+		case "expired":
+			return "this share link has expired; ask the operator to share the preview again.";
+		case "revoked":
+			return "the operator revoked this share link; ask them to share the preview again.";
+		default:
+			return "that share link was not recognized; ask the operator to share the preview again.";
+	}
+}
+
+function shareEdgeFailureMessage(reason: "missing-edge-proof" | "bad-edge-proof" | "identity-not-allowed"): string {
+	switch (reason) {
+		case "missing-edge-proof":
+			return "this request did not arrive through the configured network edge; open the link from a device on the audience's network.";
+		case "bad-edge-proof":
+			return "the network edge did not authenticate this request; contact the deployment administrator.";
+		default:
+			return "your identity is not allowed for this audience; ask the operator for access.";
+	}
+}
+
+const SHARE_JOIN_PAGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kanban preview share</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1f2428; color: #e6edf3; font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; padding: 2rem; }
+  .refused { color: #f85149; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Opening the shared preview…</h1>
+  <p id="status" role="status">Checking your access through the network edge…</p>
+</main>
+<script>
+(function () {
+  var status = document.getElementById("status");
+  var token = "";
+  try {
+    token = decodeURIComponent((location.hash || "").slice(1));
+  } catch (error) {
+    token = "";
+  }
+  if (!token) {
+    status.className = "refused";
+    status.textContent = "This share link is missing its access fragment; ask the operator to copy the full link.";
+    return;
+  }
+  fetch("/__kanban/share", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: token }),
+    credentials: "same-origin",
+  })
+    .then(function (response) {
+      return response.json().then(function (data) {
+        return { status: response.status, data: data };
+      }, function () {
+        return { status: response.status, data: null };
+      });
+    })
+    .then(function (result) {
+      if (result.status === 200 && result.data && result.data.ok && typeof result.data.destination === "string") {
+        // Drop the fragment from history before navigating, then enter the app.
+        history.replaceState(null, "", location.pathname);
+        location.replace(result.data.destination);
+        return;
+      }
+      status.className = "refused";
+      status.textContent = (result.data && result.data.reason) || "Access was refused for this share link.";
+    })
+    .catch(function () {
+      status.className = "refused";
+      status.textContent = "The preview gateway could not be reached.";
+    });
+})();
+</script>
+</body>
+</html>`;
+
 function bootstrapFailureMessage(reason: PreviewGrantFailure): string {
 	switch (reason) {
 		case "consumed":
@@ -583,6 +1084,8 @@ export async function startPreviewGateway(deps: {
 	isGenerationLive: (target: PreviewGatewayTarget) => boolean;
 	resolveCurrentPolicy: () => PreviewGatewayAccessPolicy;
 	boardOrigin: string;
+	/** ER-06: the administrator's share policy; null keeps sharing off. */
+	sharePolicy?: PreviewSharePolicy | null;
 	warn: (message: string) => void;
 }): Promise<RunningPreviewGateway | null> {
 	if (!deps.settings.enabled) {
@@ -594,6 +1097,7 @@ export async function startPreviewGateway(deps: {
 		isGenerationLive: deps.isGenerationLive,
 		resolveCurrentPolicy: deps.resolveCurrentPolicy,
 		boardOrigin: deps.boardOrigin,
+		sharePolicy: deps.sharePolicy ?? null,
 		warn: deps.warn,
 	});
 	try {

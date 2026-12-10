@@ -122,6 +122,10 @@ export function getKanbanPreviewProfile(): RuntimePreviewProfile {
 		dependencies: buildKanbanPreviewDependencyPolicy(),
 		services: [],
 		setup: { migrate: null, seed: null },
+		// ER-06: Kanban previews Kanban, and a dev-server profile is never approved for an
+		// internet-facing audience on its own: sharing stays to the private gateway and the
+		// configured LAN/tailnet audiences unless an operator explicitly approves a profile.
+		shareSafeForWan: false,
 	};
 }
 

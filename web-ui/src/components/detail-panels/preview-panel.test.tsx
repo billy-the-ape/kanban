@@ -25,6 +25,10 @@ const api = vi.hoisted(() => ({
 	restartTaskEnvironment: vi.fn(),
 	openGatewayEnvironment: vi.fn(),
 	saveTaskOverride: vi.fn(),
+	getSharePolicy: vi.fn(),
+	listEnvironmentShares: vi.fn(),
+	shareEnvironment: vi.fn(),
+	revokeEnvironmentShare: vi.fn(),
 }));
 const notifyError = vi.hoisted(() => vi.fn());
 
@@ -41,6 +45,10 @@ vi.mock("@/runtime/trpc-client", () => ({
 			restartTaskEnvironment: { mutate: api.restartTaskEnvironment },
 			openGatewayEnvironment: { mutate: api.openGatewayEnvironment },
 			saveTaskOverride: { mutate: api.saveTaskOverride },
+			getSharePolicy: { query: api.getSharePolicy },
+			listEnvironmentShares: { query: api.listEnvironmentShares },
+			shareEnvironment: { mutate: api.shareEnvironment },
+			revokeEnvironmentShare: { mutate: api.revokeEnvironmentShare },
 		},
 	}),
 }));
@@ -188,6 +196,30 @@ beforeEach(() => {
 	});
 	api.openGatewayEnvironment.mockResolvedValue(makePreviewGatewayOpen());
 	api.saveTaskOverride.mockResolvedValue(makePreviewOverrideSave());
+	// ER-06: sharing off by default in this suite; the share-action test enables it.
+	api.getSharePolicy.mockResolvedValue({
+		ok: true,
+		enabled: false,
+		reason: "Network sharing is not enabled.",
+		audiences: [],
+		maxGrantLifetimeMs: null,
+	});
+	api.listEnvironmentShares.mockResolvedValue({ ok: true, taskId: "task-1", grants: [], reason: null });
+	api.shareEnvironment.mockResolvedValue({
+		ok: false,
+		taskId: "task-1",
+		shareId: null,
+		url: null,
+		expiresAt: null,
+		reason: "Network sharing is not enabled.",
+	});
+	api.revokeEnvironmentShare.mockResolvedValue({
+		ok: false,
+		taskId: "task-1",
+		shareId: "share-1",
+		revoked: false,
+		reason: "Network sharing is not enabled.",
+	});
 });
 
 afterEach(() => {
@@ -1019,5 +1051,36 @@ describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
 		click(byAttr("data-preview-save-override"));
 		await flush();
 		expect(byAttr("data-preview-save-message")?.textContent).toContain("next Start or Restart");
+	});
+});
+
+describe("PreviewPanel: the share action (ER-06)", () => {
+	const enabledPolicy = {
+		ok: true,
+		enabled: true,
+		reason: null,
+		audiences: [{ id: "tailnet", label: "Tailnet members", network: "tailnet" as const }],
+		maxGrantLifetimeMs: 3_600_000,
+	};
+
+	it("hides Share while the generation is stopped, even when sharing is enabled", async () => {
+		api.getSharePolicy.mockResolvedValue(enabledPolicy);
+		setReads(statusResponse({ state: "stopped" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).toBeNull();
+	});
+
+	it("offers Share for a live generation when sharing is enabled", async () => {
+		api.getSharePolicy.mockResolvedValue(enabledPolicy);
+		setReads(statusResponse({ state: "ready", generationId: "gen-1", gatewayUrl: "https://abc.preview.test" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).not.toBeNull();
+	});
+
+	it("hides the share action entirely when the deployment has sharing off", async () => {
+		setReads(statusResponse({ state: "ready", generationId: "gen-1", gatewayUrl: "https://abc.preview.test" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).toBeNull();
+		expect(api.getSharePolicy).toHaveBeenCalled();
 	});
 });

@@ -28,6 +28,7 @@ import {
 	Minimize2,
 	RefreshCw,
 	RotateCw,
+	Share2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -35,12 +36,14 @@ import { notifyError } from "@/components/app-toaster";
 import { PreviewEnvironmentEditor } from "@/components/detail-panels/preview-environment-editor";
 import { PreviewFrame, type PreviewFrameAuthorization } from "@/components/detail-panels/preview-frame";
 import { PreviewLogs } from "@/components/detail-panels/preview-logs";
+import { PreviewShareDialog } from "@/components/detail-panels/preview-share-dialog";
 import { PreviewNotice, PreviewSection } from "@/components/shared/preview-environment-primitives";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { type PreviewActionName, usePreviewEnvironment } from "@/hooks/use-preview-environment";
+import { usePreviewSharing } from "@/hooks/use-preview-sharing";
 import { buildPreviewFrameName, navigatePreviewFrame, openPreviewInNewTab } from "@/preview/preview-bootstrap";
 import {
 	describePreviewHost,
@@ -108,6 +111,11 @@ export function PreviewPanel({
 		saveOverride,
 		resetData,
 	} = usePreviewEnvironment({ workspaceId, taskId, visible });
+	// ER-06: the share policy/grants read and the share/revoke mutations. The
+	// dialog only renders the share action when the policy says this workspace
+	// may share, so a deployment without sharing pays for one small read.
+	const sharing = usePreviewSharing({ workspaceId, taskId, visible });
+	const [shareDialogOpen, setShareDialogOpen] = useState(false);
 
 	const [authorization, setAuthorization] = useState<PreviewFrameAuthorization | null>(null);
 	const [openResult, setOpenResult] = useState<RuntimePreviewGatewayOpenResponse | null>(null);
@@ -434,6 +442,21 @@ export function PreviewPanel({
 								</Tooltip>
 							</>
 						) : null}
+						{/* ER-06: only an eligible ready generation gets a share action,
+						    and only when the deployment configured sharing for this project. */}
+						{sharing.policy?.enabled && live ? (
+							<Tooltip content="Share this preview with a configured audience" side="bottom">
+								<Button
+									variant="ghost"
+									size="sm"
+									icon={<Share2 size={14} />}
+									className={cn("h-5", mobile && "min-h-11")}
+									aria-label="Share this preview"
+									onClick={() => setShareDialogOpen(true)}
+									data-preview-share
+								/>
+							</Tooltip>
+						) : null}
 						<Tooltip content="Open in new tab" side="bottom">
 							<Button
 								variant="ghost"
@@ -715,6 +738,7 @@ export function PreviewPanel({
 						) : null}
 					</PreviewSection>
 				</div>
+				<PreviewShareDialog open={shareDialogOpen} onOpenChange={setShareDialogOpen} sharing={sharing} />
 			</div>
 		</TooltipProvider>
 	);

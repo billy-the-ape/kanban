@@ -5069,6 +5069,14 @@ export const runtimePreviewProfileSchema = z.object({
 	dependencies: runtimePreviewDependencyPolicySchema,
 	services: z.array(runtimePreviewServiceSchema),
 	setup: runtimePreviewSetupSchema,
+	/**
+	 * ER-06: the operator's explicit approval that this profile's dev surface is
+	 * share-safe over an internet-facing ingress. Defaults to false: WAN sharing
+	 * is refused for every profile that has not been approved here, because dev
+	 * servers can expose source, maps, file-related endpoints, and diagnostics.
+	 * Project-level only — a task override can never widen it.
+	 */
+	shareSafeForWan: z.boolean(),
 });
 export type RuntimePreviewProfile = z.infer<typeof runtimePreviewProfileSchema>;
 
@@ -5094,6 +5102,8 @@ export const runtimePreviewProfileSaveSchema = z.object({
 	dependencies: runtimePreviewDependencyPolicySchema.nullable().optional(),
 	services: z.array(runtimePreviewServiceSchema).nullable().optional(),
 	setup: runtimePreviewSetupSchema.nullable().optional(),
+	/** ER-06: operator approval for WAN sharing; `false`/omitted keeps the profile private. */
+	shareSafeForWan: z.boolean().optional(),
 });
 export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
 
@@ -5135,6 +5145,8 @@ export const runtimePreviewEffectiveProfileSchema = z.object({
 	dependencies: runtimePreviewDependencyPolicySchema,
 	services: z.array(runtimePreviewServiceSchema),
 	setup: runtimePreviewSetupSchema,
+	/** ER-06: the approval the share path reads (project-level; overrides never carry it). */
+	shareSafeForWan: z.boolean(),
 	limits: z.object({
 		cpus: z.number(),
 		memoryMb: z.number().int(),
@@ -5385,6 +5397,110 @@ export const runtimePreviewGatewayOpenResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
+
+// ── ER-06: network sharing ────────────────────────────────────────────────
+//
+// Sharing is a deployment-owned extension of the ER-02 gateway: an operator
+// (from the board, behind normal access) publishes one ready generation to a
+// configured audience for a bounded lifetime, and revokes it at any time.
+// Nothing here carries a grant token — the join link lives in the response's
+// `url`, and access is bound to the edge identity policy at the gateway.
+
+/** The network an audience represents; WAN audiences need a share-safe profile. */
+export const runtimePreviewShareAudienceNetworkSchema = z.enum(["lan", "tailnet", "wan"]);
+export type RuntimePreviewShareAudienceNetwork = z.infer<typeof runtimePreviewShareAudienceNetworkSchema>;
+
+/** One configured audience, as the operator sees it (never the identity policy itself). */
+export const runtimePreviewShareAudienceSchema = z.object({
+	id: z.string(),
+	label: z.string(),
+	network: runtimePreviewShareAudienceNetworkSchema,
+});
+export type RuntimePreviewShareAudience = z.infer<typeof runtimePreviewShareAudienceSchema>;
+
+/**
+ * What this workspace may share right now. `eligible` false means the policy is
+ * configured but this project is not on its list (or the gateway is off); the
+ * reasons say which, in the runtime's own words.
+ */
+export const runtimePreviewSharePolicyResponseSchema = z.object({
+	ok: z.boolean(),
+	/** True when sharing is configured, this gateway serves it, and this project is eligible. */
+	enabled: z.boolean(),
+	/** Why sharing is unavailable, in one operator-facing sentence (null when enabled). */
+	reason: z.string().nullable(),
+	/** Configured audiences, in configuration order. */
+	audiences: z.array(runtimePreviewShareAudienceSchema),
+	/** The longest lifetime an operator may request (policy maximum). */
+	maxGrantLifetimeMs: z.number().int().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewSharePolicyResponse = z.infer<typeof runtimePreviewSharePolicyResponseSchema>;
+
+export const runtimePreviewShareCreateRequestSchema = z.object({
+	taskId: z.string().min(1),
+	audienceId: z.string().min(1),
+	/** Requested lifetime; refused above the policy maximum. */
+	lifetimeMs: z.number().int().positive(),
+});
+export type RuntimePreviewShareCreateRequest = z.infer<typeof runtimePreviewShareCreateRequestSchema>;
+
+export const runtimePreviewShareCreateResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Stable id for the grants list / revoke lane. */
+	shareId: z.string().nullable(),
+	/**
+	 * The join link to hand out. The token rides in the URL *fragment*, which
+	 * never reaches a server log; the link alone still grants nothing — the edge
+	 * identity policy authorizes the recipient.
+	 */
+	url: z.string().nullable(),
+	expiresAt: z.number().nullable(),
+	/** Why no grant was issued (not eligible, WAN without approval, ...). */
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareCreateResponse = z.infer<typeof runtimePreviewShareCreateResponseSchema>;
+
+/** One outstanding (or recently settled) share grant, as the grants list shows it. */
+export const runtimePreviewShareGrantSchema = z.object({
+	id: z.string(),
+	audienceId: z.string(),
+	audienceLabel: z.string(),
+	generationId: z.string(),
+	createdAt: z.number(),
+	expiresAt: z.number(),
+	/** `revoked` wins over `expired`; the gateway settles these lazily. */
+	state: z.enum(["active", "expired", "revoked"]),
+});
+export type RuntimePreviewShareGrant = z.infer<typeof runtimePreviewShareGrantSchema>;
+
+export const runtimePreviewShareListResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	grants: z.array(runtimePreviewShareGrantSchema),
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareListResponse = z.infer<typeof runtimePreviewShareListResponseSchema>;
+
+export const runtimePreviewShareRevokeRequestSchema = z.object({
+	taskId: z.string().min(1),
+	shareId: z.string().min(1),
+});
+export type RuntimePreviewShareRevokeRequest = z.infer<typeof runtimePreviewShareRevokeRequestSchema>;
+
+export const runtimePreviewShareRevokeResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	shareId: z.string(),
+	/** True when the grant was live and is now revoked (a second revoke is idempotent-false). */
+	revoked: z.boolean(),
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareRevokeResponse = z.infer<typeof runtimePreviewShareRevokeResponseSchema>;
 
 export const runtimePreviewEffectiveProfileResponseSchema = z.object({
 	/**

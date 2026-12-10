@@ -62,6 +62,7 @@ const profile: RuntimePreviewEffectiveProfile = {
 	dependencies: { roots: [], toolchains: [], prepare: "auto" },
 	services: [],
 	setup: { migrate: null, seed: null },
+	shareSafeForWan: false,
 };
 
 const createInput = {

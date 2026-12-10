@@ -26,6 +26,12 @@ import type {
 	RuntimePreviewProfileSaveRequest,
 	RuntimePreviewProfileSaveResponse,
 	RuntimePreviewResetDataResponse,
+	RuntimePreviewShareCreateRequest,
+	RuntimePreviewShareCreateResponse,
+	RuntimePreviewShareListResponse,
+	RuntimePreviewSharePolicyResponse,
+	RuntimePreviewShareRevokeRequest,
+	RuntimePreviewShareRevokeResponse,
 	RuntimePreviewStatusResponse,
 	RuntimePreviewTaskOverride,
 	RuntimePreviewTaskOverrideGetResponse,
@@ -35,8 +41,10 @@ import type {
 } from "../core/api-contract";
 import {
 	getPreviewGatewayBridge,
+	getPreviewShareBridge,
 	type PreviewGatewayAccessPolicy,
 	type PreviewGatewayBridge,
+	type PreviewShareBridge,
 } from "../preview/preview-gateway-contract";
 import {
 	inspectPreviewTaskOverride,
@@ -78,6 +86,8 @@ export interface PreviewApiDependencies {
 	getRunnerStatus: () => Promise<PreviewRunnerStatus>;
 	/** ER-02: the gateway bridge, resolved lazily (null when the deployment has none). */
 	getGateway: () => PreviewGatewayBridge | null;
+	/** ER-06: the share bridge, resolved lazily (null when the gateway has none). */
+	getShareBridge: () => PreviewShareBridge | null;
 	warn: (message: string) => void;
 }
 
@@ -128,6 +138,30 @@ export interface PreviewApi {
 		input: RuntimePreviewGatewayOpenRequest,
 		policy: PreviewGatewayAccessPolicy,
 	): Promise<RuntimePreviewGatewayOpenResponse>;
+	/**
+	 * ER-06: what this workspace may share right now — a read, like every other
+	 * procedure here. Null audiences when sharing is off; the reason says which.
+	 */
+	getSharePolicy(scope: PreviewServiceScope): Promise<RuntimePreviewSharePolicyResponse>;
+	/**
+	 * ER-06: publish one ready generation to a configured audience. The WAN gate
+	 * reads the *project* profile here (overrides never carry the approval), and
+	 * the gateway re-checks eligibility, audience, lifetime, and generation.
+	 */
+	shareEnvironment(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewShareCreateRequest,
+	): Promise<RuntimePreviewShareCreateResponse>;
+	/** ER-06: the task's share grants, so the pane can show and revoke them. */
+	listEnvironmentShares(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewTaskRequest,
+	): Promise<RuntimePreviewShareListResponse>;
+	/** ER-06: revoke one grant; ends its sessions and closes its live tunnels. */
+	revokeEnvironmentShare(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewShareRevokeRequest,
+	): Promise<RuntimePreviewShareRevokeResponse>;
 }
 
 export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
@@ -344,6 +378,136 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 			}
 			return await gateway.requestAccess({ workspaceId: scope.workspaceId, taskId: input.taskId, policy });
 		},
+
+		async getSharePolicy(scope) {
+			const share = deps.getShareBridge();
+			if (!share || !share.shareEnabled) {
+				return {
+					ok: true,
+					enabled: false,
+					reason: share?.shareDisabledReason() ?? "no preview gateway is configured on this runtime.",
+					audiences: [],
+					maxGrantLifetimeMs: null,
+				};
+			}
+			const eligible = share.isProjectShareEligible(scope.workspaceId, scope.workspacePath);
+			const summary = share.sharePolicySummary();
+			return {
+				ok: true,
+				enabled: eligible,
+				reason: eligible
+					? null
+					: "this project is not on the network-sharing allowlist configured by the deployment administrator.",
+				audiences: summary.audiences.map((audience) => ({
+					id: audience.id,
+					label: audience.label,
+					network: audience.network as RuntimePreviewSharePolicyResponse["audiences"][number]["network"],
+				})),
+				maxGrantLifetimeMs: summary.maxGrantLifetimeMs,
+			};
+		},
+
+		async shareEnvironment(scope, input) {
+			const share = deps.getShareBridge();
+			if (!share || !share.shareEnabled) {
+				return {
+					ok: false,
+					taskId: input.taskId,
+					shareId: null,
+					url: null,
+					expiresAt: null,
+					reason: share?.shareDisabledReason() ?? "no preview gateway is configured on this runtime.",
+				};
+			}
+			// The WAN gate: an internet-facing audience is only opened for a profile
+			// the operator explicitly approved as share-safe. The approval lives on
+			// the project profile (a task override can never widen it), so this is
+			// the one place the share path reads project configuration.
+			const audienceNetwork = share.sharePolicySummary().audiences.find((a) => a.id === input.audienceId)?.network;
+			let wanProfileApproved = false;
+			if (audienceNetwork === "wan") {
+				try {
+					const stored = await deps.loadProjectProfile(scope.workspacePath);
+					wanProfileApproved = normalizePreviewProfile(stored)?.shareSafeForWan === true;
+				} catch (error) {
+					return {
+						ok: false,
+						taskId: input.taskId,
+						shareId: null,
+						url: null,
+						expiresAt: null,
+						reason: `the project preview profile could not be read, so WAN sharing cannot be approved (${
+							error instanceof Error ? error.message : String(error)
+						}).`,
+					};
+				}
+			}
+			const created = await share.createShareGrant({
+				workspaceId: scope.workspaceId,
+				workspacePath: scope.workspacePath,
+				taskId: input.taskId,
+				audienceId: input.audienceId,
+				lifetimeMs: input.lifetimeMs,
+				wanProfileApproved,
+			});
+			if (!created.ok) {
+				return {
+					ok: false,
+					taskId: input.taskId,
+					shareId: null,
+					url: null,
+					expiresAt: null,
+					reason: created.reason,
+				};
+			}
+			return {
+				ok: true,
+				taskId: input.taskId,
+				shareId: created.shareId,
+				url: created.url,
+				expiresAt: created.expiresAt,
+				reason: null,
+			};
+		},
+
+		async listEnvironmentShares(scope, input) {
+			const share = deps.getShareBridge();
+			if (!share || !share.shareEnabled) {
+				return {
+					ok: true,
+					taskId: input.taskId,
+					grants: [],
+					reason: share?.shareDisabledReason() ?? null,
+				};
+			}
+			return {
+				ok: true,
+				taskId: input.taskId,
+				grants: share.listShareGrants(scope.workspaceId, input.taskId),
+				reason: null,
+			};
+		},
+
+		async revokeEnvironmentShare(scope, input) {
+			const share = deps.getShareBridge();
+			if (!share || !share.shareEnabled) {
+				return {
+					ok: false,
+					taskId: input.taskId,
+					shareId: input.shareId,
+					revoked: false,
+					reason: share?.shareDisabledReason() ?? "no preview gateway is configured on this runtime.",
+				};
+			}
+			const outcome = share.revokeShareGrant(scope.workspaceId, input.taskId, input.shareId);
+			return {
+				ok: outcome.revoked || outcome.reason === "that share was already revoked.",
+				taskId: input.taskId,
+				shareId: input.shareId,
+				revoked: outcome.revoked,
+				reason: outcome.reason,
+			};
+		},
 	};
 }
 
@@ -387,6 +551,7 @@ export function createPreviewApiDependencies(warn: (message: string) => void): P
 		secretResolverConfigured: () => createPreviewSecretResolver(resolvePreviewSettings()) !== null,
 		getRunnerStatus: getPreviewRunnerStatus,
 		getGateway: getPreviewGatewayBridge,
+		getShareBridge: getPreviewShareBridge,
 		warn,
 	};
 }
