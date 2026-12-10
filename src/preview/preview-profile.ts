@@ -181,6 +181,8 @@ const KNOWN_PREVIEW_PROFILE_KEYS = new Set<string>([
 	"dependencies",
 	"services",
 	"setup",
+	// ER-06: the WAN share approval is part of the profile's meaning.
+	"shareSafeForWan",
 ]);
 
 export interface PreviewProfileValidationOptions {
@@ -228,6 +230,9 @@ export function getDefaultPreviewProfile(): RuntimePreviewProfile {
 		dependencies: getDefaultPreviewDependencyPolicy(),
 		services: [],
 		setup: { migrate: null, seed: null },
+		// ER-06: sharing stays private until the operator explicitly approves this
+		// profile's dev surface for an internet-facing audience.
+		shareSafeForWan: false,
 	};
 }
 
@@ -1244,6 +1249,9 @@ export function resolveEffectivePreviewProfile(
 			dependencies: planPreviewDependencies(merged),
 			services: planPreviewServices(merged),
 			setup: planPreviewSetup(merged),
+			// ER-06: the share gate reads the merged profile, and an override never
+			// carries the flag, so this is always the project-level approval.
+			shareSafeForWan: merged.shareSafeForWan === true,
 			limits: {
 				cpus: merged.limits.cpus ?? PREVIEW_DEFAULT_LIMIT_CPUS,
 				memoryMb: merged.limits.memoryMb ?? PREVIEW_DEFAULT_LIMIT_MEMORY_MB,
@@ -1300,6 +1308,9 @@ export function previewProfileFingerprint(profile: RuntimePreviewEffectiveProfil
 		dependencies: profile.dependencies ?? null,
 		services: profile.services ?? [],
 		setup: profile.setup ?? null,
+		// ER-06: flipping the WAN approval changes what may be shared, so the live
+		// generation reads as stale and the operator sees the change landed.
+		shareSafeForWan: profile.shareSafeForWan === true,
 		env: [...plain, ...secrets],
 	});
 }

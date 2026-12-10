@@ -62,6 +62,7 @@ function draftFromProfile(
 		writablePaths: [...source.writablePaths],
 		env: source.env.map((entry) => ({ ...entry })),
 		limits: { ...source.limits },
+		shareSafeForWan: source.shareSafeForWan === true,
 	};
 }
 
@@ -240,6 +241,30 @@ export function PreviewProfileSettings({
 						aria-label="Enable preview environments for this project"
 					/>
 					{draft?.enabled ? "Tasks may start a preview environment" : "No task may start a preview environment"}
+				</label>
+			</PreviewFieldRow>
+
+			{/* ER-06: WAN sharing is the one share decision that lives in the profile,
+			    because it is a judgment about *this dev server's* exposed surface: dev
+			    servers can leak source, maps, file-related endpoints, and diagnostics.
+			    Project-level only — a task override can never widen it. */}
+			<PreviewFieldRow
+				label="WAN share approval"
+				overridden={draft?.shareSafeForWan === true}
+				inherited="private (no internet-facing sharing)"
+				hint="Approve this profile's dev surface for an internet-facing (WAN) preview audience. Leave off unless the framework's dev surface is restricted; private audiences (LAN/tailnet) do not need it."
+			>
+				<label className="flex items-center gap-2 text-xs text-text-secondary">
+					<input
+						type="checkbox"
+						checked={draft?.shareSafeForWan === true}
+						onChange={(event) => setField("shareSafeForWan", event.target.checked)}
+						className="accent-accent"
+						aria-label="Approve this profile for WAN preview sharing"
+					/>
+					{draft?.shareSafeForWan === true
+						? "Approved: WAN audiences may be offered for this profile"
+						: "Not approved: WAN sharing stays refused for this profile"}
 				</label>
 			</PreviewFieldRow>
 

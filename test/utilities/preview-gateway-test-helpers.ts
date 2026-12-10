@@ -61,6 +61,8 @@ export async function startTestGateway(
 		isGenerationLive: input.isGenerationLive ?? (() => live.current),
 		resolveCurrentPolicy: input.resolveCurrentPolicy ?? (() => "local-bypass"),
 		boardOrigin: input.boardOrigin ?? "https://board.preview.test",
+		// ER-06: the share policy, when the suite configures one.
+		sharePolicy: input.sharePolicy ?? null,
 		warn: input.warn ?? (() => undefined),
 		now: input.now,
 	});

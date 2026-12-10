@@ -141,14 +141,22 @@ export function buildForwardedRequestHeaders(input: {
 	previewOrigin: string;
 	upstreamAuthority: string;
 	upstreamOrigin: string;
+	/**
+	 * ER-06: edge-proof headers (the audience identity header and the ingress
+	 * token). The gateway reads them to authorize the request; task code never
+	 * sees them, so a dev server cannot learn — or replay — the recipient's
+	 * edge identity.
+	 */
+	extraStrippedHeaders?: readonly string[];
 }): IncomingHttpHeaders {
 	const headers: IncomingHttpHeaders = {};
+	const extraStripped = new Set((input.extraStrippedHeaders ?? []).map((name) => name.toLowerCase()));
 	for (const [name, value] of Object.entries(input.headers)) {
 		const lower = name.toLowerCase();
 		if (value === undefined) {
 			continue;
 		}
-		if (STRIPPED_REQUEST_HEADERS.has(lower) || HOP_BY_HOP_HEADERS.has(lower)) {
+		if (STRIPPED_REQUEST_HEADERS.has(lower) || HOP_BY_HOP_HEADERS.has(lower) || extraStripped.has(lower)) {
 			continue;
 		}
 		if (lower === "origin") {
@@ -391,6 +399,8 @@ export interface ProxyRequestDeps {
 	boardOrigin: string;
 	limiter: GatewayLimiter;
 	timeoutMs?: number;
+	/** ER-06: edge-proof headers to strip before forwarding (see `buildForwardedRequestHeaders`). */
+	edgeProofHeaders?: readonly string[];
 	warn: (message: string) => void;
 }
 
@@ -430,6 +440,7 @@ export async function proxyPreviewHttpRequest(
 		previewOrigin: deps.previewOrigin,
 		upstreamAuthority,
 		upstreamOrigin,
+		extraStrippedHeaders: deps.edgeProofHeaders,
 	});
 
 	const upstreamRequest = httpRequest(
@@ -555,6 +566,8 @@ export interface ProxyUpgradeDeps {
 	target: PreviewGatewayTarget;
 	previewOrigin: string;
 	limiter: GatewayLimiter;
+	/** ER-06: edge-proof headers to strip before forwarding (see `buildForwardedRequestHeaders`). */
+	edgeProofHeaders?: readonly string[];
 	warn: (message: string) => void;
 }
 
@@ -589,6 +602,7 @@ export function proxyPreviewUpgrade(
 		previewOrigin: deps.previewOrigin,
 		upstreamAuthority,
 		upstreamOrigin: upstreamOriginFor(target),
+		extraStrippedHeaders: deps.edgeProofHeaders,
 	});
 	// The upgrade handshake headers must survive verbatim (they are not hop-by-hop
 	// in the forwarding sense — the tunnel is the same conversation).

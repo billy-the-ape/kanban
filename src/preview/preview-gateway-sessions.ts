@@ -30,9 +30,26 @@ interface SessionRecord {
 	issuedAt: number;
 	lastUsedAt: number;
 	expiresAt: number;
+	/**
+	 * ER-06: set when the session was opened through a share grant. Share
+	 * sessions carry this binding so every request can re-check the grant is
+	 * still live (not expired, not revoked) and the edge identity still
+	 * authorizes the recipient — a share session never outlives its grant.
+	 */
+	share?: { grantId: string; audienceId: string };
 }
 
-export type SessionValidation = "ok" | "absent" | "unknown" | "host-mismatch" | "expired";
+/** The share binding a validated session carries, if any. */
+export interface PreviewSessionShareBinding {
+	grantId: string;
+	audienceId: string;
+}
+
+export type SessionValidationStatus = "ok" | "absent" | "unknown" | "host-mismatch" | "expired";
+
+export type SessionValidationDetailed =
+	| { status: "ok"; share: PreviewSessionShareBinding | null }
+	| { status: Exclude<SessionValidationStatus, "ok"> };
 
 export function buildPreviewSessionCookie(token: string, isTls: boolean): string {
 	const attributes = [
@@ -81,6 +98,17 @@ export class PreviewGatewaySessions {
 	private readonly byToken = new Map<string, SessionRecord>();
 	/** Live upgraded sockets per generation, so retiring a generation closes them. */
 	private readonly socketsByGeneration = new Map<string, Set<Duplex>>();
+	/** ER-06: live upgraded sockets per session token, so a share revoke closes just its tunnels. */
+	private readonly socketsBySession = new Map<string, Set<Duplex>>();
+	/**
+	 * ER-06: live upgraded sockets per *share grant*. This index is the authority
+	 * for revoke/expiry, not the session records: a session record can be deleted
+	 * while its tunnel is still open (the join POST supersedes its own cookie,
+	 * the per-generation cap evicts the stalest record, a session expires), and a
+	 * grant-keyed index closes every tunnel the grant ever opened regardless of
+	 * which records survived.
+	 */
+	private readonly shareSocketsByGrant = new Map<string, Set<Duplex>>();
 	private readonly revokedGenerations = new Set<string>();
 
 	constructor(
@@ -106,7 +134,12 @@ export class PreviewGatewaySessions {
 	 * the same hostname and generation, its record is dropped before the new one
 	 * is added, so reopens converge instead of stacking toward the cap.
 	 */
-	issue(hostname: string, generationId: string, supersedeToken?: string | null): string {
+	issue(
+		hostname: string,
+		generationId: string,
+		supersedeToken?: string | null,
+		share?: { grantId: string; audienceId: string } | null,
+	): string {
 		if (typeof supersedeToken === "string" && supersedeToken.length > 0) {
 			const existing = this.byToken.get(supersedeToken);
 			if (existing && existing.hostname === hostname && existing.generationId === generationId) {
@@ -131,36 +164,45 @@ export class PreviewGatewaySessions {
 			issuedAt: this.now(),
 			lastUsedAt: this.now(),
 			expiresAt: this.now() + PREVIEW_SESSION_TTL_MS,
+			...(share ? { share } : {}),
 		});
 		return token;
 	}
 
-	validate(token: string | null, hostname: string, generationId: string): SessionValidation {
+	/**
+	 * The ER-02 `validate`, kept as a plain verdict for existing callers. The
+	 * share lane needs the binding, so it calls `validateDetailed`.
+	 */
+	validate(token: string | null, hostname: string, generationId: string): SessionValidationStatus {
+		return this.validateDetailed(token, hostname, generationId).status;
+	}
+
+	validateDetailed(token: string | null, hostname: string, generationId: string): SessionValidationDetailed {
 		if (!token) {
-			return "absent";
+			return { status: "absent" };
 		}
 		const record = this.byToken.get(token);
 		if (!record) {
-			return "unknown";
+			return { status: "unknown" };
 		}
 		if (record.hostname !== hostname) {
 			// A cookie from a different preview host. Never validated further, and
 			// reported without echoing anything about the other host.
-			return "host-mismatch";
+			return { status: "host-mismatch" };
 		}
 		if (record.generationId !== generationId || this.revokedGenerations.has(generationId)) {
 			// Same hostname spelling, different generation: a retired generation's
 			// session must not authenticate the next one that reuses the record path.
 			this.byToken.delete(token);
-			return "unknown";
+			return { status: "unknown" };
 		}
 		const now = this.now();
 		if (now >= record.expiresAt || now - record.lastUsedAt >= PREVIEW_SESSION_IDLE_MS) {
 			this.byToken.delete(token);
-			return "expired";
+			return { status: "expired" };
 		}
 		record.lastUsedAt = now;
-		return "ok";
+		return { status: "ok", share: record.share ?? null };
 	}
 
 	/** Sessions that still belong to a live generation. */
@@ -221,6 +263,8 @@ export class PreviewGatewaySessions {
 		const count = this.byToken.size;
 		const generations = new Set(Array.from(this.byToken.values()).map((record) => record.generationId));
 		this.byToken.clear();
+		this.socketsBySession.clear();
+		this.shareSocketsByGrant.clear();
 		for (const generationId of generations) {
 			this.revokedGenerations.add(generationId);
 			this.closeGenerationSockets(generationId);
@@ -228,31 +272,152 @@ export class PreviewGatewaySessions {
 		return count;
 	}
 
+	/**
+	 * ER-06: close every live tunnel one share grant ever opened, without
+	 * deleting the session records: the gateway's per-request grant check then
+	 * answers the next HTTP request with the distinct "revoked" state (instead of
+	 * an opaque "session required"), and the expiry sweep drops the records. The
+	 * tunnels themselves end now, so a revoked share stops streaming immediately.
+	 *
+	 * The grant-keyed socket index — not the session records — is the authority
+	 * here: a record can be deleted while its tunnel is still open (the join POST
+	 * supersedes its own cookie, the per-generation cap evicts the stalest
+	 * record, a session expires), and walking `byToken` would miss exactly those
+	 * tunnels. Operator sessions of the same generation are untouched.
+	 */
+	closeShareSocketsByGrant(grantId: string): number {
+		const sockets = this.shareSocketsByGrant.get(grantId);
+		this.shareSocketsByGrant.delete(grantId);
+		if (!sockets || sockets.size === 0) {
+			return 0;
+		}
+		let closed = 0;
+		for (const socket of Array.from(sockets)) {
+			closed += 1;
+			socket.destroy();
+		}
+		return closed;
+	}
+
+	/**
+	 * ER-06: the expiry sweep's record lane — drop every share session of one
+	 * grant and close its tunnels (grant-keyed, so superseded/evicted/expired
+	 * records that left tunnels behind are closed too).
+	 */
+	dropShareSessionsByGrant(grantId: string): number {
+		let removed = 0;
+		for (const [token, record] of Array.from(this.byToken.entries())) {
+			if (record.share?.grantId === grantId) {
+				this.byToken.delete(token);
+				this.closeSessionSockets(token);
+				removed += 1;
+			}
+		}
+		this.closeShareSocketsByGrant(grantId);
+		return removed;
+	}
+
+	/** ER-06: grants with live tunnels, for the sweep's orphan-tunnel lane. */
+	shareGrantIdsWithSockets(): string[] {
+		return Array.from(this.shareSocketsByGrant.keys());
+	}
+
+	/** ER-06: the share-session tokens, for the gateway's expiry sweep. */
+	listShareSessions(): { token: string; grantId: string }[] {
+		const sessions: { token: string; grantId: string }[] = [];
+		for (const [token, record] of Array.from(this.byToken.entries())) {
+			if (record.share) {
+				sessions.push({ token, grantId: record.share.grantId });
+			}
+		}
+		return sessions;
+	}
+
+	/** ER-06: drop one session (its credentials and its live tunnels). */
+	dropSession(token: string): void {
+		this.byToken.delete(token);
+		this.closeSessionSockets(token);
+	}
+
+	/** Close (and forget) the live upgrade sockets one session token opened. */
+	private closeSessionSockets(sessionToken: string): number {
+		const sockets = this.socketsBySession.get(sessionToken);
+		this.socketsBySession.delete(sessionToken);
+		if (!sockets || sockets.size === 0) {
+			return 0;
+		}
+		for (const socket of Array.from(sockets)) {
+			socket.destroy();
+		}
+		return sockets.size;
+	}
+
 	// --- live upgrade bookkeeping -------------------------------------------
 
-	trackSocket(generationId: string, socket: Duplex): boolean {
+	/**
+	 * Track an admitted upgrade. `sessionToken` (ER-06) is recorded too, so
+	 * revoking one share grant can close exactly the sockets its sessions
+	 * opened instead of tearing down the generation's other tunnels. A share
+	 * session's tunnel is indexed by its *grant* as well, resolved now while the
+	 * record is still live, so revoke/expiry closes it even if the record is
+	 * superseded, evicted, or expired before the grant ends.
+	 */
+	trackSocket(generationId: string, socket: Duplex, sessionToken?: string | null): boolean {
 		const sockets = this.socketsByGeneration.get(generationId) ?? new Set<Duplex>();
 		if (sockets.size >= MAX_LIVE_UPGRADES_PER_GENERATION) {
 			return false;
 		}
 		sockets.add(socket);
 		this.socketsByGeneration.set(generationId, sockets);
+		const shareGrantId = sessionToken ? (this.byToken.get(sessionToken)?.share?.grantId ?? null) : null;
+		if (sessionToken) {
+			const sessionSockets = this.socketsBySession.get(sessionToken) ?? new Set<Duplex>();
+			sessionSockets.add(socket);
+			this.socketsBySession.set(sessionToken, sessionSockets);
+		}
+		if (shareGrantId !== null) {
+			const grantSockets = this.shareSocketsByGrant.get(shareGrantId) ?? new Set<Duplex>();
+			grantSockets.add(socket);
+			this.shareSocketsByGrant.set(shareGrantId, grantSockets);
+		}
 		const release = () => {
-			this.untrackSocket(generationId, socket);
+			this.untrackSocket(generationId, socket, sessionToken, shareGrantId);
 		};
 		socket.once("close", release);
 		socket.once("error", release);
 		return true;
 	}
 
-	untrackSocket(generationId: string, socket: Duplex): void {
+	untrackSocket(
+		generationId: string,
+		socket: Duplex,
+		sessionToken?: string | null,
+		shareGrantId?: string | null,
+	): void {
 		const sockets = this.socketsByGeneration.get(generationId);
-		if (!sockets) {
-			return;
+		if (sockets) {
+			sockets.delete(socket);
+			if (sockets.size === 0) {
+				this.socketsByGeneration.delete(generationId);
+			}
 		}
-		sockets.delete(socket);
-		if (sockets.size === 0) {
-			this.socketsByGeneration.delete(generationId);
+		if (sessionToken) {
+			const sessionSockets = this.socketsBySession.get(sessionToken);
+			if (sessionSockets) {
+				sessionSockets.delete(socket);
+				if (sessionSockets.size === 0) {
+					this.socketsBySession.delete(sessionToken);
+				}
+			}
+		}
+		if (shareGrantId) {
+			const grantSockets = this.shareSocketsByGrant.get(shareGrantId);
+			if (grantSockets) {
+				grantSockets.delete(socket);
+				if (grantSockets.size === 0) {
+					this.shareSocketsByGrant.delete(shareGrantId);
+				}
+			}
 		}
 	}
 

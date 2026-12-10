@@ -1,4 +1,4 @@
-# Task preview environments (ER-01, ER-02, ER-03, ER-04)
+# Task preview environments (ER-01–ER-06)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
@@ -9,16 +9,22 @@ board-side half: the **Preview** tab in the task detail view, its environment co
 and **Settings → Preview** for project defaults (see "The Preview tab"). ER-04 turns
 the first project on: **Kanban previews itself**, from the task's own worktree, with its
 own disposable state root, a seeded demo project, and HMR into the same frame (see
-"Kanban as the first preview app"). **Nothing is
-enabled by default**: no engine is probed, no port is opened, and no gateway listener
-exists until an operator provisions DNS and a certificate (below), and the tab is inert
-until then.
+"Kanban as the first preview app"). ER-05 adds cached
+dependency preparation and disposable dev services. ER-06 adds **network sharing**: an
+authorized operator can publish a running preview through a configured network ingress
+(tailnet/LAN first, internet-facing WAN only with an explicitly approved share-safe
+profile) and revoke access at any time (see "Network sharing"). **Nothing is
+enabled by default**: no engine is probed, no port is opened, no gateway listener
+exists until an operator provisions DNS and a certificate (below), sharing stays off
+until an administrator configures a share policy, and the tab is inert until then.
 
 - Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
 - Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
 - Lifecycle: `src/preview/preview-service.ts` (one live preview per task)
 - Runner: `src/preview/preview-container-runner.ts` + `preview-container-argv.ts`
 - Gateway: `src/preview/preview-gateway-*.ts` (settings, registry, grants, sessions, proxy, server)
+- Network sharing (ER-06): `src/preview/preview-share-policy.ts` (admin policy, edge identity),
+  `src/preview/preview-share-grants.ts` (grant store), share lane inside the gateway service
 - Board UI: `web-ui/src/components/detail-panels/preview-panel.tsx` (+ `preview-frame.tsx`,
   `preview-logs.tsx`, `preview-environment-editor.tsx`),
   `web-ui/src/components/shared/preview-profile-settings.tsx`,
@@ -1156,6 +1162,136 @@ ER-04 profile again: launches skip dependency preparation and service provisioni
 volumes can be discarded with the project or with `resetTaskEnvironmentData`. `KANBAN_PREVIEW_REGISTRY`
 is only read during preview installs.
 
+## Network sharing (ER-06)
+
+An authorized operator can publish a running preview through a configured network
+ingress and revoke access. **Tailnet/LAN access is the first supported deployment**; an
+internet-facing (WAN) ingress can be enabled by an administrator, but only for a
+profile whose dev surface the operator has explicitly approved as share-safe. Sharing
+extends the ER-02 gateway — it reuses the per-generation hostname, the generation
+registry, and the session machinery — and shares **only the browser app origin**: raw
+app/service ports stay private to the generation network, and the control plane, board,
+and gateway management routes are never part of the share surface.
+
+### Administrator policy
+
+Sharing is a deployment-owned, fail-closed configuration: it is **off** unless every
+prerequisite resolves, and a misconfigured policy disables sharing with a reason instead
+of half-opening it.
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_SHARE_ENABLED` | opt in; without it there is no share lane at all |
+| `KANBAN_PREVIEW_SHARE_PROJECTS` | comma-separated eligible projects: workspace ids and/or absolute workspace paths (matched exactly) |
+| `KANBAN_PREVIEW_SHARE_AUDIENCES` | JSON array of audiences (see below) |
+| `KANBAN_PREVIEW_SHARE_INGRESS_TOKEN` | shared secret (≥32 chars) only the trusted ingress knows; injected as `x-kanban-share-edge-token` |
+| `KANBAN_PREVIEW_SHARE_MAX_GRANT_MS` | maximum grant lifetime (default 24h, at most 7 days) |
+
+Each audience binds a network class to an **edge identity**:
+
+```json
+[
+  {
+    "id": "tailnet",
+    "label": "Tailnet members",
+    "network": "tailnet",
+    "identityHeader": "x-tailnet-user",
+    "allowedIdentities": ["alice@example.com", "bob@example.com"]
+  },
+  {
+    "id": "wan-staging",
+    "label": "Staging WAN",
+    "network": "wan",
+    "identityHeader": "x-sso-group",
+    "allowedIdentities": ["preview-reviewers"]
+  }
+]
+```
+
+Rules the policy enforces: every audience needs a unique lowercase id, a label, a
+network class (`lan`, `tailnet`, `wan`), a dedicated identity header that cannot collide
+with a gateway/proxy-owned name, and a **non-empty** list of exact allowed identities
+(never `*`). The ingress token is required — it is what makes "accept edge identity only
+through the trusted ingress path" enforceable.
+
+### The trusted ingress and DNS/TLS
+
+The gateway keeps listening on its ER-02 bind address (default loopback); the **trusted
+ingress** is the only path recipients take, and it is responsible for two things on
+every request it forwards:
+
+1. authenticating the recipient (tailnet identity via a sidecar such as `tailscale
+   whois` in front of `tailscale serve`, or an SSO edge such as oauth2-proxy for WAN), and
+2. injecting the audience's `identityHeader` plus `x-kanban-share-edge-token:
+   <KANBAN_PREVIEW_SHARE_INGRESS_TOKEN>`, and **stripping any client-supplied copy** of
+   both before forwarding.
+
+DNS, the wildcard certificate, and the gateway listener are the ER-02 provisioning above;
+sharing adds nothing to them — it only decides who may reach a generation's origin and
+for how long. A client that reaches the gateway directly (bypassing the edge) cannot
+produce the shared secret, so its forged identity and forwarding headers are worthless;
+the gateway refuses those requests, and it strips the edge-proof headers before
+forwarding anything upstream so task code never sees a recipient's identity.
+
+### How a share is created and joined
+
+1. From the Preview pane (board-authenticated), **Share preview** offers only what the
+   policy allows: the configured audiences and a lifetime up to the policy maximum. The
+   mutation is `preview.shareEnvironment`; it refuses an ineligible project, an unknown
+   audience, a dead generation, an over-long lifetime, and — for `wan` audiences — a
+   profile without the explicit approval below.
+2. The gateway mints a **share grant** bound to `(hostname, generation, audience)` and
+   returns a join link of the form `https://<host>/__kanban/share#<token>`. The token
+   rides in the URL **fragment**, which browsers never send to a server, so it stays out
+   of access logs; the link itself grants nothing.
+3. The recipient opens the link from a device authenticated for the audience. The join
+   page (token-free) POSTs the fragment token to `/__kanban/share`; the gateway verifies
+   the grant, the generation, and the audience's edge identity, then issues a
+   **generation-scoped share session** — the same `__Host-` cookie as ER-02, bound to
+   the grant.
+4. **Every** HTTP request and WebSocket upgrade on a share session re-checks that the
+   grant is still active for this exact generation and that the request still carries the
+   audience's trusted-edge identity. An expired grant, a revoked share, a retired
+   generation, or a missing/forged identity is a distinct 401 state, never a silent pass.
+
+### WAN approval
+
+Dev servers can expose source, maps, file-related endpoints, and diagnostics, so a WAN
+audience is only ever opened for a profile the operator has explicitly approved:
+
+- the project profile carries `shareSafeForWan: true` (Settings → Preview → **WAN share
+  approval**, or the `preview` key in `.cline/kanban/config.json`);
+- the approval is **project-level only** — a task override can never widen it;
+- without it, `preview.shareEnvironment` refuses a `wan` audience with a reason, and the
+  gateway re-refuses any WAN grant the tRPC layer did not vouch for.
+
+If a framework cannot restrict its dev surface for WAN, leave that profile private
+(`shareSafeForWan: false`) or provide a separately supported preview build. Exercise WAN
+opt-in on authenticated staging with an approved share-safe profile before enabling that
+audience anywhere else.
+
+### Expiry, revocation, and lifecycle
+
+- Grants **expire** on their lifetime; a sweep (≤30s) also closes the WebSockets of
+  share sessions whose grant expired, so an open tunnel never outlives it.
+- **Revoke** (Preview → Share → Revoke, `preview.revokeEnvironmentShare`) ends the grant,
+  closes its live tunnels immediately, and answers subsequent requests with a distinct
+  "revoked" state.
+- Stop, Restart, task cleanup, project removal, and shutdown retire the generation and
+  revoke its share grants along with its ER-02 grants and sessions; a restart mints a
+  new origin, so a link handed out before it stays invalid. Nothing is persisted — a
+  Kanban restart invalidates every link, which is the intended posture.
+- Share credentials and join URLs are kept out of operator logs: the gateway logs the
+  grant id, hostname, audience, and refusal *reason*, never a token or an identity.
+
+### Rollback
+
+Unset `KANBAN_PREVIEW_SHARE_ENABLED` (or the ingress token/audiences) and restart: the
+share lane stops answering, active share sessions fail their next request, and private
+Preview access through the ER-02 gateway is unchanged. To withdraw one link early, use
+**Revoke** in the pane (or Stop the environment). The `shareSafeForWan` flag is an inert
+extra profile key for older builds.
+
 ## Verification
 
 | Suite | Covers |
@@ -1172,9 +1308,13 @@ is only read during preview installs.
 | `test/runtime/preview/preview-gateway-settings.test.ts` | gateway disabled-with-reason for every missing/malformed prerequisite, wildcard-cert SAN matching, suffix/host/origin bounds |
 | `test/runtime/preview/preview-gateway-registry.test.ts` | opaque hostnames, exact-Host resolution, retire/cleanup sweeps, and that no caller-supplied upstream shape can register |
 | `test/runtime/preview/preview-gateway-grants.test.ts` | consume-before-validate single use, expiry, wrong-host redemption, access-policy drift, table bounds |
-| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence |
+| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence, ER-06 share bindings and grant-scoped socket close |
 | `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
 | `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
+| `test/runtime/preview/preview-share-policy.test.ts` | ER-06 admin policy: off-by-default, fail-closed prerequisites, audience/identity/ingress-token bounds, eligibility matching, and the edge-auth refusals (missing/forged/duplicated identity, wrong secret, allow-list) |
+| `test/runtime/preview/preview-share-grants.test.ts` | ER-06 grant store: lifetime bound, outstanding cap, token lookup with distinct expired/revoked states, generation/workspace revocation, tokenless listings |
+| `test/runtime/preview/preview-share-api.test.ts` | ER-06 tRPC boundary: reads never share, the WAN gate vouches only from the project profile, scoped/listed grants, and every refusal carrying the runtime's reason |
+| `test/runtime/preview/preview-share.integration.test.ts` | ER-06 **end-to-end through the lifecycle**: publish → edge-authenticated join → navigate, the URL-alone/forged-header/direct-bypass refusals, expired/revoked states, Stop/Restart invalidating the link, sibling isolation, and the WAN/eligibility/lifetime gates |
 | `test/runtime/preview/preview-api.test.ts` (ER-03 cases) | the fifth read (`getTaskOverride`) never mutates the lifecycle, returns the *stored* override rather than the merge, keeps tasks isolated, and reports an unreadable override instead of answering "no override" |
 | `test/runtime/preview/kanban-preview-profile.test.ts` | the shipped Kanban profile validates, normalizes faithfully, matches the committed project-config JSON byte-for-byte, keeps the runtime port private behind a gateway-visible Vite port, grants no writable path, and hands the launcher arguments it really parses |
 | `test/runtime/preview/preview-launch.test.ts` | the `dev:full`/preview contract: historical defaults preserved, preview inputs exported, the inner launch forced to previews-off and stripped of credential-shaped variables, exact dev-server origins derived from the port actually served, install-unit detection for `--deps prepared`, and three **real** `dev-full.mjs` failure lanes (unprepared dependencies, a held Vite port, one port asked for twice) |
@@ -1303,6 +1443,25 @@ real browser on a real gateway can show, so they belong to the operator smoke te
 3. With two tasks previewing at once, confirm each frame keeps its own origin and its own
    generation (the hostnames are opaque and differ per generation), and that Stop on one
    leaves the other's frame alone.
+
+### Network sharing on a real board (ER-06)
+
+With a gateway provisioned and a share policy configured (`KANBAN_PREVIEW_SHARE_ENABLED=1`,
+an eligible project, a tailnet audience, and the trusted ingress injecting the audience
+identity header and the shared edge token):
+
+1. Start a preview on an eligible task, open **Share preview**, pick the audience and a
+   lifetime, and copy the link. On a second device that is a member of the audience, open
+   the link: it navigates, HMR reconnects after an edit, and deep routes work.
+2. On a device **outside** the audience, open the same link: it is refused with the
+   identity/edge reason, and the URL alone never loads the app.
+3. Let the grant expire (short lifetime) and reload on the second device: a distinct
+   "expired" state. Create another grant, then **Revoke** it in the pane: the recipient's
+   next request and any open WebSocket are cut, with a distinct "revoked" state.
+4. Stop (or Restart) the environment: the prior link stays invalid, the join page no
+   longer routes, and the grants list shows the settled state.
+5. For a WAN audience, confirm the refusal until the profile's **WAN share approval** is
+   set, and that an approved staging profile shares only after that.
 
 ## Rollback
 

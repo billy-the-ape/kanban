@@ -254,6 +254,12 @@ import {
 	runtimePreviewProfileSaveRequestSchema,
 	runtimePreviewProfileSaveResponseSchema,
 	runtimePreviewResetDataResponseSchema,
+	runtimePreviewShareCreateRequestSchema,
+	runtimePreviewShareCreateResponseSchema,
+	runtimePreviewShareListResponseSchema,
+	runtimePreviewSharePolicyResponseSchema,
+	runtimePreviewShareRevokeRequestSchema,
+	runtimePreviewShareRevokeResponseSchema,
 	runtimePreviewStatusResponseSchema,
 	runtimePreviewTaskOverrideGetResponseSchema,
 	runtimePreviewTaskOverrideSaveRequestSchema,
@@ -1511,6 +1517,30 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewGatewayOpenResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.previewApi.openGateway(ctx.workspaceScope, input, ctx.previewAccessPolicy);
+			}),
+		// ER-06: network sharing. The policy read never starts anything; the share
+		// mutation publishes one ready generation to a configured audience, and the
+		// revoke mutation ends a grant (its sessions and live tunnels) at any time.
+		getSharePolicy: workspaceProcedure.output(runtimePreviewSharePolicyResponseSchema).query(async ({ ctx }) => {
+			return await ctx.previewApi.getSharePolicy(ctx.workspaceScope);
+		}),
+		shareEnvironment: workspaceProcedure
+			.input(runtimePreviewShareCreateRequestSchema)
+			.output(runtimePreviewShareCreateResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.shareEnvironment(ctx.workspaceScope, input);
+			}),
+		listEnvironmentShares: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewShareListResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.listEnvironmentShares(ctx.workspaceScope, input);
+			}),
+		revokeEnvironmentShare: workspaceProcedure
+			.input(runtimePreviewShareRevokeRequestSchema)
+			.output(runtimePreviewShareRevokeResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewApi.revokeEnvironmentShare(ctx.workspaceScope, input);
 			}),
 	}),
 	projects: t.router({

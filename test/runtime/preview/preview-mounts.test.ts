@@ -30,6 +30,7 @@ const baseProfile: RuntimePreviewEffectiveProfile = {
 	dependencies: { roots: [], toolchains: [], prepare: "auto" },
 	services: [],
 	setup: { migrate: null, seed: null },
+	shareSafeForWan: false,
 };
 
 function profileWith(overrides: Partial<RuntimePreviewEffectiveProfile>): RuntimePreviewEffectiveProfile {

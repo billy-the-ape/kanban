@@ -35,6 +35,8 @@ export function makePreviewProfile(overrides: Partial<RuntimePreviewProfile> = {
 		dependencies: { roots: [], toolchains: [], prepare: "auto" },
 		services: [],
 		setup: { migrate: null, seed: null },
+		// ER-06: the fixture profile is private by default, like every stored profile.
+		shareSafeForWan: false,
 		...overrides,
 	};
 }
@@ -103,6 +105,7 @@ export function makePreviewEffective(
 			dependencies: { roots: [], toolchains: [], prepare: "auto" },
 			services: [],
 			setup: { migrate: null, seed: null },
+			shareSafeForWan: false,
 		},
 		issues: [],
 		secretResolverConfigured: true,

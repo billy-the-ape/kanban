@@ -51,7 +51,7 @@ import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
 import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
-import { setPreviewGatewayBridge } from "../preview/preview-gateway-contract";
+import { setPreviewGatewayBridge, setPreviewShareBridge } from "../preview/preview-gateway-contract";
 import { type RunningPreviewGateway, startPreviewGateway } from "../preview/preview-gateway-service";
 import { loadPreviewGatewayTls, resolvePreviewGatewaySettings } from "../preview/preview-gateway-settings";
 import {
@@ -60,6 +60,7 @@ import {
 	setPreviewWarnSink,
 	stopPreviewsForTask,
 } from "../preview/preview-registry";
+import { resolvePreviewSharePolicy } from "../preview/preview-share-policy";
 import {
 	extractBearerToken,
 	extractSessionTokenFromCookie,
@@ -449,6 +450,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// grant minted on the local access bypass cannot be redeemed after the runtime
 	// starts enforcing passcodes (and vice versa) — the stale lane fails closed.
 	const gatewaySettings = resolvePreviewGatewaySettings();
+	// ER-06: the administrator's network-sharing policy, resolved from the
+	// environment exactly like the gateway settings. Off by default; a
+	// misconfigured policy disables sharing with a reason instead of half-opening.
+	const sharePolicy = resolvePreviewSharePolicy();
 	const currentAccessPolicy = (): PreviewGatewayAccessPolicy =>
 		isRemoteModePasscodeActive() ? "board-session" : "local-bypass";
 	function isRemoteModePasscodeActive(): boolean {
@@ -1249,15 +1254,24 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					}).isGenerationLive(target.taskId, target.generationId),
 				resolveCurrentPolicy: currentAccessPolicy,
 				boardOrigin,
+				sharePolicy,
 				warn: (message) => deps.warn(`[preview-gateway] ${message}`),
 			});
 			if (started) {
 				previewGateway = started;
 				setPreviewGatewayBridge(started.bridge);
+				setPreviewShareBridge(started.bridge);
 				previewWildcardOrigin = started.wildcardOrigin;
 				deps.warn(
 					`[preview] gateway listening for ${started.wildcardOrigin} (private ingress must forward TLS for these hosts to this machine).`,
 				);
+				if (sharePolicy.enabled) {
+					deps.warn(
+						`[preview] network sharing enabled for ${sharePolicy.projects.length} project(s) and ${sharePolicy.audiences.length} audience(s); the trusted ingress must inject the audience identity headers and the shared edge token.`,
+					);
+				} else if (sharePolicy.disabledReason) {
+					deps.warn(`[preview] ${sharePolicy.disabledReason}`);
+				}
 			}
 		}
 	}
@@ -1355,6 +1369,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			// the process ends. The bridge must be cleared first so no lifecycle hook
 			// reached by later shutdown steps queues work on a closed gateway.
 			setPreviewGatewayBridge(null);
+			setPreviewShareBridge(null);
 			if (previewGateway) {
 				await previewGateway.close();
 				previewGateway = null;
