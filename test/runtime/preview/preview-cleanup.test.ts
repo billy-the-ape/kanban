@@ -5,6 +5,7 @@
 // prove the preview's engine objects are gone. They are covered through the
 // registry — the composition root every caller shares, which memoizes the runner
 // and the per-workspace service — rather than by calling the service directly.
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { RuntimeBoardData, RuntimePreviewProfile } from "../../../src/core/api-contract";
+import { getPreviewDependencyTaskDir } from "../../../src/preview/preview-dependencies";
 import {
 	listPreviewOverrideTaskIds,
 	readPreviewTaskOverride,
@@ -281,6 +283,16 @@ describe("preview cleanup lanes", () => {
 		expect(await listPreviewOverrideTaskIds(WORKSPACE_ID)).toEqual([]);
 		// A stopped preview never takes the worktree with it.
 		expect(await readdir(first)).toContain("PREVIEW_BODY.txt");
+	});
+
+	it("forgetPreviewTask drops the task's dependency trees", async () => {
+		// The task's prepared trees are its own copies of dependency snapshots; once the task is
+		// forgotten they have no owner, so the task-removal lane removes them (the shared cache keeps
+		// its entries for every other task).
+		const taskDir = getPreviewDependencyTaskDir(WORKSPACE_ID, "t1");
+		await mkdir(join(taskDir, "tree-a"), { recursive: true });
+		await forgetPreviewTask(scope, "t1");
+		expect(existsSync(taskDir)).toBe(false);
 	});
 
 	it("releases a task that never had a preview without reading board or profile", async () => {

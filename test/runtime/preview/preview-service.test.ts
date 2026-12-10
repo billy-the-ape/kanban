@@ -10,6 +10,7 @@ import type {
 	RuntimePreviewTaskOverride,
 } from "../../../src/core/api-contract";
 import { PREVIEW_MIN_READINESS_TIMEOUT_MS } from "../../../src/core/api-contract";
+import { getPreviewDependencyTaskDir } from "../../../src/preview/preview-dependencies";
 import {
 	buildPreviewOwnershipId,
 	getPreviewOwnershipPath,
@@ -1158,6 +1159,20 @@ describe("TaskPreviewService ER-05 lifecycle", () => {
 		expect(harness.runner.removedVolumeNames).toEqual([t1Volume]);
 		expect(harness.runner.readServiceData(t2Volume)).toBe("seeded");
 		expect(harness.runner.readServiceData(t1Volume)).toBeNull();
+	});
+
+	it("a reset drops the task's dependency trees, not just trims them to the cap", async () => {
+		await harness.ensureWorktree("t1");
+		// Give the task more trees than the cap, so a prune (which trims to the cap) would be
+		// distinguishable from the full drop the reset's comment promises.
+		const taskDir = getPreviewDependencyTaskDir(WORKSPACE_ID, "t1");
+		for (const key of ["tree-a", "tree-b", "tree-c"]) {
+			await mkdir(join(taskDir, key), { recursive: true });
+		}
+		const reset = await harness.service.resetTaskData("t1");
+		expect(reset.ok).toBe(true);
+		// The whole task tree directory is gone, not trimmed to the cap.
+		expect(existsSync(taskDir)).toBe(false);
 	});
 
 	it("project cleanup removes the retained data the profiles declared", async () => {

@@ -4871,7 +4871,11 @@ export const PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS = 600_000;
 export const PREVIEW_DEFAULT_SETUP_STEP_TIMEOUT_MS = 300_000;
 export const PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS = 1_000;
 export const PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS = 900_000;
-/** Retained service data is quota-bound: a task may not fill the host's disk. */
+/**
+ * The declared MB budget for retained service data. It is **advisory**: validated against the
+ * documented bounds and shown in the UI, but not enforced — neither Docker's nor podman's local
+ * volume driver supports a per-volume size limit, so a profile can still fill the host's disk.
+ */
 export const PREVIEW_DEFAULT_DATA_RETENTION_MB = 1_024;
 export const PREVIEW_MIN_DATA_RETENTION_MB = 64;
 export const PREVIEW_MAX_DATA_RETENTION_MB = 20_480;
@@ -5295,7 +5299,7 @@ export const runtimePreviewStatusResponseSchema = z.object({
 	dependencies: z.array(runtimePreviewDependencyStatusSchema),
 	/** ER-05: per-service state, in the order the launch brings them up. */
 	services: z.array(runtimePreviewServiceStatusSchema),
-	/** ER-05: MB quota the task's retained service data is bound by (declared, not measured). */
+	/** ER-05: the task's declared retained-service-data budget in MB (advisory: not measured, not enforced). */
 	retainedQuotaMb: z.number().int().nullable(),
 	/** True when the effective profile changed since the live generation started. */
 	staleProfile: z.boolean(),

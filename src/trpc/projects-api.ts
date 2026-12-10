@@ -10,6 +10,7 @@ import type {
 	RuntimeProjectTasksResponse,
 } from "../core/api-contract";
 import { parseDirectoryListRequest, parseProjectAddRequest, parseProjectRemoveRequest } from "../core/api-validation";
+import { removePreviewDependencyWorkspaceTrees } from "../preview/preview-dependencies";
 import { stopPreviewsForWorkspace } from "../preview/preview-registry";
 import type { PreviewWorkspaceDrainResult } from "../preview/preview-service";
 import {
@@ -264,6 +265,10 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					throw new Error(`Could not remove project index entry for "${body.projectId}".`);
 				}
 				await removeWorkspaceStateFiles(body.projectId);
+				// The project's tasks are gone, so their prepared dependency trees (the project's own
+				// copies of dependency snapshots) have no owner and would otherwise accumulate on the
+				// host. The shared snapshot cache keeps its entries for every other project.
+				await removePreviewDependencyWorkspaceTrees(body.projectId);
 				deps.disposeWorkspace(body.projectId, {
 					stopTerminalSessions: false,
 				});

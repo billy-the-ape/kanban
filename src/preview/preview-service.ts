@@ -45,6 +45,7 @@ import {
 	previewDependencyEnvironmentSignature,
 	prunePreviewDependencyTrees,
 	publishPreviewDependencySnapshots,
+	removePreviewDependencyTaskTree,
 } from "./preview-dependencies";
 import type { PreviewGatewayBridge } from "./preview-gateway-contract";
 import type { PreviewMountPlan } from "./preview-mounts";
@@ -577,8 +578,9 @@ export class TaskPreviewService {
 			}
 			const result = await runner.removeRetainedServiceData({ workspaceId: this.deps.workspaceId, taskId });
 			// A reset also drops the trees this task prepared for itself: they are its own copy of a
-			// dependency snapshot, and the shared cache keeps its entries for every other task.
-			await prunePreviewDependencyTrees(this.deps.workspaceId, taskId).catch(() => undefined);
+			// dependency snapshot, and the shared cache keeps its entries for every other task. A
+			// prune would only trim to the cap and keep the two newest, so the whole task tree goes.
+			await removePreviewDependencyTaskTree(this.deps.workspaceId, taskId).catch(() => undefined);
 			return {
 				ok: !result.blocked,
 				taskId,
@@ -1683,17 +1685,19 @@ export class TaskPreviewService {
 	private async publishDependencies(runtime: PreviewRuntime): Promise<void> {
 		const pending = this.pendingPublishes.get(runtime.taskId) ?? [];
 		this.pendingPublishes.delete(runtime.taskId);
-		if (pending.length === 0) {
-			return;
-		}
-		const published = await publishPreviewDependencySnapshots(pending).catch(() => 0);
-		// The trees this launch's dependency report named are the ones a running container may have
-		// bind-mounted (cache hits) or just materialized (installs), so they are exempt from the
-		// per-task prune; the cap bounds stale accumulation, not what the current launch needs.
+		// Every launch that prepared dependencies touched a task-owned tree — an install materialized
+		// one, and a cache restore materialized one from the shared entry — so the per-task cap is
+		// applied after every launch, not only after a publish (a cache-only launch otherwise
+		// materialized a tree that was never pruned). The keys this launch resolved are exempt: the
+		// cap bounds stale accumulation, not what the current launch — or a running container — needs.
 		const launchTreeKeys = new Set(
 			runtime.dependencies.map((unit) => unit.cacheKey).filter((cacheKey): cacheKey is string => cacheKey !== null),
 		);
 		await prunePreviewDependencyTrees(this.deps.workspaceId, runtime.taskId, launchTreeKeys).catch(() => undefined);
+		if (pending.length === 0) {
+			return;
+		}
+		const published = await publishPreviewDependencySnapshots(pending).catch(() => 0);
 		if (published > 0) {
 			this.appendProgress(
 				runtime,

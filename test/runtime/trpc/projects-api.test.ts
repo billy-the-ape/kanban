@@ -1,9 +1,10 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeProjectTaskCounts } from "../../../src/core/api-contract";
+import { getPreviewDependencyTaskDir } from "../../../src/preview/preview-dependencies";
 import { registerPreviewRunnerForTests, resetPreviewRunner } from "../../../src/preview/preview-registry";
 import { getWorkspacesRootPath, listWorkspaceIndexEntries } from "../../../src/state/workspace-state";
 import type { TerminalSessionManager } from "../../../src/terminal/session-manager";
@@ -367,6 +368,10 @@ describe("removeProject retained service data", () => {
 		const runner = new LoopbackFixturePreviewRunner();
 		registerPreviewRunnerForTests(runner);
 		writeIndexEntry("ws-removable", "/repo/removable");
+		// The project's tasks prepared dependency trees; once the project is removed they have no
+		// owner, so the removal lane drops them too (the shared cache keeps its entries).
+		const taskTree = getPreviewDependencyTaskDir("ws-removable", "task-1");
+		mkdirSync(taskTree, { recursive: true });
 
 		const api = createProjectsApi(createDefaultDeps(testCwd));
 		const result = await api.removeProject(null, { projectId: "ws-removable" });
@@ -374,6 +379,7 @@ describe("removeProject retained service data", () => {
 
 		const entries = await listWorkspaceIndexEntries();
 		expect(entries.map((entry) => entry.workspaceId)).not.toContain("ws-removable");
+		expect(existsSync(taskTree)).toBe(false);
 		await runner.dispose();
 	});
 

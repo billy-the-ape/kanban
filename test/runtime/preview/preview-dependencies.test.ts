@@ -7,7 +7,7 @@
 // installers over real temporary directories, so a warm second task, a concurrent fill, an
 // interrupted install, and a "installs are off" host are filesystem facts rather than log lines.
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -17,12 +17,15 @@ import {
 	buildInstallerEnv,
 	buildPreviewInstallEnv,
 	getPreviewDependencyTaskDir,
+	getPreviewDownloadCacheDir,
 	type PreparePreviewDependenciesOptions,
 	preparePreviewDependencies,
 	previewDependencyContainerTarget,
 	previewDependencyEnvironmentSignature,
 	prunePreviewDependencyTrees,
 	publishPreviewDependencySnapshots,
+	removePreviewDependencyTaskTree,
+	removePreviewDependencyWorkspaceTrees,
 	resolvePreviewTrustedRegistry,
 } from "../../../src/preview/preview-dependencies";
 import type { InstallRunResult } from "../../../src/workspace/dependencies/install-plan";
@@ -578,6 +581,59 @@ describe("preview dependency preparation", () => {
 		const nodeModulesMount = result.mounts.find((mount) => mount.target.endsWith("/node_modules"));
 		expect(nodeModulesMount).toBeDefined();
 		expect(nodeModulesMount?.source).not.toContain(harness.worktreePath);
+	});
+
+	it("unlinks a symlinked node_modules before installing, leaving the link target untouched", async () => {
+		// The install runs in place in the worktree. pnpm, yarn, bun and `npm install
+		// --no-package-lock` follow a symlinked node_modules and would rewrite the user's main
+		// checkout to match the task's lockfile (only `npm ci` removes the link first). The link
+		// must be unlinked before the install so its target is left untouched.
+		const checkoutNodeModules = join(harness.repoPath, "node_modules");
+		await mkdir(join(checkoutNodeModules, "user-package"), { recursive: true });
+		await writeFile(join(checkoutNodeModules, "user-package", "index.js"), "// the user's own tree");
+		await rm(join(harness.worktreePath, "node_modules"), { recursive: true, force: true });
+		await symlink(checkoutNodeModules, join(harness.worktreePath, "node_modules"));
+
+		const result = await preparePreviewDependencies(harness.options);
+		expect(result.units[0]?.source).toBe("install");
+
+		// The link is gone — the worktree has a real tree for the install to write into …
+		expect((await lstat(join(harness.worktreePath, "node_modules"))).isSymbolicLink()).toBe(false);
+		expect(existsSync(join(harness.worktreePath, "node_modules", "left-pad", "index.js"))).toBe(true);
+		// … and the install's output landed in the worktree, not through the link into the checkout.
+		const target = await readdir(checkoutNodeModules);
+		expect(target).toContain("user-package");
+		expect(target).not.toContain("left-pad");
+	});
+
+	it("removePreviewDependencyTaskTree drops the whole task tree directory, not just to the cap", async () => {
+		// The trees are the task's own copies of dependency snapshots; once the task is gone they
+		// have no owner. A prune would only trim to the cap, so the cleanup lanes drop the directory
+		// outright.
+		const taskDir = getPreviewDependencyTaskDir(harness.options.workspaceId, "task-1");
+		for (const key of ["tree-a", "tree-b", "tree-c"]) {
+			await mkdir(join(taskDir, key), { recursive: true });
+		}
+		await removePreviewDependencyTaskTree(harness.options.workspaceId, "task-1");
+		expect(existsSync(taskDir)).toBe(false);
+	});
+
+	it("removePreviewDependencyWorkspaceTrees drops every task tree in the workspace and spares siblings", async () => {
+		const ws = harness.options.workspaceId;
+		const taskA = getPreviewDependencyTaskDir(ws, "task-a");
+		const taskB = getPreviewDependencyTaskDir(ws, "task-b");
+		const sibling = getPreviewDependencyTaskDir("other-workspace", "task-a");
+		const downloadCache = getPreviewDownloadCacheDir();
+		for (const dir of [taskA, taskB, sibling, downloadCache]) {
+			await mkdir(dir, { recursive: true });
+			await writeFile(join(dir, "marker"), "x");
+		}
+		await removePreviewDependencyWorkspaceTrees(ws);
+		expect(existsSync(taskA)).toBe(false);
+		expect(existsSync(taskB)).toBe(false);
+		// A sibling workspace's trees and the shared download cache are not task trees.
+		expect(existsSync(sibling)).toBe(true);
+		expect(existsSync(downloadCache)).toBe(true);
 	});
 
 	it("reports a root it cannot prepare rather than failing the launch", async () => {

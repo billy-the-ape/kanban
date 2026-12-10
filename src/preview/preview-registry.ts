@@ -10,6 +10,7 @@ import { readProjectRuntimePreviewProfile } from "../config/runtime-config";
 import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { cleanupStalePreviewEnvFiles, createPreviewContainerRunner } from "./preview-container-runner";
+import { removePreviewDependencyTaskTree } from "./preview-dependencies";
 import { getPreviewGatewayBridge } from "./preview-gateway-contract";
 import { readPreviewTaskOverride, removePreviewTaskOverride } from "./preview-override-store";
 import {
@@ -212,6 +213,9 @@ export async function stopPreviewsForTask(scope: PreviewServiceScope, taskId: st
  */
 export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: string): Promise<void> {
 	await removePreviewTaskOverride(scope.workspaceId, taskId);
+	// The task's prepared dependency trees are its own copies of dependency snapshots; once the
+	// task is gone they have no owner, so they go with it (the shared cache keeps its entries).
+	await removePreviewDependencyTaskTree(scope.workspaceId, taskId);
 }
 
 /** Project removal / workspace disposal: drain every preview this workspace owns.

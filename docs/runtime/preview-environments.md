@@ -971,8 +971,10 @@ ER-04 profiles:
 - **`services`** — up to `PREVIEW_MAX_SERVICES` (4) sidecars. Each has an `id` (the slug doubles as
   the in-network hostname and the env-var prefix), an `image`, an optional `port` (`null` =
   file-only), a `readiness` exec (`pg_isready`, `redis-cli ping`, …), optional plain `env`, a
-  `data` policy (`ephemeral` — destroyed with the generation — or `retained`, quota-bound between 64
-  MB and 20 GB), and optional `credentials` (username/database; the runner generates the password).
+  `data` policy (`ephemeral` — destroyed with the generation — or `retained`, whose declared MB
+  budget is validated between 64 MB and 20 GB but is **advisory**: the local volume drivers have no
+  per-volume size limit, so it is displayed and validated, not enforced against the host's disk),
+  and optional `credentials` (username/database; the runner generates the password).
   **There is deliberately no host, URL, or endpoint field**: a service is reachable only by its name
   inside the generation network, so a profile cannot point a "database" at a live endpoint. The
   runner registers that name as a `--network-alias` on the service container, which is how Docker

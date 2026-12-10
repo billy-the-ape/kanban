@@ -242,9 +242,9 @@ function planServiceData(service: RuntimePreviewService): PlannedPreviewServiceD
 	return {
 		mountPath: service.data.mountPath ?? "",
 		mode,
-		// An unbounded retained volume is not a thing this feature offers: the documented
-		// minimum is the fallback, so a profile that says "retain" without a number still
-		// cannot fill the host.
+		// An unbounded retained volume is not a thing this feature offers: the documented default
+		// is the fallback budget for a profile that says "retain" without a number. The budget is
+		// advisory — the local volume drivers have no per-volume size limit, so it is not enforced.
 		retentionMb: mode === "retained" ? (service.data.retentionMb ?? PREVIEW_DEFAULT_DATA_RETENTION_MB) : null,
 	};
 }
@@ -360,7 +360,7 @@ export function retainedPreviewServiceCount(services: readonly PlannedPreviewSer
 	return services.filter((service) => service.data?.mode === "retained").length;
 }
 
-/** The declared quota (MB) bounding every retained volume this profile may create. */
+/** The declared (advisory) MB budget summed across every retained volume this profile declares. */
 export function previewRetainedQuotaMb(services: readonly PlannedPreviewService[]): number | null {
 	const quotas = services
 		.map((service) => service.data)

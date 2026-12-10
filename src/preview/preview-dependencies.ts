@@ -188,6 +188,32 @@ export function getPreviewDependencyTreeDir(workspaceId: string, taskId: string,
 }
 
 /**
+ * Remove one task's prepared dependency trees. The trees are the task's own copies of dependency
+ * snapshots (the shared cache keeps its entries for every other task), so once the task is gone
+ * they have no owner and would otherwise accumulate on the host.
+ */
+export async function removePreviewDependencyTaskTree(workspaceId: string, taskId: string): Promise<void> {
+	await rm(getPreviewDependencyTaskDir(workspaceId, taskId), { recursive: true, force: true }).catch(() => undefined);
+}
+
+/**
+ * Remove every task's prepared dependency trees in a workspace, for the project-removal lane: the
+ * project's tasks are gone, so their trees (`<workspace>--<task>`) have no owner. The shared
+ * download cache and any staging directories are not task trees and are left alone.
+ */
+export async function removePreviewDependencyWorkspaceTrees(workspaceId: string): Promise<void> {
+	const root = join(getPreviewStatePath(), DEPS_DIR_NAME);
+	const prefix = `${sanitizeKeyPart(workspaceId)}--`;
+	const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !entry.name.startsWith(prefix)) {
+			continue;
+		}
+		await rm(join(root, entry.name), { recursive: true, force: true }).catch(() => undefined);
+	}
+}
+
+/**
  * The shared package download cache.
  *
  * It is content-addressed by the package manager, and it is only a *trusted source* when its
@@ -700,6 +726,12 @@ async function runPreparation(options: PreparePreviewDependenciesOptions): Promi
 			continue;
 		}
 
+		// The install runs in place in the worktree. A `node_modules` mirrored as a symlink into the
+		// main checkout (kept out of "already-present" above) must be unlinked first: pnpm, yarn,
+		// bun and `npm install --no-package-lock` follow the link and would rewrite the user's main
+		// checkout to match the task's lockfile — only `npm ci` removes it first. Unlinking the link
+		// leaves its target untouched, and the install then creates a real tree in the worktree.
+		await unlinkSymlinkedOutputs(options.worktreePath, discoveredOutputs);
 		const outcome = await installForPreview(options, context, taskTreeDir, unitStartedAt, now);
 		units.push(outcome.report);
 		mounts.push(...outcome.mounts);
@@ -764,6 +796,21 @@ async function realInstallUnitOutputs(worktreePath: string, outputs: readonly st
 		}
 	}
 	return real;
+}
+
+/**
+ * Unlink every discovered output that is a symlink, so an in-place install creates a real tree in
+ * the worktree instead of writing through the link into the user's main checkout. Removing a
+ * symlink removes the link itself, never its target.
+ */
+async function unlinkSymlinkedOutputs(worktreePath: string, outputs: readonly string[]): Promise<void> {
+	for (const output of outputs) {
+		const path = join(worktreePath, output);
+		const info = await lstat(path).catch(() => null);
+		if (info?.isSymbolicLink()) {
+			await rm(path, { force: true }).catch(() => undefined);
+		}
+	}
 }
 
 /** The explanation the plan asks for: a miss plus the reason nothing was installed. */

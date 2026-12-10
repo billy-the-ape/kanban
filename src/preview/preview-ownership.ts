@@ -79,9 +79,10 @@ const previewOwnershipRecordSchema = z.object({
 		.nullable()
 		.optional(),
 	/**
-	 * ER-05: MB quota the task's retained service data is bound by, from the profile that started this
-	 * generation. Reported so an operator can see what a retained fixture is allowed to grow to; null
-	 * when nothing here retains anything.
+	 * ER-05: the declared (advisory) MB budget for the task's retained service data, from the profile
+	 * that started this generation. Reported so an operator can see the budget the retained fixture
+	 * declares; it is not an enforced disk limit (the local volume drivers have no per-volume size
+	 * cap). null when nothing here retains anything.
 	 */
 	retainedQuotaMb: z.number().int().nullable().optional(),
 	startedAt: z.number().int().nonnegative(),

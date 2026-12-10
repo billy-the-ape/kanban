@@ -640,7 +640,7 @@ export function PreviewPanel({
 							<div className="flex items-center gap-1.5" data-preview-retained>
 								<Database size={11} />
 								<span className="text-[11px] text-text-tertiary">
-									Retained service data: {status.retainedQuotaMb} MB quota
+									Retained service data: {status.retainedQuotaMb} MB declared budget
 								</span>
 								<Tooltip
 									content={
