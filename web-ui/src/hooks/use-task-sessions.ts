@@ -48,6 +48,9 @@ interface StartTaskSessionResult {
 	initialStart?: RuntimeTaskInitialStartOutcome | null;
 }
 
+/** How long the submit keystroke waits for a pasted prompt to reach the CLI. */
+const TERMINAL_SUBMIT_GAP_MS = 200;
+
 interface StartTaskSessionOptions {
 	resumeFromTrash?: boolean;
 }
@@ -71,11 +74,17 @@ export interface UseTaskSessionsResult {
 	 */
 	recoverUnstartedTask: (task: BoardCard) => Promise<StartTaskSessionResult>;
 	stopTaskSession: (taskId: string) => Promise<void>;
+	pausePiTask: (taskId: string) => Promise<void>;
 	sendTaskSessionInput: (
 		taskId: string,
 		text: string,
 		options?: SendTerminalInputOptions,
 	) => Promise<SendTaskSessionInputResult>;
+	/**
+	 * Delivers a composed prompt to a live session as one paste plus its own
+	 * submit keystroke, so a multi-line instruction arrives as a single turn.
+	 */
+	sendTaskSessionPrompt: (taskId: string, text: string) => Promise<SendTaskSessionInputResult>;
 	sendTaskChatMessage: (
 		taskId: string,
 		text: string,
@@ -321,6 +330,11 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					taskId,
 					text,
 					appendNewline,
+					// Reaching this line means no mounted terminal took the paste, and the
+					// server write is otherwise verbatim keystrokes: a multi-line prompt told
+					// as a paste has to be framed as one there or its own newlines submit it
+					// line by line.
+					paste: options?.mode === "paste",
 				});
 				if (!payload.ok) {
 					const errorMessage = payload.error || "Task session input failed.";
@@ -336,6 +350,54 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 			}
 		},
 		[currentProjectId, upsertSession],
+	);
+
+	const pausePiTask = useCallback(
+		async (taskId: string) => {
+			// Escape is Pi's default turn interrupt. It leaves the prompt and PTY open.
+			const result = await sendTaskSessionInput(taskId, "\u001b", {
+				appendNewline: false,
+				preferTerminal: false,
+			});
+			if (!result.ok) {
+				notifyError(result.message ?? "Could not pause Pi.");
+			}
+		},
+		[sendTaskSessionInput],
+	);
+
+	/**
+	 * Sends a composed prompt to a live session the way a terminal typist would:
+	 * the text as one paste, then Enter as its own keystroke behind it.
+	 *
+	 * Both halves matter, and neither is a stylistic choice. Pasting keeps a
+	 * multi-line instruction from submitting itself on its first line - every Enter
+	 * a TUI receives between turns is a submit, so `text + "\n"` would run the first
+	 * line as a whole turn and type the rest into the next one - and that has to hold
+	 * on both delivery paths: a mounted terminal frames the paste itself, and the
+	 * server path is told it is a paste (see `sendTaskSessionInput`) so it frames it
+	 * too, which is the usual case on the Activity lane. Enter has to arrive after
+	 * the paste has landed, or the CLI submits whatever was already on its input line
+	 * and leaves the real prompt sitting there unsubmitted.
+	 */
+	const sendTaskSessionPrompt = useCallback(
+		async (taskId: string, text: string): Promise<SendTaskSessionInputResult> => {
+			const trimmed = text.trim();
+			if (trimmed.length === 0) {
+				// A bare Enter is a keystroke with meaning: it submits whatever the CLI
+				// already has on its input line. Never send one on an empty draft.
+				return { ok: false, message: "There is nothing to send." };
+			}
+			const typed = await sendTaskSessionInput(taskId, trimmed, { appendNewline: false, mode: "paste" });
+			if (!typed.ok) {
+				return typed;
+			}
+			await new Promise((resolve) => {
+				setTimeout(resolve, TERMINAL_SUBMIT_GAP_MS);
+			});
+			return await sendTaskSessionInput(taskId, "\r", { appendNewline: false });
+		},
+		[sendTaskSessionInput],
 	);
 
 	const cleanupTaskWorkspace = useCallback(
@@ -388,7 +450,9 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 		getTaskInitialStartStatus,
 		recoverUnstartedTask,
 		stopTaskSession,
+		pausePiTask,
 		sendTaskSessionInput,
+		sendTaskSessionPrompt,
 		sendTaskChatMessage,
 		abortTaskChatTurn,
 		cancelTaskChatTurn,

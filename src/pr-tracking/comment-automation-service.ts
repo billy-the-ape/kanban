@@ -8,8 +8,8 @@
 // "choose repair owner" state; a held owner survives restarts until release
 // or transfer. When eligible feedback is pending, a 120s quiet deadline
 // (capped at 600s from first pending) schedules one debounced follow-up
-// through the normal task chat path in Act mode. A failed dispatch stops
-// further automatic instructions for that PR until an explicit Resume;
+// through the normal task chat path in Act mode. Failed dispatches stop
+// automatic instructions until Resume unless execution provably never began;
 // restarts reconcile in-flight dispatches without ever re-running an
 // accepted prompt.
 //
@@ -255,6 +255,64 @@ function parseTranscriptToolCall(content: string): {
 		}
 	}
 	return { input, output: read("Output"), error: read("Error") };
+}
+
+/**
+ * Recover a recognized write from the complete PR snapshot. Time only bounds
+ * the search for the publication; feedback selection still uses event versions.
+ */
+function recoverPublicationIdentities(
+	record: RuntimeGitHubPrTrackingRecord,
+	events: readonly PrFeedbackEvent[],
+	nowMs: number,
+): RuntimeGitHubPrTrackingRecord {
+	const { commentAutomation, accessScopeId } = record;
+	const { pending, published } = commentAutomation.publication;
+	const claimed = new Set(published.map(prPublishedIdentityKey));
+	const eligible = new Map<string, PrPublishedIdentity>();
+	const matchCounts = new Map<string, number>();
+	for (const capture of pending) {
+		const { evidence, startedAt } = capture;
+		if (!evidence || !capture.target) continue;
+		const earliest = Math.floor(startedAt / 1000) * 1000;
+		const prefix = `${capture.kind}-`;
+		const candidates = events.filter(
+			(event) =>
+				event.kind === capture.kind &&
+				event.author?.toLowerCase() === accessScopeId.toLowerCase() &&
+				event.bodyDigest === evidence.bodyDigest &&
+				(event.replyToId ?? null) === evidence.replyToId &&
+				event.createdAt !== undefined &&
+				event.createdAt >= earliest &&
+				event.createdAt <= startedAt + CAPTURE_PENDING_STALE_MS &&
+				event.providerId.startsWith(prefix) &&
+				/^\d+$/.test(event.providerId.slice(prefix.length)),
+		);
+		for (const candidate of candidates) {
+			// A live or ambiguous capture can still conflict with another one.
+			matchCounts.set(candidate.providerId, (matchCounts.get(candidate.providerId) ?? 0) + 1);
+		}
+		const candidate = candidates[0];
+		if (candidates.length !== 1 || claimed.has(candidate.providerId)) continue;
+		// Give an in-flight tool time to return an exact identity first.
+		if (!capture.uncertain && nowMs < startedAt + CAPTURE_PENDING_STALE_MS) continue;
+		const id = Number(candidate.providerId.slice(prefix.length));
+		if (Number.isSafeInteger(id) && id > 0) eligible.set(capture.captureId, { kind: capture.kind, id });
+	}
+	const recovered = new Map(
+		[...eligible].filter(([, identity]) => matchCounts.get(prPublishedIdentityKey(identity)) === 1),
+	);
+	if (recovered.size === 0) return record;
+	return {
+		...record,
+		commentAutomation: {
+			...commentAutomation,
+			publication: {
+				pending: pending.filter((entry) => !recovered.has(entry.captureId)),
+				published: [...published, ...recovered.values()],
+			},
+		},
+	};
 }
 
 /**
@@ -891,9 +949,14 @@ export class PrCommentAutomationService {
 				return;
 			}
 			const candidates = [...sub.candidates.values()];
-			await upsertPrTrackingRecord(sub.key, { accessScopeId, pr: sub.pr }, (record) =>
-				applyPrPollOutcome(record, { candidates, snapshot, nowMs }),
-			);
+			await upsertPrTrackingRecord(sub.key, { accessScopeId, pr: sub.pr }, (record) => {
+				const recovered =
+					record.accessScopeId === accessScopeId
+						? recoverPublicationIdentities(record, snapshot.events, nowMs)
+						: record;
+				const next = applyPrPollOutcome(recovered, { candidates, snapshot, nowMs });
+				return next === record ? record : { ...next, revision: record.revision + 1 };
+			});
 		} catch (error) {
 			// A throwing fetch or record write (malformed record, disk error)
 			// must back off too; otherwise every tick re-polls GitHub.
@@ -1582,12 +1645,15 @@ export class PrCommentAutomationService {
 		if (outcome.status === "completed" && dispatch.status === "running") {
 			await this.setDispatchCompleted(sub, dispatchId);
 		} else {
+			const retryUnstarted = outcome.status === "failed" && dispatch.status === "waiting" && !dispatch.errorCode;
 			const detail = "error" in outcome ? outcome.error : "The turn ended without executing its prepared feedback.";
 			await this.setDispatchFailed(
 				sub,
 				`The PR repair ${dispatch.status === "waiting" ? "ended before execution" : "ended without completion"}: ${detail.slice(0, 2000)} Resume to retry.`,
 				dispatchId,
+				retryUnstarted,
 			);
+			if (retryUnstarted) sub.nextPollAt = 0;
 		}
 	}
 
@@ -1629,6 +1695,7 @@ export class PrCommentAutomationService {
 		sub: PrSubscriptionState,
 		error: string,
 		expectedDispatchId?: string,
+		retryUnstarted = false,
 	): Promise<void> {
 		const loaded = await loadPrTrackingRecord(sub.key);
 		if (loaded.status !== "ok") {
@@ -1667,7 +1734,7 @@ export class PrCommentAutomationService {
 						currentDispatch.previousFeedbackFingerprint !== undefined
 							? currentDispatch.previousFeedbackFingerprint
 							: current.commentAutomation.lastDispatchedFeedbackFingerprint,
-					dispatch: { ...currentDispatch, status: "failed", error },
+					dispatch: retryUnstarted ? null : { ...currentDispatch, status: "failed", error },
 				},
 			};
 		});
@@ -1810,6 +1877,7 @@ export class PrCommentAutomationService {
 					operation: observation.operation ?? "pr publication",
 					kind: observation.kind ?? "conversation",
 					target: observation.target,
+					evidence: observation.evidence,
 					uncertain: false,
 					uncertainReason: null,
 				});
@@ -1828,6 +1896,7 @@ export class PrCommentAutomationService {
 					operation: observation.operation ?? "pr publication",
 					kind: observation.kind ?? "conversation",
 					target: observation.target,
+					evidence: observation.evidence,
 					uncertain: true,
 					uncertainReason: observation.reason ?? "The publication identity could not be confirmed.",
 				});
@@ -1961,9 +2030,16 @@ export class PrCommentAutomationService {
 					const existing = next[index];
 					if (
 						existing !== undefined &&
-						(existing.uncertain !== pending.uncertain || existing.uncertainReason !== pending.uncertainReason)
+						(existing.uncertain !== pending.uncertain ||
+							existing.uncertainReason !== pending.uncertainReason ||
+							(!existing.evidence && pending.evidence !== undefined))
 					) {
-						next[index] = { ...existing, uncertain: pending.uncertain, uncertainReason: pending.uncertainReason };
+						next[index] = {
+							...existing,
+							evidence: existing.evidence ?? pending.evidence,
+							uncertain: pending.uncertain,
+							uncertainReason: pending.uncertainReason,
+						};
 						changed = true;
 					}
 				}
@@ -2618,11 +2694,36 @@ export class PrCommentAutomationService {
 		if (loaded.status !== "ok") {
 			return { ok: false, error: `The PR tracking record is unavailable.`, dispatched: false };
 		}
-		const record = loaded.record;
+		const nowMs = this.nowMs();
+		let record = loaded.record;
+		let refreshed: { accessScopeId: string; snapshot: GitHubPrSnapshot } | undefined;
+		if (
+			record.commentAutomation.publication.pending.some(
+				(entry) => entry.evidence && (entry.uncertain || this.isCapturePendingStale(entry, nowMs)),
+			)
+		) {
+			// The normal poll retries transient failures. Leave the blocker in
+			// place if this opportunistic read cannot confirm the publication.
+			try {
+				const accessScopeId = await this.deps.getGitHubAccessScopeId();
+				if (record.accessScopeId === accessScopeId) {
+					const snapshot = await this.deps.ghClient.fetchSnapshot(pr, scope.workspacePath, accessScopeId);
+					refreshed = { accessScopeId, snapshot };
+					if (snapshot.complete && snapshot.prState === "open") {
+						record = await upsertPrTrackingRecord(key, { accessScopeId, pr }, (current) => {
+							if (current.accessScopeId !== accessScopeId) return current;
+							const next = recoverPublicationIdentities(current, snapshot.events, nowMs);
+							return next === current ? current : { ...next, revision: current.revision + 1 };
+						});
+					}
+				}
+			} catch {
+				// Fall through to the existing uncertainty acknowledgement.
+			}
+		}
 		const automation = record.commentAutomation;
 		const hasFailedDispatch = automation.dispatch?.status === "failed";
 		const ratePaused = automation.autoSendPaused === true;
-		const nowMs = this.nowMs();
 		// A stale start-phase capture follows the same acknowledgment flow.
 		const uncertainEntry = automation.publication.pending.find(
 			(entry) => entry.uncertain || this.isCapturePendingStale(entry, nowMs),
@@ -2632,6 +2733,11 @@ export class PrCommentAutomationService {
 		const capturePaused = this.captureBlocked.has(key);
 		const captureUnresolved = uncertainEntry !== undefined || capturePaused;
 		if (!hasFailedDispatch && !ratePaused && !captureUnresolved) {
+			if (record.revision !== loaded.record.revision) {
+				const sub = this.subscriptions.get(key);
+				if (sub) sub.nextPollAt = 0;
+				return { ok: true, dispatched: false };
+			}
 			return { ok: false, error: `There is nothing to resume.`, dispatched: false };
 		}
 		if (captureUnresolved && options.acknowledgeCaptureUncertainty !== true) {
@@ -2655,15 +2761,12 @@ export class PrCommentAutomationService {
 		}
 		let accessScopeId: string;
 		try {
-			accessScopeId = await this.deps.getGitHubAccessScopeId();
+			accessScopeId = refreshed?.accessScopeId ?? (await this.deps.getGitHubAccessScopeId());
 		} catch (error) {
 			return { ok: false, error: error instanceof Error ? error.message : String(error), dispatched: false };
 		}
-		const snapshot = await this.deps.ghClient.fetchSnapshot(
-			{ host: pr.host, repository: pr.repository, number: pr.number },
-			scope.workspacePath,
-			accessScopeId,
-		);
+		const snapshot =
+			refreshed?.snapshot ?? (await this.deps.ghClient.fetchSnapshot(pr, scope.workspacePath, accessScopeId));
 		if (!snapshot.complete) {
 			return {
 				ok: false,

@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 
-import { CircleStop, Command, Maximize2, MessageSquare, Minimize2, X } from "lucide-react";
+import { CircleStop, Command, Maximize2, MessageSquare, Minimize2, Pause, X } from "lucide-react";
 import type { MutableRefObject, ReactElement } from "react";
 import { useMemo } from "react";
 
@@ -18,6 +18,7 @@ interface AgentTerminalSessionControls {
 	isStopping: boolean;
 	lastError: string | null;
 	stopTerminal: () => Promise<void>;
+	focusTerminal: () => void;
 }
 
 export interface AgentTerminalPanelProps {
@@ -43,6 +44,7 @@ export interface AgentTerminalPanelProps {
 	showSessionToolbar?: boolean;
 	/** Render the Stop action inline instead of the full session toolbar, for views that hide it. */
 	showStopControl?: boolean;
+	onPauseSession?: () => Promise<void>;
 	/**
 	 * AA-ACTIVITY: returns this panel's slot to the Activity transcript. The
 	 * transcript is the default view for an agent with structured history, and the
@@ -71,6 +73,9 @@ function describeState(summary: RuntimeTaskSessionSummary | null): string {
 	if (summary.state === "running") {
 		return "Running";
 	}
+	if (summary.state === "paused") {
+		return "Paused";
+	}
 	if (summary.state === "awaiting_review") {
 		return "Ready for review";
 	}
@@ -92,7 +97,7 @@ function getStateTagStyle(summary: RuntimeTaskSessionSummary | null): StatusTagS
 	if (summary.state === "running") {
 		return "success";
 	}
-	if (summary.state === "awaiting_review") {
+	if (summary.state === "awaiting_review" || summary.state === "paused") {
 		return "warning";
 	}
 	if (summary.state === "interrupted" || summary.state === "failed") {
@@ -127,6 +132,7 @@ function AgentTerminalPanelLayout({
 	showComplete,
 	showSessionToolbar = true,
 	showStopControl = false,
+	onPauseSession,
 	onBackToActivity,
 	onClose,
 	autoFocus: _autoFocus = false,
@@ -143,8 +149,19 @@ function AgentTerminalPanelLayout({
 	onToggleExpand,
 	sessionControls,
 }: AgentTerminalPanelProps & { sessionControls: AgentTerminalSessionControls }): ReactElement {
-	const { containerRef, lastError, isStopping, clearTerminal, stopTerminal } = sessionControls;
-	const canStop = summary?.state === "running" || summary?.state === "awaiting_review";
+	const { containerRef, lastError, isStopping, clearTerminal, stopTerminal, focusTerminal } = sessionControls;
+	const actionLabel = onPauseSession ? "Pause" : "Stop";
+	const canStop = onPauseSession
+		? summary?.state === "running" && summary.pid !== null
+		: summary?.state === "running" || summary?.state === "awaiting_review";
+	const handleSessionAction = () => {
+		if (onPauseSession) {
+			focusTerminal();
+			void onPauseSession();
+		} else {
+			void stopTerminal();
+		}
+	};
 	const statusLabel = useMemo(() => describeState(summary), [summary]);
 	const statusTagStyle = useMemo(() => getStateTagStyle(summary), [summary]);
 	const agentLabel = useMemo(() => {
@@ -165,16 +182,14 @@ function AgentTerminalPanelLayout({
 	// The full session toolbar owns the labelled Stop button. Views that hide it can opt
 	// into this compact equivalent so stopping an active session stays reachable.
 	const stopControl = showStopControl ? (
-		<Tooltip side="top" content={canStop ? "Stop session" : null}>
+		<Tooltip side="top" content={canStop ? `${actionLabel} session` : null}>
 			<Button
-				icon={isStopping ? <Spinner size={12} /> : <CircleStop size={14} />}
+				icon={isStopping ? <Spinner size={12} /> : onPauseSession ? <Pause size={14} /> : <CircleStop size={14} />}
 				variant="ghost"
 				size="sm"
-				onClick={() => {
-					void stopTerminal();
-				}}
+				onClick={handleSessionAction}
 				disabled={!canStop || isStopping}
-				aria-label="Stop session"
+				aria-label={`${actionLabel} session`}
 			/>
 		</Tooltip>
 	) : null;
@@ -209,12 +224,10 @@ function AgentTerminalPanelLayout({
 							<Button
 								variant="default"
 								size="sm"
-								onClick={() => {
-									void stopTerminal();
-								}}
+								onClick={handleSessionAction}
 								disabled={!canStop || isStopping}
 							>
-								Stop
+								{actionLabel}
 							</Button>
 						</div>
 					</div>

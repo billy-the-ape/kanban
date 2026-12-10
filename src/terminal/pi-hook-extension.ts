@@ -59,6 +59,7 @@ const startedBashCommands = new Map();
 let rootSessionId = KANBAN_SESSION_ID;
 let ownsTaskEvents = true;
 let turnFailure = null;
+let turnStartNotification;
 let lastAssistantText = null;
 // True while a blocking extension dialog holds the run, so only the matching
 // close moves the card back and a stray event never does.
@@ -245,8 +246,8 @@ function notifyKanban(event, flags, payload, waitForExit = false) {
 		}
 		const child = spawn(KANBAN_NOTIFY_COMMAND[0], args, { stdio: "ignore", windowsHide: true });
 		if (waitForExit) {
-			// Publication capture must reach the server before the tool/turn
-			// proceeds. Bound the wait even if the hook process stalls.
+			// Some callers need the event to reach the server before proceeding.
+			// Bound the wait even if the hook process stalls.
 			return new Promise((resolve) => {
 				const timer = setTimeout(() => {
 					child.kill();
@@ -313,13 +314,14 @@ export default function kanbanPiHooks(pi) {
 		}
 		turnFailure = null;
 		waitingOnPrompt = false;
-		notifyKanban(
+		turnStartNotification = notifyKanban(
 			"to_in_progress",
 			[
 				["--hook-event-name", "agent_start"],
 				["--activity-text", "Pi is working"],
 			],
 			basePayload(ctx, "agent_start"),
+			true,
 		);
 	});
 
@@ -485,7 +487,10 @@ export default function kanbanPiHooks(pi) {
 			turnFailure = null;
 			lastAssistantText = null;
 			payload.pi_aborted = true;
-			notifyKanban(
+			// A quick abort can race the start notification. Publish the pause
+			// between this turn's start and the next turn Pi accepts.
+			await turnStartNotification;
+			await notifyKanban(
 				"activity",
 				[
 					["--hook-event-name", "agent_settled"],
@@ -493,6 +498,7 @@ export default function kanbanPiHooks(pi) {
 					["--activity-text", "Pi stopped before finishing the turn"],
 				],
 				payload,
+				true,
 			);
 			return;
 		}

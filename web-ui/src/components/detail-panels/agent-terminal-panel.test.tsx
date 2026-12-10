@@ -29,6 +29,7 @@ function createPersistentTerminalMock() {
 		paste: vi.fn(() => true),
 		waitForLikelyPrompt: vi.fn(async () => true),
 		clear: vi.fn(),
+		focus: vi.fn(),
 		stop: vi.fn(async () => {}),
 	};
 }
@@ -142,6 +143,26 @@ describe("AgentTerminalPanel stop control", () => {
 			await Promise.resolve();
 		});
 		expect(terminal.stop).toHaveBeenCalledTimes(1);
+	});
+
+	it("pauses Pi and returns focus to the terminal", async () => {
+		const onPauseSession = vi.fn(async () => {});
+		const props = {
+			taskId: "task-1",
+			workspaceId: "workspace-1",
+			showSessionToolbar: false,
+			showStopControl: true,
+			onPauseSession,
+		};
+		await renderPanel({ ...props, summary: { ...createSummary("running"), agentId: "pi" } });
+		clickElement(requireElement<HTMLButtonElement>(container, 'button[aria-label="Pause session"]'));
+		expect(onPauseSession).toHaveBeenCalledOnce();
+		expect(terminal.focus).toHaveBeenCalledOnce();
+		expect(terminal.stop).not.toHaveBeenCalled();
+
+		await renderPanel({ ...props, summary: { ...createSummary("paused"), agentId: "pi" } });
+		expect(container.textContent).toContain("Paused");
+		expect(requireElement<HTMLButtonElement>(container, 'button[aria-label="Pause session"]').disabled).toBe(true);
 	});
 
 	it("shows the session status in the compact header that replaces the session toolbar", async () => {

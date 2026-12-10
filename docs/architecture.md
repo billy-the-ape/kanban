@@ -328,6 +328,7 @@ The current behavior is:
 - the home session is keyed to the current workspace and relevant agent descriptor
 - switching between the sidebar sections (Projects, Tasks, Kanbani) should not restart the session
 - switching to a different project or materially different agent configuration should rotate the session
+- the new-session button at the top right of the panel discards the current session in place: the Cline conversation is cleared (so the next message starts a new one) or the terminal process is restarted, and the synthetic id is reused rather than minted again. Past sessions are not tracked and cannot be reopened.
 
 This is one of the places where the architecture still has a little intentional weirdness. It is not a first-class workspace-native session type yet, but it is now documented and contained.
 

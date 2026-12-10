@@ -118,6 +118,8 @@ interface ReviewEntry extends FeedbackMetadata {
 }
 
 interface InlineCommentEntry extends FeedbackMetadata {
+	created_at?: unknown;
+	in_reply_to_id?: unknown;
 	path?: unknown;
 	line?: unknown;
 	original_line?: unknown;
@@ -129,6 +131,7 @@ interface InlineCommentEntry extends FeedbackMetadata {
 }
 
 interface ConversationCommentEntry extends FeedbackMetadata {
+	created_at?: unknown;
 	id: unknown;
 	body: unknown;
 	updated_at: unknown;
@@ -344,6 +347,7 @@ function mapReviews(entries: ReviewEntry[]): PrFeedbackEvent[] {
 			kind: "review",
 			...feedbackMetadata(entry),
 			providerId: `review-${entry.id}`,
+			createdAt: submittedAt || undefined,
 			updatedAt,
 			bodyDigest: sha256Hex(body),
 			body,
@@ -423,6 +427,8 @@ function mapInlineComments(
 						: undefined,
 			diffHunk: typeof entry.diff_hunk === "string" ? entry.diff_hunk : undefined,
 			providerId: `inline-${entry.id}`,
+			createdAt: toEpochMs(entry.created_at) || undefined,
+			replyToId: typeof entry.in_reply_to_id === "number" ? entry.in_reply_to_id : null,
 			updatedAt,
 			bodyDigest: sha256Hex(body),
 			body,
@@ -453,6 +459,7 @@ function mapConversationComments(entries: ConversationCommentEntry[]): PrFeedbac
 			kind: "conversation",
 			...feedbackMetadata(entry),
 			providerId: `conversation-${entry.id}`,
+			createdAt: toEpochMs(entry.created_at) || undefined,
 			updatedAt,
 			bodyDigest: sha256Hex(body),
 			body,

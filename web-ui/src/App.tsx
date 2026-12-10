@@ -199,7 +199,9 @@ export default function App(): ReactElement {
 		startTaskSession,
 		recoverUnstartedTask,
 		stopTaskSession,
+		pausePiTask,
 		sendTaskSessionInput,
+		sendTaskSessionPrompt,
 		sendTaskChatMessage,
 		cancelTaskChatTurn,
 		fetchTaskChatMessages,
@@ -314,6 +316,8 @@ export default function App(): ReactElement {
 		setNewTaskPrAutoAddressComments,
 		newTaskPrAutoFinishOnMerge,
 		setNewTaskPrAutoFinishOnMerge,
+		newTaskPrAutoMergeWhenApproved,
+		setNewTaskPrAutoMergeWhenApproved,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskPlanModeNotice,
 		newTaskAttachmentsNotice,
@@ -338,6 +342,8 @@ export default function App(): ReactElement {
 		setEditTaskPrAutoAddressComments,
 		editTaskPrAutoFinishOnMerge,
 		setEditTaskPrAutoFinishOnMerge,
+		editTaskPrAutoMergeWhenApproved,
+		setEditTaskPrAutoMergeWhenApproved,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskPlanModeNotice,
 		editTaskAttachmentsNotice,
@@ -378,6 +384,7 @@ export default function App(): ReactElement {
 					taskId,
 					autoAddressComments: settings.autoAddressComments,
 					autoFinishOnMerge: settings.autoFinishOnMerge,
+					autoMergeWhenApproved: settings.autoMergeWhenApproved,
 					expectedSettingsRevision: settings.expectedSettingsRevision,
 				})
 				.then((result) => ({ ok: result.ok, reason: result.reason })),
@@ -873,6 +880,10 @@ export default function App(): ReactElement {
 				checked: editTaskPrAutoFinishOnMerge,
 				onChange: setEditTaskPrAutoFinishOnMerge,
 			}}
+			prAutoMergeWhenApproved={{
+				checked: editTaskPrAutoMergeWhenApproved,
+				onChange: setEditTaskPrAutoMergeWhenApproved,
+			}}
 			workspaceId={currentProjectId}
 			branchRef={editTaskBranchRef}
 			branchOptions={createTaskBranchOptions}
@@ -1203,6 +1214,8 @@ export default function App(): ReactElement {
 									isBottomTerminalExpanded={isDetailTerminalExpanded}
 									onBottomTerminalToggleExpand={handleToggleExpandDetailTerminal}
 									onStopTaskSession={stopTaskSession}
+									onPausePiTask={pausePiTask}
+									onSendPrompt={sendTaskSessionPrompt}
 									isDocumentVisible={isDocumentVisible}
 									onClineSettingsSaved={refreshRuntimeProjectConfig}
 									onTaskClineSettingsChanged={handleClineTaskSettingsChangedForTask}
@@ -1264,6 +1277,10 @@ export default function App(): ReactElement {
 					prAutoFinishOnMerge={{
 						checked: newTaskPrAutoFinishOnMerge,
 						onChange: setNewTaskPrAutoFinishOnMerge,
+					}}
+					prAutoMergeWhenApproved={{
+						checked: newTaskPrAutoMergeWhenApproved,
+						onChange: setNewTaskPrAutoMergeWhenApproved,
 					}}
 					workspaceId={currentProjectId}
 					branchRef={newTaskBranchRef}

@@ -32,6 +32,14 @@ export interface RuntimeCreateTaskInput {
 	autoAddressComments?: boolean;
 	/** PRTRACK-1: "Auto complete task when PR is merged"; defaults to true when omitted. */
 	autoFinishOnMerge?: boolean;
+	/**
+	 * AM: "Auto-merge when CI passes" preference. The server default is on
+	 * (absent reads true), so only an explicit false is persisted here as the
+	 * creation-time opt-out; true/omitted leaves the field absent. Arming
+	 * still requires the dedicated settings mutation's server-side policy
+	 * bind — this never arms anything by itself.
+	 */
+	autoMergeWhenApproved?: boolean;
 }
 
 export interface RuntimeUpdateTaskInput {
@@ -345,6 +353,11 @@ export function addTaskToColumn(
 		// omitted preferences default to true; an explicit false is kept.
 		autoAddressComments: input.autoAddressComments !== false,
 		autoFinishOnMerge: input.autoFinishOnMerge !== false,
+		// AM: the auto-merge opt-in defaults to on (absent reads true), so a
+		// creation-time true/omitted leaves the field absent; only an explicit
+		// false persists the opt-out. Arming still requires the dedicated
+		// settings mutation's server-side policy bind.
+		...(input.autoMergeWhenApproved === false ? { autoMergeWhenApproved: false } : {}),
 		createdAt: now,
 		updatedAt: now,
 	};
