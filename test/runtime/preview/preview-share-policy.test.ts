@@ -118,6 +118,23 @@ describe("resolvePreviewSharePolicy", () => {
 		}
 	});
 
+	it("accepts project paths with spaces or non-ASCII characters, and rejects control characters", () => {
+		// A space or a non-ASCII character in a workspace path is a legal directory
+		// name; refusing it disabled sharing for the whole runtime with a misleading
+		// "control characters" reason (ER-06 review).
+		const spaced = resolvePreviewSharePolicy(
+			envWith({ KANBAN_PREVIEW_SHARE_PROJECTS: "/home/me/My Projects/app,/home/café/répo" }),
+		);
+		expect(spaced.enabled).toBe(true);
+		expect(spaced.projects).toEqual(["/home/me/My Projects/app", "/home/café/répo"]);
+
+		const controlled = resolvePreviewSharePolicy(
+			envWith({ KANBAN_PREVIEW_SHARE_PROJECTS: "/repo\u0007/alarm" }),
+		);
+		expect(controlled.enabled).toBe(false);
+		expect(controlled.disabledReason).toContain("control characters");
+	});
+
 	it("refuses duplicate audience ids and a lifetime above the maximum", () => {
 		const duplicates = resolvePreviewSharePolicy(
 			envWith({

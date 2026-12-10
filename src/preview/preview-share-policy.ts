@@ -34,7 +34,7 @@ export const PREVIEW_SHARE_SETTINGS_ENV = {
 /** The header the trusted ingress injects to prove the request crossed the edge. */
 export const PREVIEW_SHARE_INGRESS_TOKEN_HEADER = "x-kanban-share-edge-token" as const;
 
-/** One hour by default; the operator may raise it to a week, never past that. */
+/** One day by default; the operator may raise it to a week, never past that. */
 export const DEFAULT_PREVIEW_SHARE_MAX_GRANT_MS = 24 * 60 * 60 * 1000;
 export const MIN_PREVIEW_SHARE_MAX_GRANT_MS = 60 * 1000;
 export const MAX_PREVIEW_SHARE_MAX_GRANT_MS = 7 * 24 * 60 * 60 * 1000;
@@ -213,7 +213,10 @@ function parseProjects(raw: string | undefined): { projects: string[]; issues: s
 		if (entry.includes("/") && !entry.startsWith("/")) {
 			issues.push(`"${entry}" is not an absolute workspace path.`);
 		}
-		if (/[^\x21-\x7e]/.test(entry)) {
+		// Control characters only: spaces and non-ASCII characters are legal in a
+		// workspace path ("My Projects", umlauts), and a path the operator can
+		// actually have must never be refused by the character shape of its name.
+		if (/\p{Cc}/u.test(entry)) {
 			issues.push(`"${entry.slice(0, 40)}" contains control characters.`);
 		}
 	}
