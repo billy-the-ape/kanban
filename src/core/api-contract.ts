@@ -5578,3 +5578,134 @@ export const runtimePreviewTaskOverrideGetResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewTaskOverrideGetResponse = z.infer<typeof runtimePreviewTaskOverrideGetResponseSchema>;
+
+// ── ER-07: agent-initiated Playwright checks against a live preview ─────────
+//
+// A running task preview can be checked by an agent through one bounded,
+// task-scoped action. The request names either an approved suite or a bounded
+// list of Playwright interactions; it never carries arbitrary test code, and it
+// is bound to the task's active writer session and preview generation. The
+// result record is the durable evidence a task can point at (and ER-08 can
+// reuse its `verifiedRoute`/`testTarget` fields).
+
+/**
+ * One bounded Playwright interaction inside a check request. The vocabulary is
+ * deliberately small and typed: the worker executes these as data, never as
+ * code supplied by the agent.
+ */
+export const runtimePreviewCheckInteractionSchema = z.discriminatedUnion("action", [
+	/** Navigate the preview to a root-relative route on its own origin. */
+	z.object({
+		action: z.literal("goto"),
+		route: z.string().min(1).max(500),
+	}),
+	/** Assert the rendered page contains the given text. */
+	z.object({
+		action: z.literal("expectText"),
+		text: z.string().min(1).max(200),
+	}),
+	/** Click the first element whose accessible text matches. */
+	z.object({
+		action: z.literal("clickText"),
+		text: z.string().min(1).max(200),
+	}),
+]);
+export type RuntimePreviewCheckInteraction = z.infer<typeof runtimePreviewCheckInteractionSchema>;
+
+export const runtimePreviewCheckRequestSchema = z.object({
+	taskId: z.string().min(1).max(200),
+	/** An approved suite id (see the preview-check suite registry); mutually exclusive with `interactions`. */
+	suite: z.string().min(1).max(64).optional(),
+	/** A bounded interaction list; mutually exclusive with `suite`. */
+	interactions: z.array(runtimePreviewCheckInteractionSchema).max(12).optional(),
+	/**
+	 * AA-S1: the launch attempt token from the agent environment, so a superseded
+	 * child or plugin cannot request a check for a task it no longer owns.
+	 */
+	attemptId: z.string().min(1).max(200).optional(),
+});
+export type RuntimePreviewCheckRequest = z.infer<typeof runtimePreviewCheckRequestSchema>;
+
+/** Terminal outcome of one check run. `passed` is the only success status. */
+export const runtimePreviewCheckStatusSchema = z.enum(["passed", "failed", "timed_out", "cancelled", "error"]);
+export type RuntimePreviewCheckStatus = z.infer<typeof runtimePreviewCheckStatusSchema>;
+
+/** One failed step, bounded: the step title plus a short error excerpt. */
+export const runtimePreviewCheckFailedStepSchema = z.object({
+	title: z.string(),
+	error: z.string().nullable(),
+});
+export type RuntimePreviewCheckFailedStep = z.infer<typeof runtimePreviewCheckFailedStepSchema>;
+
+/** A retained check artifact (a screenshot), bounded in count and size. */
+export const runtimePreviewCheckArtifactSchema = z.object({
+	name: z.string(),
+	bytes: z.number().int().nonnegative(),
+});
+export type RuntimePreviewCheckArtifact = z.infer<typeof runtimePreviewCheckArtifactSchema>;
+
+/**
+ * The durable result record for one check run, stored task-scoped and returned
+ * verbatim by the reads. `verifiedRoute` and `testTarget` are the small typed
+ * seam ER-08 reuses: the route a passing check verified and what it targeted.
+ */
+export const runtimePreviewCheckResultSchema = z.object({
+	schemaVersion: z.literal(1),
+	checkId: z.string(),
+	taskId: z.string(),
+	workspaceId: z.string(),
+	/** The preview generation this check was bound to at request time. */
+	generationId: z.string(),
+	suite: z.string().nullable(),
+	interactionCount: z.number().int().nonnegative().nullable(),
+	status: runtimePreviewCheckStatusSchema,
+	startedAt: z.number(),
+	finishedAt: z.number().nullable(),
+	durationMs: z.number().int().nonnegative().nullable(),
+	totals: z.object({
+		total: z.number().int().nonnegative(),
+		passed: z.number().int().nonnegative(),
+		failed: z.number().int().nonnegative(),
+		skipped: z.number().int().nonnegative(),
+	}),
+	failedSteps: z.array(runtimePreviewCheckFailedStepSchema),
+	/** Bounded tail of the worker's output; never contains the gateway grant. */
+	outputExcerpt: z.string(),
+	artifacts: z.array(runtimePreviewCheckArtifactSchema),
+	/** ER-08 seam: the same-preview route a passing check verified (null otherwise). */
+	verifiedRoute: z.string().nullable(),
+	/** ER-08 seam: the suite id or interaction target the check ran (null otherwise). */
+	testTarget: z.string().nullable(),
+	message: z.string().nullable(),
+});
+export type RuntimePreviewCheckResult = z.infer<typeof runtimePreviewCheckResultSchema>;
+
+export const runtimePreviewCheckResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	/** Present for every settled run (including failures); null for a refusal. */
+	result: runtimePreviewCheckResultSchema.nullable(),
+});
+export type RuntimePreviewCheckResponse = z.infer<typeof runtimePreviewCheckResponseSchema>;
+
+export const runtimePreviewCheckGetRequestSchema = z.object({
+	taskId: z.string().min(1).max(200),
+	/** Omit to read the task's most recent settled or running check. */
+	checkId: z.string().min(1).max(200).optional(),
+});
+export type RuntimePreviewCheckGetRequest = z.infer<typeof runtimePreviewCheckGetRequestSchema>;
+
+export const runtimePreviewCheckGetResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	result: runtimePreviewCheckResultSchema.nullable(),
+});
+export type RuntimePreviewCheckGetResponse = z.infer<typeof runtimePreviewCheckGetResponseSchema>;
+
+export const runtimePreviewCheckListResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	/** Newest first, bounded. */
+	results: z.array(runtimePreviewCheckResultSchema),
+});
+export type RuntimePreviewCheckListResponse = z.infer<typeof runtimePreviewCheckListResponseSchema>;

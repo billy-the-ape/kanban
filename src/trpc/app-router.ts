@@ -244,6 +244,11 @@ import {
 	runtimePrConflictRepairRequestSchema,
 	runtimePrConflictRepairResponseSchema,
 	runtimePreviewActionResponseSchema,
+	runtimePreviewCheckGetRequestSchema,
+	runtimePreviewCheckGetResponseSchema,
+	runtimePreviewCheckListResponseSchema,
+	runtimePreviewCheckRequestSchema,
+	runtimePreviewCheckResponseSchema,
 	runtimePreviewEffectiveProfileRequestSchema,
 	runtimePreviewEffectiveProfileResponseSchema,
 	runtimePreviewGatewayOpenRequestSchema,
@@ -378,6 +383,7 @@ import {
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import type { PreviewApi } from "./preview-api";
+import type { PreviewChecksApi } from "./preview-checks-api";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -720,6 +726,7 @@ export interface RuntimeTrpcContext {
 	// ER-01: task preview environments. Named type (not an inline block) because
 	// every procedure is the same three-scoped-argument shape.
 	previewApi: PreviewApi;
+	previewChecksApi: PreviewChecksApi;
 	/**
 	 * ER-02: how this request authenticated (board session / local bypass /
 	 * internal bearer). A bootstrap grant is bound to it, so a grant minted under
@@ -1541,6 +1548,27 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewShareRevokeResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.previewApi.revokeEnvironmentShare(ctx.workspaceScope, input);
+			}),
+		// ER-07: agent-initiated Playwright checks. These are the agent surface
+		// (Kanban CLI, internal token) — never a board browser endpoint, and the
+		// request itself refuses with no side effects when the preview is stopped.
+		requestCheck: workspaceProcedure
+			.input(runtimePreviewCheckRequestSchema)
+			.output(runtimePreviewCheckResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.previewChecksApi.requestCheck(ctx.workspaceScope, input);
+			}),
+		getCheck: workspaceProcedure
+			.input(runtimePreviewCheckGetRequestSchema)
+			.output(runtimePreviewCheckGetResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewChecksApi.getCheck(ctx.workspaceScope, input);
+			}),
+		listChecks: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewCheckListResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewChecksApi.listChecks(ctx.workspaceScope, input);
 			}),
 	}),
 	projects: t.router({

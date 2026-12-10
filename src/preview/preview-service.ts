@@ -38,6 +38,7 @@ import {
 	type RuntimePreviewTaskOverride,
 } from "../core/api-contract";
 import { resolveAllowInstall } from "../workspace/dependencies/ensure-worktree-dependencies";
+import { cancelActiveChecksForGeneration } from "./preview-check-cancellation";
 import {
 	type PreviewDependencyPreparation,
 	type PreviewDependencySource,
@@ -1009,6 +1010,10 @@ export class TaskPreviewService {
 			// Nothing was ever started for this task: an idempotent no-op.
 			return await this.actionResponse(taskId, false, null);
 		}
+		// ER-07: the stored generation is being stopped, so any check bound to it
+		// (for example one still running across a Stop that raced this process's
+		// in-memory state) settles as cancelled instead of outliving its preview.
+		cancelActiveChecksForGeneration(taskId, stored.record.generationId);
 		const runner = await this.deps.getRunner();
 		if (!runner) {
 			const message = "Leftover preview resources exist but no runner is configured to release them.";
@@ -1850,6 +1855,12 @@ export class TaskPreviewService {
 	 * not prove it, which the caller reports as a cleanup blocker.
 	 */
 	private async releaseRuntime(taskId: string, runtime: PreviewRuntime): Promise<boolean> {
+		// ER-07: every lane that ends a generation (Stop, Restart, task cleanup,
+		// project removal, shutdown) passes through here, so this is the one place
+		// agent preview checks are cancelled. It fires before the release attempt:
+		// a generation that is stopping does not keep its checks alive even when
+		// the release itself is blocked.
+		cancelActiveChecksForGeneration(taskId, runtime.generationId);
 		if (runtime.released) {
 			return true;
 		}
