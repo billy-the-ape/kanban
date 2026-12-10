@@ -13,6 +13,7 @@
 
 import type {
 	RuntimeAgentId,
+	RuntimePreviewCheckFollowHint,
 	RuntimePreviewCheckGetRequest,
 	RuntimePreviewCheckGetResponse,
 	RuntimePreviewCheckListResponse,
@@ -28,8 +29,10 @@ import {
 } from "../preview/preview-check-policy";
 import { type PreviewCheckRunInput, runPreviewCheck } from "../preview/preview-check-runner";
 import { getPreviewCheckDir, listPreviewCheckRecords, readPreviewCheckRecord } from "../preview/preview-check-store";
+import { resolvePreviewFollowRepoRoot } from "../preview/preview-follow";
 import { getPreviewGatewayBridge } from "../preview/preview-gateway-contract";
 import type { PreviewServiceScope } from "../preview/preview-registry";
+import { findPreviewMappingForHint, readPreviewRouteMappings } from "../preview/preview-route-mappings";
 import type { TaskPreviewService } from "../preview/preview-service";
 
 /** Reads are bounded to the retention window the runner keeps (plus margin). */
@@ -141,6 +144,34 @@ export function createPreviewChecksApi(deps: PreviewChecksApiDependencies): Prev
 				);
 			}
 
+			// ER-08: an agent-declared follow hint is validated against the project's
+			// declared route mappings before it can ride along with a check. The hint
+			// names a declared mapping by route **or** id, and it must resolve to exactly
+			// one entry; anything else is a refusal, never a navigation later. (The entry's
+			// own route was already shape-validated when the mappings were read.)
+			let followHint: RuntimePreviewCheckFollowHint | undefined;
+			if (input.followHint !== undefined) {
+				const repoRoot = await resolvePreviewFollowRepoRoot({
+					workspacePath: scope.workspacePath,
+					taskId: input.taskId,
+				});
+				const mappingsRead = await readPreviewRouteMappings(repoRoot);
+				if (mappingsRead.mappings === null) {
+					return refusal(
+						mappingsRead.issues.length > 0
+							? `The check's follow hint cannot be validated: the project's preview route mappings could not be used (${mappingsRead.issues.map((issue) => issue.message).join("; ")}).`
+							: "The check's follow hint cannot be validated: this project declares no preview route mappings (.cline/kanban/preview-routes.json).",
+					);
+				}
+				const entry = findPreviewMappingForHint(mappingsRead.mappings, input.followHint);
+				if (entry === null) {
+					return refusal(
+						`The check's follow hint ("${input.followHint.route}") does not name a declared preview route mapping (by route or id).`,
+					);
+				}
+				followHint = { ...input.followHint };
+			}
+
 			const service = deps.getPreviewService(scope);
 			const status = await service.getStatus(input.taskId, { refresh: true });
 			if (status.state !== "ready") {
@@ -163,6 +194,7 @@ export function createPreviewChecksApi(deps: PreviewChecksApiDependencies): Prev
 				generationId: status.generationId,
 				...(suiteId !== undefined ? { suite: suiteId } : {}),
 				...(interactions !== undefined ? { interactions } : {}),
+				...(followHint !== undefined ? { followHint } : {}),
 				...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
 			});
 		},

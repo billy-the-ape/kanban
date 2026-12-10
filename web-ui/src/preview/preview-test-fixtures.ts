@@ -6,6 +6,7 @@
 
 import type {
 	RuntimePreviewEffectiveProfileResponse,
+	RuntimePreviewFollowStatusResponse,
 	RuntimePreviewGatewayOpenResponse,
 	RuntimePreviewLogsResponse,
 	RuntimePreviewProfile,
@@ -141,6 +142,19 @@ export function makePreviewOverrideGet(
 	overrides: Partial<RuntimePreviewTaskOverrideGetResponse> = {},
 ): RuntimePreviewTaskOverrideGetResponse {
 	return { ok: true, taskId: "task-1", override: null, ...overrides };
+}
+
+export function makePreviewFollowStatus(
+	overrides: Partial<RuntimePreviewFollowStatusResponse> = {},
+): RuntimePreviewFollowStatusResponse {
+	return {
+		ok: true,
+		taskId: "task-1",
+		state: "absent",
+		generationId: null,
+		publication: null,
+		...overrides,
+	};
 }
 
 export function makePreviewGatewayOpen(

@@ -15,6 +15,7 @@ import type {
 	RuntimePreviewActionResponse,
 	RuntimePreviewEffectiveProfileRequest,
 	RuntimePreviewEffectiveProfileResponse,
+	RuntimePreviewFollowStatusResponse,
 	RuntimePreviewGatewayOpenRequest,
 	RuntimePreviewGatewayOpenResponse,
 	RuntimePreviewIssue,
@@ -39,6 +40,7 @@ import type {
 	RuntimePreviewTaskOverrideSaveResponse,
 	RuntimePreviewTaskRequest,
 } from "../core/api-contract";
+import { getPreviewFollowStatus } from "../preview/preview-follow";
 import {
 	getPreviewGatewayBridge,
 	getPreviewShareBridge,
@@ -118,6 +120,17 @@ export interface PreviewApi {
 	): Promise<RuntimePreviewTaskOverrideSaveResponse>;
 	getStatus(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewStatusResponse>;
 	getLogs(scope: PreviewServiceScope, input: RuntimePreviewLogsRequest): Promise<RuntimePreviewLogsResponse>;
+	/**
+	 * ER-08: the pane's read of one task's follow state — the latest completed
+	 * turn's publication (a resolved target, or a `note` saying why there is
+	 * none). A cheap read: it never starts, stops, or prepares anything, and it
+	 * only re-binds a retained publication to a generation the operator
+	 * explicitly brought up.
+	 */
+	getTaskFollowStatus(
+		scope: PreviewServiceScope,
+		input: RuntimePreviewTaskRequest,
+	): Promise<RuntimePreviewFollowStatusResponse>;
 	start(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	stop(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	restart(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
@@ -342,6 +355,31 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 
 		async getStatus(scope, input) {
 			return await deps.getService(scope).getStatus(input.taskId);
+		},
+
+		async getTaskFollowStatus(scope, input): Promise<RuntimePreviewFollowStatusResponse> {
+			try {
+				const status = await getPreviewFollowStatus(scope, input.taskId);
+				return {
+					ok: true,
+					taskId: status.taskId,
+					state: status.state,
+					generationId: status.generationId,
+					publication: status.publication,
+				};
+			} catch (error) {
+				// A follow read failure is reported, never rendered as "no target":
+				// absence of a publication and a failed read are different answers.
+				deps.warn(`[preview-follow] status read failed for ${input.taskId}: ${String(error)}`);
+				return {
+					ok: false,
+					taskId: input.taskId,
+					state: "absent",
+					generationId: null,
+					publication: null,
+					error: "The preview follow state could not be read.",
+				};
+			}
 		},
 
 		async getLogs(scope, input) {

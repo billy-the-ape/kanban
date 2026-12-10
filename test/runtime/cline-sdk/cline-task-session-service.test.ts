@@ -459,7 +459,9 @@ describe("InMemoryClineTaskSessionService", () => {
 		turnCheckpointMocks.deleteTaskTurnCheckpointRef.mockResolvedValue(undefined);
 	});
 
-	function createTrackedService(): TaskSessionServiceHarness {
+	function createTrackedService(
+		extraOptions: Partial<Parameters<typeof createInMemoryClineTaskSessionService>[0]> = {},
+	): TaskSessionServiceHarness {
 		const runtime = createFakeClineSessionRuntime();
 		const runtimeSetup = createFakeRuntimeSetup();
 		// Keep this suite fully in-process. Earlier Node 22 GitHub runner hangs
@@ -468,6 +470,7 @@ describe("InMemoryClineTaskSessionService", () => {
 		const service = createInMemoryClineTaskSessionService({
 			createSessionRuntime: (options) => runtime.createRuntime(options),
 			createRuntimeSetup: vi.fn(async (_workspacePath: string) => runtimeSetup.setup),
+			...extraOptions,
 		});
 		services.push(service);
 		return {
@@ -1694,6 +1697,40 @@ describe("InMemoryClineTaskSessionService", () => {
 		});
 		expect(service.getSummary("task-1")?.previousTurnCheckpoint?.commit).toBe("commit-1");
 		expect(service.getSummary("task-1")?.latestTurnCheckpoint?.commit).toBe("commit-2");
+	});
+
+	it("emits the ER-08 completed-turn signal after a Cline turn checkpoint lands", async () => {
+		const onTurnCheckpointCaptured = vi.fn();
+		const { service, runtime } = createTrackedService({ onTurnCheckpointCaptured });
+		await service.startTaskSession({
+			taskId: "task-1",
+			cwd: "/tmp/worktree",
+			prompt: "",
+		});
+		service.applyTurnCheckpoint("task-1", {
+			turn: 1,
+			ref: "refs/kanban/checkpoints/task-1/turn/1",
+			commit: "commit-1",
+			createdAt: 1,
+		});
+
+		const sessionId = await waitForTaskSessionId(runtime, "task-1");
+		runtime.emitAgentEvent(sessionId, {
+			type: "done",
+			reason: "completed",
+			text: "Done.",
+		});
+
+		// The signal carries the Last Turn checkpoint pair so preview Follow can
+		// diff the turn and resolve a target.
+		await vi.waitFor(() => {
+			expect(onTurnCheckpointCaptured).toHaveBeenCalledTimes(1);
+		});
+		expect(onTurnCheckpointCaptured).toHaveBeenCalledWith({
+			taskId: "task-1",
+			previousCheckpoint: expect.objectContaining({ turn: 1, commit: "commit-1" }),
+			latestCheckpoint: expect.objectContaining({ turn: 2, commit: "commit-2" }),
+		});
 	});
 
 	it("creates task entry and session mapping before start() resolves", async () => {
