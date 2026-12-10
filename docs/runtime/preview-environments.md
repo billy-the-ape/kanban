@@ -1,4 +1,4 @@
-# Task preview environments (ER-01–ER-07)
+# Task preview environments (ER-01–ER-08)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
@@ -13,10 +13,14 @@ own disposable state root, a seeded demo project, and HMR into the same frame (s
 dependency preparation and disposable dev services. ER-06 adds **network sharing**: an
 authorized operator can publish a running preview through a configured network ingress
 (tailnet/LAN first, internet-facing WAN only with an explicitly approved share-safe
-profile) and revoke access at any time (see "Network sharing"). **Nothing is
+profile) and revoke access at any time (see "Network sharing"). ER-08 adds **Follow**: with
+it explicitly enabled on a running preview, the page or component affected by the last
+completed agent turn comes into view, and the operator can Pause and keep browsing manually
+(see "Follow the last completed turn"). **Nothing is
 enabled by default**: no engine is probed, no port is opened, no gateway listener
 exists until an operator provisions DNS and a certificate (below), sharing stays off
-until an administrator configures a share policy, and the tab is inert until then.
+until an administrator configures a share policy, Follow stays off until an operator turns
+it on, and the tab is inert until then.
 
 - Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
 - Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
@@ -34,6 +38,9 @@ until an administrator configures a share policy, and the tab is inert until the
   `scripts/dev-full.mjs` and `web-ui/vite.config.ts`, demo `src/preview/kanban-demo-seed.ts` (+
   `scripts/preview-demo-seed.ts`), state roots `src/state/runtime-home-paths.ts`, front-end origins
   `src/server/dev-server-origins.ts`
+- Follow (ER-08): coordinator `src/preview/preview-follow.ts`, project route mappings
+  `src/preview/preview-route-mappings.ts` (+ the committed `.cline/kanban/preview-routes.json`),
+  pane rule `web-ui/src/preview/preview-follow-view-model.ts` + `web-ui/src/hooks/use-preview-follow.ts`
 
 ## Enabling it
 
@@ -1393,6 +1400,146 @@ stops is cancelled by the lifecycle lane. Operator previews, the gateway, and th
 iframe are untouched — nothing in this feature is required for them, and the stored
 records are inert task state.
 
+## Follow the last completed turn (ER-08)
+
+With **Follow** enabled on an already-running Preview, Kanban brings the page — or the
+component — affected by the last completed agent turn into view. Follow is explicit and
+**off by default**: nothing navigates, starts, switches tasks, or reopens a tab until the
+operator turns it on for that task, and **Pause** (the toggle turned back off) hands the
+preview back for manual browsing. The feature reuses two existing seams and adds no new
+launch path: the **turn checkpoints** behind Last Turn are the completed-turn signal, and
+ER-07's check records are one of the target sources.
+
+### The completed-turn signal, and which adapters have one
+
+A "completed turn" is a captured **turn checkpoint** — the same `latestTurnCheckpoint` /
+`previousTurnCheckpoint` pair the Last Turn diff reads. Checkpoint commits carry the
+working tree at capture time, so the diff between two checkpoints covers committed *and*
+uncommitted work. The signal fires where a checkpoint lands:
+
+- **native Cline sessions** — the review-checkpoint capture when a session transitions to
+  `awaiting_review`;
+- **hook-driven terminal adapters** (Pi, OpenCode, and any adapter reporting `to_review`)
+  — the hook ingest that captures the turn checkpoint.
+
+Agents whose only end-of-turn observation is **process exit** (`completionSignal:
+"exit-only"`) emit no reliable completed-turn signal, so Follow simply reports nothing for
+them — it never guesses from an exit. Internal/system turns with no user-visible change
+(no changed files) publish no target either, with a note saying so.
+
+### How a project declares route mappings and component anchors
+
+Targets come from a small, validated file the project commits: **`.cline/kanban/preview-routes.json`**.
+It maps repository-relative path prefixes to same-preview routes, so a changed file can be
+resolved to somewhere the preview can actually navigate:
+
+```json
+{
+	"schemaVersion": 1,
+	"routes": [
+		{
+			"id": "kanban-board",
+			"match": ["web-ui/src/components/board-card.tsx", "web-ui/src/components/kanban-board.tsx"],
+			"route": "/demo-project",
+			"component": null
+		},
+		{
+			"id": "kanban-task-detail",
+			"match": ["web-ui/src/components/card-detail-view.tsx", "web-ui/src/components/detail-panels"],
+			"route": "/demo-project?task=demo4",
+			"component": null
+		}
+	]
+}
+```
+
+- **`match`** patterns are repository-relative path prefixes. A path matches when it equals
+  the pattern or starts with `pattern + "/"` (a segment boundary), so `web-ui/src` never
+  silently matches `web-ui/src-other`. Patterns are bounded (count and length) and validated;
+  a malformed file is reported, never half-applied.
+- **`route`** must be a root-relative route on the preview origin — no scheme, no `//`, no
+  backslash, no `..` segments, no control characters. It may carry a query (a **deep link with
+  seeded parameters**, e.g. `?task=demo4`), which is how a component maps to a fixture route
+  or a seeded page.
+- **`component`** is an optional stable anchor for in-place focus. When present, the pane
+  rides it as the opt-in `focus` query parameter (`…?focus=<component>`); whether the app
+  honors it is the app's choice. Kanban's own mapping ships no anchors yet.
+- An absent file is an ordinary state (Follow reports that no mappings apply). A file that
+  cannot be read or parsed is a reported issue, never a guess.
+
+The shipped Kanban mapping covers the board and the selected task detail panel; the demo
+seed's `demo4` card is the deep-link target. A file that matches several entries pointing at
+*different* targets is **ambiguous**: the turn reports the candidates instead of picking one,
+and backend-only or shared-component changes can yield no target at all.
+
+### How a target resolves (and why it is never a guess)
+
+When a completed turn lands, the coordinator resolves **at most one** target, in this order,
+and each stage is a proof or a refusal:
+
+1. **A route a passing Playwright run verified** for that turn (ER-07's `verifiedRoute` seam),
+   re-validated here so a record this build cannot trust never navigates.
+2. **An agent-declared hint** — `kanban preview check --follow-route <route|id>
+   [--follow-component <anchor>]` — re-validated against the project's *current* mappings at
+   resolution time. An unmapped or malformed hint is refused at request time, never navigated
+   to later.
+3. **Deterministic changed-file mappings** from the file above, over the turn's bounded
+   changed-path list (committed and uncommitted).
+
+A turn that yields none of these publishes `target: null` with a `note` explaining why (no
+mappings, ambiguous, backend-only, unreadable diff, no changed files) — the pane shows that
+note instead of silently doing nothing.
+
+**Dedupe, coalescing, and generation binding.** A publication is deduped by workspace, task,
+active generation, and turn checkpoint commit; a burst of turns supersedes the in-flight
+resolution so only the newest publishes. The publication is bound to the preview generation it
+was resolved against. Stopping the preview retains only that metadata; when the operator
+explicitly brings a new generation up, the publication **re-binds** (it is never re-guessed).
+A failed follow read is reported as an error, never rendered as "no target".
+
+### What the pane does
+
+- **Follow** is a per-task toggle (stored in the browser), off by default. While on, the
+  visible ready preview navigates to each new target **once**, after a short bounded settle
+  window so HMR/build settling finishes first. An unchanged target is never re-navigated (no
+  forced full reload).
+- While off, a reliable target offers **Go to latest change**.
+- Navigation is the same by-name iframe mechanism as Home: the URL is built from the live
+  generation's own gateway origin plus the validated route — never read out of the frame, never
+  a scraped DOM, never an arbitrary directive from agent output.
+- Follow never auto-starts an environment, switches tasks, reopens a tab, or revives an older
+  generation. A stale or invalid target never drives navigation.
+
+This first cut navigates by the **iframe URL** (the same by-name mechanism as Home) plus an
+optional `focus` query parameter for a component anchor; an in-place app bridge (postMessage with
+exact source/origin validation and task/turn correlation) is a deliberate later extension, not
+part of this PR. The frame is never scraped and no directive from agent output is ever evaluated.
+
+### Operator smoke test (the ER-08 acceptance path)
+
+On a deployed pilot with a configured runner and gateway:
+
+1. Start a task's preview, complete a real agent turn that touches a **mapped** file (e.g. a
+   board component), and turn **Follow** on. The frame navigates to the seeded page (the board, or
+   the `demo4` task-detail deep link) within about five seconds of readiness/build settling, and
+   the mapped surface is visible. Complete another turn touching the same file and confirm the turn
+   navigates **at most once** (an unchanged target is not re-navigated).
+2. Repeat with a turn whose target comes from a **Playwright-verified** route (run a passing
+   `kanban preview check` first) and with a turn that **commits** its work — both resolve and
+   navigate.
+3. Exercise the refusals: a **shared/backend-only** turn (no target, note shown), an
+   **ambiguous** turn (candidates reported), and an **external URL** hint (refused).
+4. Verify **Follow off** shows Go to latest change, **Pause** stops following, manual navigation
+   sticks, and a **stopped** preview is never auto-started by a completed turn. Restart the
+   environment and confirm a retained target re-binds to the new generation only once it is up.
+
+### Rollback
+
+Turn Follow off for a task (the toggle) and it stops navigating; the read is cheap and
+inert. Delete a project's `preview-routes.json` and mapping targets disappear (Playwright- and
+hint-resolved targets still apply). There is no separate enable switch to flip: with Follow
+off, manual navigation and ER-07 Playwright checks are exactly as before.
+
 
 ## Verification
 
@@ -1423,7 +1570,11 @@ records are inert task state.
 | `test/runtime/preview/preview-check-runner.test.ts` | ER-07 runner: minimal worker env (no operator credentials cross over), loopback-only fixture origins, defensive report parsing, grant redemption and refusal, passing/failing/timed-out/cancelled settles, per-task single-run, late-result discard, bounded output excerpt |
 | `test/runtime/preview/preview-checks-api.test.ts` | ER-07 tRPC boundary: disabled refusal, the exact stopped-preview message with no side effects, writer-identity binding (stale/missing attempt tokens), agent opt-in, generation+interaction handoff to the runner |
 | `test/runtime/preview/preview-check-cancellation.test.ts` | ER-07 lifecycle cancellation: Stop, Restart, task cleanup, and shutdown drains cancel the bound generation's checks; other generations survive |
-| `test/runtime/commands/preview-check-command.test.ts` | ER-07 CLI: interaction parsing/bounds and the short evidence summary (no worker logs in model context) |
+| `test/runtime/commands/preview-check-command.test.ts` | ER-07 CLI: interaction parsing/bounds and the short evidence summary (no worker logs in model context), plus the ER-08 follow hint surfacing in the summary |
+| `test/runtime/preview/preview-route-mappings.test.ts` | ER-08 route mappings: route-shape refusals, absent-vs-malformed files, segment-boundary matching, single/ambiguous/no target resolution, hint matching by route or id, entry bounds |
+| `test/runtime/preview/preview-follow.test.ts` | ER-08 coordinator: resolution order (verified route → validated hint → mappings), no-target notes (no mappings, ambiguous, backend-only, no changes, unreadable diff), dedupe by generation+checkpoint, burst coalescing, generation binding and re-bind on an explicitly brought-up generation |
+| `test/runtime/preview/preview-api.test.ts` (ER-08 cases) | the follow read returns the retained publication, reports absence (not an error) when nothing was followed, and reports a failed read instead of rendering it as "no target" |
+| `test/runtime/preview/preview-checks-api.test.ts` (ER-08 cases) | the agent-declared follow hint is validated against the project mappings before it can ride a check: unmapped/unparsable hints refuse, a validated hint reaches the run |
 | `test/integration/preview-check-worker.integration.test.ts` | ER-07 **real Playwright worker** (gated on `KANBAN_PREVIEW_CHECK_ITEST=1`): existing-server mode against a fixture preview, the origin allow-list holding a cross-origin fetch, and a real assertion failure settling with failed steps and a screenshot artifact |
 | `test/runtime/preview/kanban-preview-profile.test.ts` | the shipped Kanban profile validates, normalizes faithfully, matches the committed project-config JSON byte-for-byte, keeps the runtime port private behind a gateway-visible Vite port, grants no writable path, and hands the launcher arguments it really parses |
 | `test/runtime/preview/preview-launch.test.ts` | the `dev:full`/preview contract: historical defaults preserved, preview inputs exported, the inner launch forced to previews-off and stripped of credential-shaped variables, exact dev-server origins derived from the port actually served, install-unit detection for `--deps prepared`, and three **real** `dev-full.mjs` failure lanes (unprepared dependencies, a held Vite port, one port asked for twice) |
@@ -1461,6 +1612,12 @@ phone's full height, Escape, the expand/collapse toggle, and an expand claim rel
 toolbar changes lane), `web-ui/src/components/detail-panels/preview-panel.test.tsx` additionally
 covers the superseded-Open race (Open for A → Stop → resolve A; Open for A → Restart to B → Open for
 B → resolve A, asserting B's frame and grant survive and A's origin never reappears).
+
+ER-08 adds `web-ui/src/preview/preview-follow-view-model.test.ts` (the follow route safety
+rule, the navigation URL builder and its refusals, the once-per-target key, the no-target
+note) and the ER-08 pane cases in `preview-panel.test.tsx`: Follow off by default, Go to
+latest change, auto-follow once per target after the settle window, Pause, the component
+`focus` anchor, and the stale/invalid/unready never-navigates rules.
 
 **One suite is a real browser, and CI does not run it.**
 `web-ui/tests/preview-frame-navigation.spec.ts` is Playwright, run with `npm --prefix web-ui run

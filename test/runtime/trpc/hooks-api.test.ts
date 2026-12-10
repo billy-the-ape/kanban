@@ -163,6 +163,8 @@ describe("createHooksApi", () => {
 			createdAt: Date.now(),
 		}));
 		const deleteTaskTurnCheckpointRef = vi.fn(async () => undefined);
+		// ER-08: the completed-turn signal for hook-driven adapters.
+		const onTurnCheckpointCaptured = vi.fn();
 
 		const api = createHooksApi({
 			getWorkspacePathById: vi.fn(() => "/tmp/repo"),
@@ -171,6 +173,7 @@ describe("createHooksApi", () => {
 			broadcastTaskReadyForReview: vi.fn(),
 			captureTaskTurnCheckpoint,
 			deleteTaskTurnCheckpointRef,
+			onTurnCheckpointCaptured,
 		});
 
 		const response = await api.ingest({
@@ -189,6 +192,21 @@ describe("createHooksApi", () => {
 		expect(deleteTaskTurnCheckpointRef).toHaveBeenCalledWith({
 			cwd: "/tmp/worktree",
 			ref: "refs/kanban/checkpoints/task-1/turn/1",
+		});
+		// ER-08: the follow signal carries the checkpoint pair behind Last Turn:
+		// the pre-turn latest (the diff baseline) and the just-captured checkpoint.
+		expect(onTurnCheckpointCaptured).toHaveBeenCalledTimes(1);
+		expect(onTurnCheckpointCaptured).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			workspacePath: "/tmp/repo",
+			taskId: "task-1",
+			previousCheckpoint: {
+				turn: 2,
+				ref: "refs/kanban/checkpoints/task-1/turn/2",
+				commit: "2222222",
+				createdAt: 1,
+			},
+			latestCheckpoint: expect.objectContaining({ turn: 3, commit: "3333333" }),
 		});
 	});
 });

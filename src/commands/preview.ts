@@ -31,6 +31,9 @@ import type { RuntimeAppRouter } from "../trpc/app-router";
 interface PreviewCheckCommandOptions {
 	suite?: string;
 	interactions?: string;
+	/** ER-08: agent-declared hint about where this turn's change is visible. */
+	followRoute?: string;
+	followComponent?: string;
 }
 
 function printJson(payload: unknown): void {
@@ -96,6 +99,7 @@ export function summarizePreviewCheckResponse(response: RuntimePreviewCheckRespo
 		artifacts: result.artifacts.map((artifact) => artifact.name),
 		verifiedRoute: result.verifiedRoute,
 		testTarget: result.testTarget,
+		followHint: result.followHint ?? null,
 		message: result.message,
 	};
 }
@@ -168,6 +172,14 @@ async function runPreviewCheckCommand(options: PreviewCheckCommandOptions): Prom
 			taskId: context.taskId,
 			...(options.suite !== undefined ? { suite: options.suite } : {}),
 			...(interactions !== undefined ? { interactions } : {}),
+			...(options.followRoute !== undefined
+				? {
+						followHint: {
+							route: options.followRoute,
+							...(options.followComponent !== undefined ? { component: options.followComponent } : {}),
+						},
+					}
+				: {}),
 			...(context.attemptId !== undefined ? { attemptId: context.attemptId } : {}),
 		});
 		printJson(summarizePreviewCheckResponse(response));
@@ -197,6 +209,11 @@ export function registerPreviewCommand(program: Command): void {
 			"--interactions <json>",
 			'Bounded JSON interaction list, e.g. [{"action":"goto","route":"/demo-project"}]. Mutually exclusive with --suite.',
 		)
+		.option(
+			"--follow-route <route>",
+			"ER-08: declare where this turn's change is visible (a declared mapping route or id), so a running preview can follow it.",
+		)
+		.option("--follow-component <anchor>", "ER-08: optional stable component anchor within the follow route.")
 		.action(async (options: PreviewCheckCommandOptions) => {
 			await runPreviewCheckCommand(options);
 		});

@@ -23,6 +23,11 @@ import {
 	PREVIEW_MAX_LOG_LINES,
 } from "../../../src/core/api-contract";
 import {
+	configurePreviewFollowDepsForTests,
+	resetPreviewFollowStateForTests,
+	setStoredPreviewFollowPublicationForTests,
+} from "../../../src/preview/preview-follow";
+import {
 	buildPreviewOverrideKey,
 	getPreviewOverrideDir,
 	readPreviewTaskOverride,
@@ -465,5 +470,68 @@ describe("preview runtime api", () => {
 		expect(JSON.stringify(started.failure)).toContain("secret");
 		expect(runner.launchCount).toBe(0);
 		await rm(secretDir, { recursive: true, force: true });
+	});
+
+	// ── ER-08: the last completed turn's follow publication read ─────────────
+
+	it("reads the last completed turn's follow publication", async () => {
+		resetPreviewFollowStateForTests();
+		setStoredPreviewFollowPublicationForTests(scope(), "t1", {
+			schemaVersion: 1,
+			workspaceId: WORKSPACE_ID,
+			taskId: "t1",
+			generationId: null,
+			turn: 2,
+			checkpointCommit: "commit-2",
+			publishedAt: 1234,
+			target: {
+				route: "/demo-project?task=demo4",
+				component: null,
+				source: "mapping",
+				mappingId: "detail",
+				changedPaths: ["web-ui/src/components/detail-panels/preview-panel.tsx"],
+			},
+			note: null,
+			truncated: false,
+		});
+		try {
+			const response = await api.getTaskFollowStatus(scope(), { taskId: "t1" });
+			expect(response.ok).toBe(true);
+			expect(response.taskId).toBe("t1");
+			// No generation has been brought up, so the publication is retained unbound.
+			expect(response.generationId).toBeNull();
+			expect(response.publication?.target?.route).toBe("/demo-project?task=demo4");
+			expect(response.publication?.turn).toBe(2);
+		} finally {
+			resetPreviewFollowStateForTests();
+		}
+	});
+
+	it("reports absence, not an error, when no turn has been followed", async () => {
+		resetPreviewFollowStateForTests();
+		const response = await api.getTaskFollowStatus(scope(), { taskId: "t1" });
+		expect(response.ok).toBe(true);
+		expect(response.publication).toBeNull();
+		// The read is cheap and never starts anything.
+		expect(runner.launchCount).toBe(0);
+	});
+
+	it("reports a failed follow read instead of rendering it as no target", async () => {
+		resetPreviewFollowStateForTests();
+		// A snapshot read that throws surfaces as ok:false with an error, never a
+		// silent "no target" (absence and a failed read are different answers).
+		configurePreviewFollowDepsForTests({
+			getPreviewSnapshot: () => {
+				throw new Error("coordinator unavailable");
+			},
+		});
+		try {
+			const response = await api.getTaskFollowStatus(scope(), { taskId: "t1" });
+			expect(response.ok).toBe(false);
+			expect(response.publication).toBeNull();
+			expect(response.error).toContain("follow state could not be read");
+		} finally {
+			resetPreviewFollowStateForTests();
+		}
 	});
 });

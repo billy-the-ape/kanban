@@ -50,6 +50,7 @@ import { PrRecordStore } from "../pr-tracking/pr-record-store";
 import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking/pr-task-subscriptions";
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
 import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
+import { schedulePreviewTurnCheckpoint } from "../preview/preview-follow";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import { setPreviewGatewayBridge, setPreviewShareBridge } from "../preview/preview-gateway-contract";
 import { type RunningPreviewGateway, startPreviewGateway } from "../preview/preview-gateway-service";
@@ -181,6 +182,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				// recording) without a reload; only fired when the card changed.
 				broadcastWorkspaceStateUpdated: (workspacePath) =>
 					void broadcastRuntimeWorkspaceStateUpdatedWithReconcile(scope.workspaceId, workspacePath),
+				// ER-08: the completed-turn signal for native Cline sessions — the
+				// applied turn checkpoint is what preview Follow resolves.
+				onTurnCheckpointCaptured: (input) =>
+					schedulePreviewTurnCheckpoint({
+						scope: { workspaceId: scope.workspaceId, workspacePath: scope.workspacePath },
+						taskId: input.taskId,
+						previousCheckpoint: input.previousCheckpoint,
+						latestCheckpoint: input.latestCheckpoint,
+					}),
 				// COMMENT-0: publication capture for implementation sessions.
 				// Only this (task) service installs the observer; review
 				// session services never do, which is what keeps reviewer
@@ -1086,6 +1096,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
 				broadcastRuntimeWorkspaceStateUpdated: broadcastRuntimeWorkspaceStateUpdatedWithReconcile,
 				broadcastTaskReadyForReview: deps.runtimeStateHub.broadcastTaskReadyForReview,
+				// ER-08: hook-driven adapters (Pi, OpenCode, …) report turn
+				// completion through the to_review hook; the applied checkpoint is
+				// the preview Follow signal.
+				onTurnCheckpointCaptured: (input) =>
+					schedulePreviewTurnCheckpoint({
+						scope: { workspaceId: input.workspaceId, workspacePath: input.workspacePath },
+						taskId: input.taskId,
+						previousCheckpoint: input.previousCheckpoint,
+						latestCheckpoint: input.latestCheckpoint,
+					}),
 				recordTerminalPublicationToolEvent: (event) =>
 					prCommentAutomationService.recordPrPublicationToolEvent(event),
 			}),

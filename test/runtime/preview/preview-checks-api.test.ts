@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -21,6 +21,8 @@ interface HarnessOptions {
 	gatewayUrl?: string | null;
 	generationId?: string | null;
 	writer?: PreviewCheckWriterIdentity | null;
+	/** Overrides the workspace path so a follow-hint test can point at a real mapping file. */
+	workspacePath?: string;
 	onRunCheck?: (input: PreviewCheckRunInput) => RuntimePreviewCheckResponse;
 }
 
@@ -112,6 +114,7 @@ function createHarness(options: HarnessOptions = {}) {
 	return {
 		api,
 		runInputs,
+		scope: { workspaceId: SCOPE.workspaceId, workspacePath: options.workspacePath ?? SCOPE.workspacePath },
 		restore: () => {
 			for (const [key, value] of Object.entries(previousEnv)) {
 				if (value === undefined) {
@@ -342,6 +345,71 @@ describe("preview checks api", () => {
 			} else {
 				process.env.HOME = previousHome;
 			}
+		}
+	});
+
+	// ── ER-08: the agent-declared follow hint rides along with a check ───────
+
+	it("refuses a follow hint that names no declared route mapping", async () => {
+		const harness = createHarness();
+		try {
+			const response = await harness.api.requestCheck(harness.scope, {
+				taskId: "task-1",
+				suite: "kanban-board",
+				attemptId: "attempt-1",
+				followHint: { route: "/not-a-declared-route" },
+			});
+			expect(response.ok).toBe(false);
+			expect(response.message).toContain("follow hint");
+			expect(harness.runInputs).toHaveLength(0);
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it("refuses a follow hint whose route is not a same-preview route", async () => {
+		const harness = createHarness();
+		try {
+			const response = await harness.api.requestCheck(harness.scope, {
+				taskId: "task-1",
+				suite: "kanban-board",
+				attemptId: "attempt-1",
+				followHint: { route: "https://evil.example/x" },
+			});
+			expect(response.ok).toBe(false);
+			expect(response.message).toContain("follow hint");
+			expect(harness.runInputs).toHaveLength(0);
+		} finally {
+			harness.restore();
+		}
+	});
+
+	it("passes a validated follow hint through to the run", async () => {
+		const repoRoot = await mkdtemp(join(tmpdir(), "kanban-preview-checks-hint-"));
+		const mappingsDir = join(repoRoot, ".cline", "kanban");
+		await mkdir(mappingsDir, { recursive: true });
+		await writeFile(
+			join(mappingsDir, "preview-routes.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				routes: [{ id: "board", match: ["web-ui"], route: "/demo-project", component: null }],
+			}),
+			"utf8",
+		);
+		const harness = createHarness({ workspacePath: repoRoot });
+		try {
+			const response = await harness.api.requestCheck(harness.scope, {
+				taskId: "task-1",
+				suite: "kanban-board",
+				attemptId: "attempt-1",
+				followHint: { route: "board", component: "board-root" },
+			});
+			expect(response.ok).toBe(true);
+			expect(harness.runInputs).toHaveLength(1);
+			expect(harness.runInputs[0]?.followHint).toEqual({ route: "board", component: "board-root" });
+		} finally {
+			harness.restore();
+			await rm(repoRoot, { recursive: true, force: true });
 		}
 	});
 });

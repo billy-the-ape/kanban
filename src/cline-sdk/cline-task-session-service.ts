@@ -212,6 +212,17 @@ export interface CreateInMemoryClineTaskSessionServiceOptions {
 	 */
 	broadcastWorkspaceStateUpdated?: (workspacePath: string) => void;
 	/**
+	 * ER-08: fired after a completed turn's checkpoint has been applied, so a
+	 * downstream consumer (preview Follow) can resolve the turn's change
+	 * target. Fire-and-forget by contract: it must never block, reject, or
+	 * fail the checkpoint capture.
+	 */
+	onTurnCheckpointCaptured?: (input: {
+		taskId: string;
+		previousCheckpoint: RuntimeTaskTurnCheckpoint | null;
+		latestCheckpoint: RuntimeTaskTurnCheckpoint;
+	}) => void;
+	/**
 	 * COMMENT-0: implementation-session publication capture. Only task
 	 * session services install this observer (review sessions never do),
 	 * which is what keeps reviewer output from being attributed as
@@ -1573,7 +1584,14 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 			turn: nextTurn,
 		})
 			.then((checkpoint) => {
-				this.applyTurnCheckpoint(taskId, checkpoint);
+				const applied = this.applyTurnCheckpoint(taskId, checkpoint);
+				// ER-08: the completed-turn signal. Fire-and-forget: a follow
+				// resolution must never hold up checkpoint cleanup or fail it.
+				this.options.onTurnCheckpointCaptured?.({
+					taskId,
+					previousCheckpoint: applied?.previousTurnCheckpoint ?? null,
+					latestCheckpoint: checkpoint,
+				});
 				if (!staleRef) {
 					return;
 				}

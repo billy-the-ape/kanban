@@ -15,7 +15,7 @@ Each document is one PR and one Kanban task. Set each task to depend on the prec
 | 05 | [ER-05](ER-05.md) | Cached dependency preparation, disposable services, and seeded test data |
 | 06 | [ER-06](ER-06.md) — implemented | Optional network sharing with authentication and expiration |
 | 07 | [ER-07](ER-07.md) — implemented | Task-scoped Playwright checks initiated by agents |
-| 08 | [ER-08](ER-08.md) | Follow the page or component changed in the last completed turn |
+| 08 | [ER-08](ER-08.md) — implemented | Follow the page or component changed in the last completed turn |
 
 ## Shared behavior
 

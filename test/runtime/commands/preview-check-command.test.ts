@@ -85,7 +85,39 @@ describe("preview check CLI summary", () => {
 		expect((summary.failedSteps as unknown[]).length).toBe(3);
 		expect(summary.artifacts).toEqual(["00-failure.png"]);
 		expect(summary.verifiedRoute).toBeNull();
+		// ER-08: a run without a follow hint reports the field as null.
+		expect(summary.followHint).toBeNull();
 		// The full worker log never reaches model context.
 		expect(JSON.stringify(summary).length).toBeLessThan(2000);
+	});
+
+	it("surfaces a carried follow hint in the settled summary", () => {
+		const response: RuntimePreviewCheckResponse = {
+			ok: true,
+			message: null,
+			result: {
+				schemaVersion: 1,
+				checkId: "check-2",
+				taskId: "task-1",
+				workspaceId: "ws-1",
+				generationId: "gen-1",
+				suite: null,
+				interactionCount: 1,
+				status: "passed",
+				startedAt: 1,
+				finishedAt: 2,
+				durationMs: 1,
+				totals: { total: 1, passed: 1, failed: 0, skipped: 0 },
+				failedSteps: [],
+				outputExcerpt: "",
+				artifacts: [],
+				verifiedRoute: "/demo-project",
+				testTarget: "interactions",
+				followHint: { route: "board", component: "board-root" },
+				message: null,
+			},
+		};
+		const summary = summarizePreviewCheckResponse(response);
+		expect(summary.followHint).toEqual({ route: "board", component: "board-root" });
 	});
 });

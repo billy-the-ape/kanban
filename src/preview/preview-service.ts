@@ -433,6 +433,20 @@ export class TaskPreviewService {
 		return value;
 	}
 
+	/**
+	 * ER-08: the lightweight runtime snapshot the follow coordinator needs —
+	 * the current generation id and state, nothing else. Deliberately typed
+	 * structurally (no import of the coordinator's module) so the dependency
+	 * direction stays registry → service → coordinator-free.
+	 */
+	getFollowSnapshot(taskId: string): { generationId: string | null; state: RuntimePreviewState } | null {
+		const runtime = this.runtimes.get(taskId) ?? null;
+		if (runtime === null) {
+			return null;
+		}
+		return { generationId: runtime.generationId, state: runtime.state };
+	}
+
 	/** Recent redacted log lines for the current generation. */
 	getRecentLogs(taskId: string, limit = PREVIEW_DEFAULT_LOG_LINES): RuntimePreviewLogsResponse {
 		const runtime = this.runtimes.get(taskId) ?? null;

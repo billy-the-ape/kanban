@@ -251,6 +251,7 @@ import {
 	runtimePreviewCheckResponseSchema,
 	runtimePreviewEffectiveProfileRequestSchema,
 	runtimePreviewEffectiveProfileResponseSchema,
+	runtimePreviewFollowStatusResponseSchema,
 	runtimePreviewGatewayOpenRequestSchema,
 	runtimePreviewGatewayOpenResponseSchema,
 	runtimePreviewLogsRequestSchema,
@@ -1487,6 +1488,14 @@ export const runtimeAppRouter = t.router({
 			.output(runtimePreviewLogsResponseSchema)
 			.query(async ({ ctx, input }) => {
 				return await ctx.previewApi.getLogs(ctx.workspaceScope, input);
+			}),
+		// ER-08: the pane's cheap read of the last completed turn's follow
+		// publication. A read only: it never starts, stops, or prepares anything.
+		getTaskFollowStatus: workspaceProcedure
+			.input(runtimePreviewTaskRequestSchema)
+			.output(runtimePreviewFollowStatusResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.previewApi.getTaskFollowStatus(ctx.workspaceScope, input);
 			}),
 		startTaskEnvironment: workspaceProcedure
 			.input(runtimePreviewTaskRequestSchema)

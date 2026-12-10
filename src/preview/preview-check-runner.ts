@@ -29,6 +29,7 @@ import treeKill from "tree-kill";
 import { Agent } from "undici";
 
 import type {
+	RuntimePreviewCheckFollowHint,
 	RuntimePreviewCheckInteraction,
 	RuntimePreviewCheckResponse,
 	RuntimePreviewCheckResult,
@@ -416,6 +417,8 @@ export interface PreviewCheckRunInput {
 	suite?: string;
 	/** A validated interaction list, or undefined for a suite run. */
 	interactions?: readonly RuntimePreviewCheckInteraction[];
+	/** ER-08: the agent-declared follow hint this run carries (already validated at request time). */
+	followHint?: RuntimePreviewCheckFollowHint;
 	attemptId?: string;
 }
 
@@ -500,6 +503,7 @@ function buildRecord(input: {
 		artifacts: input.artifacts,
 		verifiedRoute,
 		testTarget,
+		followHint: runInput.followHint ?? null,
 		message: input.message,
 	};
 }

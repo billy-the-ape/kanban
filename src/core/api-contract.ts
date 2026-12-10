@@ -5612,6 +5612,15 @@ export const runtimePreviewCheckInteractionSchema = z.discriminatedUnion("action
 ]);
 export type RuntimePreviewCheckInteraction = z.infer<typeof runtimePreviewCheckInteractionSchema>;
 
+/** An agent-declared hint about where the turn's change is visible (ER-08). */
+export const runtimePreviewCheckFollowHintSchema = z.object({
+	/** Same-preview root-relative route the agent declares (validated against project mappings). */
+	route: z.string().min(1).max(500),
+	/** Optional stable component anchor within that route. */
+	component: z.string().min(1).max(100).optional(),
+});
+export type RuntimePreviewCheckFollowHint = z.infer<typeof runtimePreviewCheckFollowHintSchema>;
+
 export const runtimePreviewCheckRequestSchema = z.object({
 	taskId: z.string().min(1).max(200),
 	/** An approved suite id (see the preview-check suite registry); mutually exclusive with `interactions`. */
@@ -5623,6 +5632,13 @@ export const runtimePreviewCheckRequestSchema = z.object({
 	 * child or plugin cannot request a check for a task it no longer owns.
 	 */
 	attemptId: z.string().min(1).max(200).optional(),
+	/**
+	 * ER-08: an agent-declared hint about where this turn's change is visible.
+	 * The route is validated against the project's declared route mappings at
+	 * request time and re-validated at follow-resolution time; an unvalidated
+	 * or unmapped hint is a refusal, never a navigation.
+	 */
+	followHint: runtimePreviewCheckFollowHintSchema.optional(),
 });
 export type RuntimePreviewCheckRequest = z.infer<typeof runtimePreviewCheckRequestSchema>;
 
@@ -5676,6 +5692,8 @@ export const runtimePreviewCheckResultSchema = z.object({
 	verifiedRoute: z.string().nullable(),
 	/** ER-08 seam: the suite id or interaction target the check ran (null otherwise). */
 	testTarget: z.string().nullable(),
+	/** ER-08: the agent-declared follow hint this run carried, when it carried one. */
+	followHint: runtimePreviewCheckFollowHintSchema.nullable().optional(),
 	message: z.string().nullable(),
 });
 export type RuntimePreviewCheckResult = z.infer<typeof runtimePreviewCheckResultSchema>;
@@ -5709,3 +5727,70 @@ export const runtimePreviewCheckListResponseSchema = z.object({
 	results: z.array(runtimePreviewCheckResultSchema),
 });
 export type RuntimePreviewCheckListResponse = z.infer<typeof runtimePreviewCheckListResponseSchema>;
+
+// ── ER-08: follow the last completed turn ─────────────────────────────────
+//
+// A completed agent turn can resolve to one *preview follow target*: a
+// validated same-preview relative route (plus an optional stable component
+// anchor) that the Preview pane may bring into view. Targets are resolved
+// server-side from the turn's own evidence — a route a passing Playwright run
+// verified, an agent-declared hint checked against the project's route
+// mappings, or deterministic changed-file mappings — and published bound to
+// the preview generation they belong to. A turn that yields no reliable
+// target publishes `target: null` with a `note` saying why, never a guess.
+
+/**
+ * One resolved follow target. `route` is always a validated same-preview
+ * root-relative route — the pane builds the navigation URL from the live
+ * generation's own gateway origin plus this route, and nothing else.
+ */
+export const runtimePreviewFollowTargetSchema = z.object({
+	route: z.string().min(1).max(500),
+	/** Stable component anchor for in-place focus (opt-in app anchors), or null. */
+	component: z.string().min(1).max(100).nullable(),
+	/** How the target resolved: a passing Playwright run, a validated agent hint, or file mappings. */
+	source: z.enum(["playwright", "hint", "mapping"]),
+	/** The declared mapping entry the target came from (null for a Playwright-verified route). */
+	mappingId: z.string().min(1).max(64).nullable(),
+	/** Bounded changed-path list the mapping resolution considered (empty for playwright/hint). */
+	changedPaths: z.array(z.string()),
+});
+export type RuntimePreviewFollowTarget = z.infer<typeof runtimePreviewFollowTargetSchema>;
+
+/**
+ * The published outcome for one completed turn. `generationId` binds the
+ * publication to the preview generation it was resolved against; a retained
+ * publication re-binds (never re-guesses) when the operator explicitly brings
+ * a new generation up.
+ */
+export const runtimePreviewFollowPublicationSchema = z.object({
+	schemaVersion: z.literal(1),
+	workspaceId: z.string(),
+	taskId: z.string(),
+	/** The preview generation this publication is bound to; null while no generation owns it. */
+	generationId: z.string().nullable(),
+	/** The completed turn's checkpoint number. */
+	turn: z.number().int().positive(),
+	/** The completed turn's checkpoint commit — the dedupe identity together with the generation. */
+	checkpointCommit: z.string(),
+	publishedAt: z.number(),
+	/** The resolved target, or null when the turn yields none (`note` says why). */
+	target: runtimePreviewFollowTargetSchema.nullable(),
+	/** Why there is no target, when there is none. */
+	note: z.string().nullable(),
+	/** True when the turn changed more paths than the bounded list carries. */
+	truncated: z.boolean(),
+});
+export type RuntimePreviewFollowPublication = z.infer<typeof runtimePreviewFollowPublicationSchema>;
+
+/** The Preview pane's read of one task's follow state (poll-able, in-memory, cheap). */
+export const runtimePreviewFollowStatusResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	state: runtimePreviewStateSchema,
+	generationId: z.string().nullable(),
+	/** The latest publication for this task, or null when no completed turn has been followed yet. */
+	publication: runtimePreviewFollowPublicationSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewFollowStatusResponse = z.infer<typeof runtimePreviewFollowStatusResponseSchema>;
