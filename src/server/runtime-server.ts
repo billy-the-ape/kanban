@@ -84,6 +84,7 @@ import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRout
 import { createHooksApi } from "../trpc/hooks-api";
 import { createPrTrackingApi } from "../trpc/pr-tracking-api";
 import { createPreviewApi, createPreviewApiDependencies } from "../trpc/preview-api";
+import { createPreviewChecksApi, type PreviewCheckWriterIdentity } from "../trpc/preview-checks-api";
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
@@ -98,7 +99,7 @@ import {
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { runStartupTaskWorkspaceMaintenance } from "./startup-maintenance";
 import { handleTaskDiagnosticsDownload, TASK_DIAGNOSTICS_DOWNLOAD_PATHNAME } from "./task-diagnostics-download";
-import { isTaskWriterActive } from "./task-writer-activity";
+import { getTaskWriterActivity, isTaskWriterActive } from "./task-writer-activity";
 import type { WorkspaceRegistry, WorkspaceRegistryScope } from "./workspace-registry";
 
 interface DisposeTrackedWorkspaceResult {
@@ -445,6 +446,32 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// second registry could start a second generation for the same task.
 	setPreviewWarnSink((message) => deps.warn(message));
 	const previewApi = createPreviewApi(createPreviewApiDependencies((message) => deps.warn(`[preview] ${message}`)));
+	// ER-07: agent-initiated Playwright checks. The writer identity comes from
+	// the same two session owners the rest of the runtime uses (terminal manager
+	// and native Cline session service), so a check can only be requested by the
+	// task's live writer session — never by a stale child or an unbound caller.
+	const resolvePreviewCheckTaskWriter = async (
+		scope: RuntimeTrpcWorkspaceScope,
+		taskId: string,
+	): Promise<PreviewCheckWriterIdentity | null> => {
+		const terminalManager = await getScopedTerminalManager(scope);
+		const clineTaskSessionService = await getScopedClineTaskSessionService(scope);
+		const activity = getTaskWriterActivity(taskId, { clineTaskSessionService, terminalManager });
+		const summary = activity.terminalSummary ?? activity.clineSummary ?? null;
+		if (summary === null) {
+			return null;
+		}
+		return {
+			agentId: summary.agentId ?? null,
+			launchAttemptId: summary.launchAttemptId ?? summary.launchProvenance?.attemptId ?? null,
+			active: activity.writerActive,
+		};
+	};
+	const previewChecksApi = createPreviewChecksApi({
+		getPreviewService: (scope) => getTaskPreviewService(scope),
+		resolveTaskWriter: resolvePreviewCheckTaskWriter,
+		warn: (message) => deps.warn(`[preview-checks] ${message}`),
+	});
 	// ER-02: which access lane a request arrived through. A bootstrap grant is
 	// bound to this value, and the gateway re-resolves it at redeem time, so a
 	// grant minted on the local access bypass cannot be redeemed after the runtime
@@ -1052,6 +1079,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				serverCwd: process.cwd(),
 			}),
 			previewApi,
+			previewChecksApi,
 			previewAccessPolicy: resolvePreviewAccessPolicy(req),
 			hooksApi: createHooksApi({
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,

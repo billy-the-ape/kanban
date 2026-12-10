@@ -1,4 +1,4 @@
-# Task preview environments (ER-01–ER-06)
+# Task preview environments (ER-01–ER-07)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
@@ -1292,6 +1292,108 @@ Preview access through the ER-02 gateway is unchanged. To withdraw one link earl
 **Revoke** in the pane (or Stop the environment). The `shareSafeForWan` flag is an inert
 extra profile key for older builds.
 
+## Agent Playwright checks (ER-07)
+
+An enabled agent can run a bounded UI check against its task's **already-running**
+preview and get evidence back into the task. The operator's iframe keeps browsing
+independently: a check is a separate, disposable browser run, never a handoff of the
+operator's session.
+
+### Enabling it
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_CHECKS_ENABLED` | `1/true/yes/on` turns the action on. Unset means off: every request is refused before anything is launched, granted, or spawned. |
+| `KANBAN_PREVIEW_CHECK_AGENTS` | Comma-separated agent ids allowed to request checks (e.g. `pi`). Empty (the default) means **no** adapter is opted in, even when checks are enabled. |
+| `KANBAN_PREVIEW_CHECK_TIMEOUT_MS` | Wall-clock limit for one run (default 120000, clamped to 10s–240s). |
+| `KANBAN_PREVIEW_CHECK_MAX_CONCURRENT` | Global concurrent-run cap (default 2, clamped to 1–8). One run at a time per task. |
+| `KANBAN_PREVIEW_CHECK_EXTRA_ORIGINS` | Operator-declared **loopback** fixture origins (comma-separated, at most 4) the worker browser may also reach. A request can never widen the allow-list. |
+
+The action rides the same boundary as the other agent-to-runtime channels: the
+`kanban preview check` CLI subcommand, authenticated with the internal token and
+bound to the task's **active writer session** — the request carries the AA-S1 launch
+attempt token from the agent environment, and a superseded child or an unbound caller
+is refused. A stopped preview answers exactly **Start environment in Preview** and
+nothing is launched, granted, spawned, or recorded. Checks require the ER-02 gateway
+(the only browser path to a preview) and a ready generation.
+
+### What an agent runs
+
+One task-scoped request, either an **approved suite** or a **bounded interaction
+list** — never test code supplied by the agent:
+
+- `kanban preview check --suite kanban-board` — the first approved suite: the ER-04
+  seeded demo board renders its columns and cards, and a seeded task detail opens by
+  deep link. Suites are Kanban-authored specs under `web-ui/preview-checks/`; the
+  registry refuses any unknown id.
+- `kanban preview check --interactions '[{"action":"goto","route":"/demo-project?task=demo4"},{"action":"expectText","text":"Backlog"}]'`
+  — a bounded list (at most 12) of `goto` (root-relative, same-preview), `expectText`,
+  and `clickText`. The runtime validates and bounds every entry before the worker
+  starts, and the spec re-checks the shape as defense in depth.
+
+The printed summary is short by design: status, totals, the first failed steps, and
+the artifact names. The full record lives in task-scoped storage (below).
+
+### Worker isolation and limits
+
+The worker is a spawned process (never a shell) running Kanban's own `web-ui`
+Playwright install — versioned, and cached in the shared `ms-playwright` browser
+cache (`PLAYWRIGHT_BROWSERS_PATH` when set, otherwise the platform default), never a
+per-task install and never the task's source tree. The environment it receives is a
+minimal allow-list (PATH, LANG, LD_LIBRARY_PATH) plus the check's own inputs: no
+operator credentials, no Kanban tokens, no personal browser state.
+
+- **Auth**: the runtime issues a single-use, short-lived gateway grant and redeems it
+  into a `0600` storage-state file; the worker only ever sees that file, never the
+  grant. Every test gets a fresh browser context seeded only by that file — the
+  operator's iframe session is never shared with a check, and a check can never ride
+  it. Trace collection is **off** by default (secret-sensitive); screenshots are
+  failure-only.
+- **Network**: the browser carries a fixed origin allow-list — the assigned preview
+  origin plus any operator-declared loopback fixtures — enforced per test by context
+  routing. Everything else is aborted, so a check cannot browse an unrelated host.
+- **Duration/concurrency**: a wall-clock timer kills the process tree (SIGTERM, then
+  SIGKILL) when the limit is hit, so a hung or crashing test-code process cannot
+  outlive the budget. The global concurrency cap and the per-task single-run rule are
+  enforced before a grant is issued.
+- **Output/artifacts**: worker output is captured with a byte cap and truncated in
+  the record; failure screenshots are copied under count/per-file/total bounds.
+  Every settle path (pass, fail, timeout, cancel, error) writes the durable record,
+  prunes retention, and removes the ephemeral work directory — session file included.
+- **Cancellation**: Stop, Restart, task cleanup, project removal, and shutdown all
+  end a generation through the same lifecycle lane, and that lane cancels the
+  generation's active checks. A cancelled run settles as `cancelled` and a late
+  worker result is discarded, never attached.
+
+### Storage and reads
+
+Records and retained screenshots live under the task's own state root
+(`<task worktrees home>/<taskId>/preview-checks/<checkId>/`), a sibling of the task's
+verification artifacts: deleting the task removes its check history, and one task
+never reads another's evidence. Retention keeps the newest 5 records per task (crash
+leftovers age out too). `preview.getCheck`/`preview.listChecks` are the authorized
+reads; each record carries the `schemaVersion`-checked result plus the small
+`verifiedRoute`/`testTarget` fields ER-08 reuses to navigate a passing check's route.
+
+### What appropriate checks look like
+
+Good checks are bounded, read-only, and about the task's own app: seeded routes
+render, navigation works, a changed component shows its expected text. They are not a
+substitute for the board's own test suites (CI and review automation never invoke a
+check), they never mutate the board or the preview, and they never browse outside the
+preview origin. A check against a preview that is not the app it claims to check fails
+with a useful assertion and bounded artifacts — which is the evidence loop working,
+not a broken check.
+
+### Rollback
+
+Unset `KANBAN_PREVIEW_CHECKS_ENABLED` (or empty `KANBAN_PREVIEW_CHECK_AGENTS`) and
+restart: the action refuses from then on, and any run still active when its generation
+stops is cancelled by the lifecycle lane. Operator previews, the gateway, and the
+iframe are untouched — nothing in this feature is required for them, and the stored
+records are inert task state.
+
+
 ## Verification
 
 | Suite | Covers |
@@ -1316,6 +1418,13 @@ extra profile key for older builds.
 | `test/runtime/preview/preview-share-api.test.ts` | ER-06 tRPC boundary: reads never share, the WAN gate vouches only from the project profile, scoped/listed grants, and every refusal carrying the runtime's reason |
 | `test/runtime/preview/preview-share.integration.test.ts` | ER-06 **end-to-end through the lifecycle**: publish → edge-authenticated join → navigate, the URL-alone/forged-header/direct-bypass refusals, expired/revoked states, Stop/Restart invalidating the link, sibling isolation, and the WAN/eligibility/lifetime gates |
 | `test/runtime/preview/preview-api.test.ts` (ER-03 cases) | the fifth read (`getTaskOverride`) never mutates the lifecycle, returns the *stored* override rather than the merge, keeps tasks isolated, and reports an unreadable override instead of answering "no override" |
+| `test/runtime/preview/preview-check-policy.test.ts` | ER-07 policy: off-by-default, enable shapes, bounded timeout/concurrency, agent opt-in, suite registry, interaction bounds and same-origin goto rules |
+| `test/runtime/preview/preview-check-store.test.ts` | ER-07 task-scoped storage: UUID-only check ids, record round-trip and unreadable-record refusal, bounded artifact copies with symlink-escape refusal, retention pruning including crash leftovers |
+| `test/runtime/preview/preview-check-runner.test.ts` | ER-07 runner: minimal worker env (no operator credentials cross over), loopback-only fixture origins, defensive report parsing, grant redemption and refusal, passing/failing/timed-out/cancelled settles, per-task single-run, late-result discard, bounded output excerpt |
+| `test/runtime/preview/preview-checks-api.test.ts` | ER-07 tRPC boundary: disabled refusal, the exact stopped-preview message with no side effects, writer-identity binding (stale/missing attempt tokens), agent opt-in, generation+interaction handoff to the runner |
+| `test/runtime/preview/preview-check-cancellation.test.ts` | ER-07 lifecycle cancellation: Stop, Restart, task cleanup, and shutdown drains cancel the bound generation's checks; other generations survive |
+| `test/runtime/commands/preview-check-command.test.ts` | ER-07 CLI: interaction parsing/bounds and the short evidence summary (no worker logs in model context) |
+| `test/integration/preview-check-worker.integration.test.ts` | ER-07 **real Playwright worker** (gated on `KANBAN_PREVIEW_CHECK_ITEST=1`): existing-server mode against a fixture preview, the origin allow-list holding a cross-origin fetch, and a real assertion failure settling with failed steps and a screenshot artifact |
 | `test/runtime/preview/kanban-preview-profile.test.ts` | the shipped Kanban profile validates, normalizes faithfully, matches the committed project-config JSON byte-for-byte, keeps the runtime port private behind a gateway-visible Vite port, grants no writable path, and hands the launcher arguments it really parses |
 | `test/runtime/preview/preview-launch.test.ts` | the `dev:full`/preview contract: historical defaults preserved, preview inputs exported, the inner launch forced to previews-off and stripped of credential-shaped variables, exact dev-server origins derived from the port actually served, install-unit detection for `--deps prepared`, and three **real** `dev-full.mjs` failure lanes (unprepared dependencies, a held Vite port, one port asked for twice) |
 | `test/runtime/preview/kanban-demo-seed.test.ts` | the disposable demo: a real Git project and commit, the deterministic board in the right columns, seeding only an empty board, and a commit environment that cannot inherit or write the developer's Git config |
