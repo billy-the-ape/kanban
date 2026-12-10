@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,7 @@ import {
 	resolvePreviewCheckExtraOrigins,
 	runPreviewCheck,
 } from "../../../src/preview/preview-check-runner";
-import { getPreviewCheckDir } from "../../../src/preview/preview-check-store";
+import { getPreviewCheckDir, getTaskPreviewChecksDir } from "../../../src/preview/preview-check-store";
 import type { PreviewGatewayAccessResult, PreviewGatewayBridge } from "../../../src/preview/preview-gateway-contract";
 
 let homeDir: string;
@@ -374,20 +374,31 @@ describe("preview check runs", () => {
 	});
 
 	it("enforces the per-task single-check rule", async () => {
-		const deps = runnerDeps();
+		// The first run hangs, so it is deterministically still in flight when the
+		// second request arrives (a fixed sleep raced the fake worker's exit on
+		// slow CI runners and let the second run through).
+		const deps = runnerDeps({
+			spawn: (command, args, options) =>
+				spawn(command, args, { ...options, env: { ...options.env, FAKE_WORKER_HANG: "1" } }),
+		});
 		const first = runPreviewCheck(
 			deps,
 			runInput({ suite: undefined, interactions: [{ action: "goto", route: "/" }] }),
 		);
+		for (let attempt = 0; attempt < 100 && countActivePreviewChecks() < 1; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		expect(countActivePreviewChecks()).toBe(1);
 		// The first run is in flight; a second run for the same task must refuse.
-		await new Promise((resolve) => setTimeout(resolve, 50));
 		const second = await runPreviewCheck(
 			deps,
 			runInput({ suite: undefined, interactions: [{ action: "goto", route: "/" }] }),
 		);
 		expect(second.ok).toBe(false);
 		expect(second.message).toContain("already running");
-		await first;
+		cancelActiveChecksForGeneration("task-1", "gen-1");
+		const firstResponse = await first;
+		expect(firstResponse.result?.status).toBe("cancelled");
 	});
 
 	it("runs two tasks concurrently up to the global cap", async () => {
@@ -409,6 +420,38 @@ describe("preview check runs", () => {
 		expect(firstResponse.result?.status).toBe("cancelled");
 		expect(secondResponse.result?.status).toBe("cancelled");
 		expect(countActivePreviewChecks()).toBe(0);
+	});
+
+	it("releases the registration and work dir when a pre-spawn step throws", async () => {
+		// A transient failure between registration and the settle hand-off (here:
+		// a rejecting gateway bridge) must not leak the registration — that would
+		// refuse every later check for the task until the generation stops — and
+		// must not strand the check's work directory.
+		const rejectingBridge: PreviewGatewayBridge = {
+			...fakeBridge(),
+			requestAccess: async () => {
+				throw new Error("gateway bridge exploded");
+			},
+		};
+		const response = await runPreviewCheck(runnerDeps({ getGateway: () => rejectingBridge }), runInput());
+		expect(response.ok).toBe(false);
+		expect(response.message).toContain("gateway bridge exploded");
+		expect(countActivePreviewChecks()).toBe(0);
+		// The task is not blocked: the next run proceeds and passes.
+		const followUp = await runPreviewCheck(runnerDeps(), runInput());
+		expect(followUp.ok).toBe(true);
+		// No work directory (the redeemed session file's home) is left behind.
+		const checksDir = getTaskPreviewChecksDir("task-1");
+		const entries = await readdir(checksDir).catch(() => [] as string[]);
+		for (const entry of entries) {
+			const workPath = join(checksDir, entry, "work");
+			await expect(
+				stat(workPath).then(
+					() => "exists" as const,
+					() => "absent" as const,
+				),
+			).resolves.toBe("absent");
+		}
 	});
 
 	it("settles as cancelled when the owning generation stops, and discards late results", async () => {

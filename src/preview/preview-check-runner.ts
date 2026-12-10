@@ -555,153 +555,178 @@ export async function runPreviewCheck(
 	// racing the spawn still cancels this run instead of missing it.
 	addActivePreviewCheck(handle);
 
-	const worker = resolveWorker();
-	if (worker === null) {
-		removeActivePreviewCheck(handle);
-		return refusal(
-			"Agent preview checks require a Kanban source checkout with web-ui dependencies installed (npm --prefix web-ui ci), because the check worker runs Kanban's own Playwright install and shared browser cache.",
-		);
-	}
+	// Tracks the work directory so an unexpected throw between registration and
+	// the settle hand-off removes the redeemed session file (0600) with the rest
+	// of it instead of stranding it in the task's state root.
+	let workDir: string | null = null;
 
-	const checkId = newPreviewCheckId();
-	const paths = await createPreviewCheckDirs(runInput.taskId, checkId);
-	if (paths === null) {
-		return refusal("The check directory could not be prepared for this task.");
-	}
-
-	const settleWithError = async (message: string): Promise<RuntimePreviewCheckResponse> => {
+	// The one refusal exit for every non-settle path: deregisters the handle —
+	// a leaked registration would refuse every later check for the task (and
+	// count against the global concurrency cap) until the generation stops —
+	// and removes the work directory.
+	const refuse = async (message: string): Promise<RuntimePreviewCheckResponse> => {
 		removeActivePreviewCheck(handle);
-		const record = buildRecord({
-			checkId,
-			runInput,
-			status: "error",
-			startedAt,
-			finishedAt: now(),
-			totals: { ...EMPTY_TOTALS },
-			failedSteps: [],
-			outputExcerpt: "",
-			artifacts: [],
-			message,
-		});
-		await writePreviewCheckRecord(paths, record).catch(() => undefined);
-		await removePreviewCheckWorkDir(paths.workDir).catch(() => undefined);
-		deps.warn?.(`preview check ${checkId} refused for task ${runInput.taskId}: ${message}`);
+		if (workDir !== null) {
+			await removePreviewCheckWorkDir(workDir).catch(() => undefined);
+		}
+		deps.warn?.(`preview check refused for task ${runInput.taskId}: ${message}`);
 		return refusal(message);
 	};
 
-	const bridge = deps.getGateway();
-	if (bridge === null || !bridge.enabled) {
-		return await settleWithError(
-			"Agent preview checks require the preview gateway (ER-02) so the worker reaches the preview through its authenticated origin.",
-		);
-	}
-	const access = await bridge.requestAccess({
-		workspaceId: runInput.scope.workspaceId,
-		taskId: runInput.taskId,
-		policy: "internal",
-	});
-	if (!access.ok || access.bootstrapUrl === null || access.grant === null || access.url === null) {
-		return await settleWithError(
-			access.reason ?? "the preview generation is no longer reachable for a check session.",
-		);
-	}
-	let previewOrigin: string;
 	try {
-		previewOrigin = new URL(access.url).origin;
-	} catch {
-		return await settleWithError("the preview gateway returned an unusable preview origin.");
-	}
+		const worker = resolveWorker();
+		if (worker === null) {
+			return await refuse(
+				"Agent preview checks require a Kanban source checkout with web-ui dependencies installed (npm --prefix web-ui ci), because the check worker runs Kanban's own Playwright install and shared browser cache.",
+			);
+		}
 
-	const extraOrigins = resolvePreviewCheckExtraOrigins();
-	if (extraOrigins.issue !== null) {
-		return await settleWithError(extraOrigins.issue);
-	}
-	const allowedOrigins = [previewOrigin, ...extraOrigins.origins].join(",");
+		const checkId = newPreviewCheckId();
+		const paths = await createPreviewCheckDirs(runInput.taskId, checkId);
+		if (paths === null) {
+			return await refuse("The check directory could not be prepared for this task.");
+		}
+		workDir = paths.workDir;
 
-	const storageStatePath = join(paths.workDir, "gateway-session.json");
-	const session = await redeemGatewayGrant({ bootstrapUrl: access.bootstrapUrl, grant: access.grant });
-	if ("error" in session) {
-		return await settleWithError(session.error);
-	}
-	await mkdir(dirname(storageStatePath), { recursive: true });
-	await writeFile(
-		storageStatePath,
-		JSON.stringify(
-			{
-				cookies: [
-					{
-						name: PREVIEW_GATEWAY_SESSION_COOKIE,
-						value: session.token,
-						domain: session.hostname,
-						path: "/",
-						expires: -1,
-						httpOnly: true,
-						secure: true,
-						sameSite: "Lax",
-					},
-				],
-				origins: [],
-			},
-			null,
-			2,
-		),
-		{ mode: 0o600 },
-	);
+		const settleWithError = async (message: string): Promise<RuntimePreviewCheckResponse> => {
+			const record = buildRecord({
+				checkId,
+				runInput,
+				status: "error",
+				startedAt,
+				finishedAt: now(),
+				totals: { ...EMPTY_TOTALS },
+				failedSteps: [],
+				outputExcerpt: "",
+				artifacts: [],
+				message,
+			});
+			await writePreviewCheckRecord(paths, record).catch(() => undefined);
+			return await refuse(message);
+		};
 
-	const reportPath = join(paths.workDir, "report.json");
-	const outputDir = join(paths.workDir, "output");
-	const specFilter =
-		runInput.suite !== undefined
-			? (getPreviewCheckSuite(runInput.suite)?.specFile ?? "kanban-board.spec.ts")
-			: "interactions.spec.ts";
-	const testTimeoutMs =
-		runInput.suite !== undefined
-			? PREVIEW_CHECK_TEST_TIMEOUT_MS
-			: Math.min(Math.max(policy.timeoutMs - 10_000, 10_000), 120_000);
-	const workerEnv = buildPreviewCheckWorkerEnv(
-		{
-			browsersPath: resolvePlaywrightBrowsersPath(),
-			workDir: paths.workDir,
-			baseUrl: access.url,
+		const bridge = deps.getGateway();
+		if (bridge === null || !bridge.enabled) {
+			return await settleWithError(
+				"Agent preview checks require the preview gateway (ER-02) so the worker reaches the preview through its authenticated origin.",
+			);
+		}
+		const access = await bridge.requestAccess({
+			workspaceId: runInput.scope.workspaceId,
+			taskId: runInput.taskId,
+			policy: "internal",
+		});
+		if (!access.ok || access.bootstrapUrl === null || access.grant === null || access.url === null) {
+			return await settleWithError(
+				access.reason ?? "the preview generation is no longer reachable for a check session.",
+			);
+		}
+		let previewOrigin: string;
+		try {
+			previewOrigin = new URL(access.url).origin;
+		} catch {
+			return await settleWithError("the preview gateway returned an unusable preview origin.");
+		}
+
+		const extraOrigins = resolvePreviewCheckExtraOrigins();
+		if (extraOrigins.issue !== null) {
+			return await settleWithError(extraOrigins.issue);
+		}
+		const allowedOrigins = [previewOrigin, ...extraOrigins.origins].join(",");
+
+		const storageStatePath = join(paths.workDir, "gateway-session.json");
+		const session = await redeemGatewayGrant({ bootstrapUrl: access.bootstrapUrl, grant: access.grant });
+		if ("error" in session) {
+			return await settleWithError(session.error);
+		}
+		await mkdir(dirname(storageStatePath), { recursive: true });
+		await writeFile(
 			storageStatePath,
+			JSON.stringify(
+				{
+					cookies: [
+						{
+							name: PREVIEW_GATEWAY_SESSION_COOKIE,
+							value: session.token,
+							domain: session.hostname,
+							path: "/",
+							expires: -1,
+							httpOnly: true,
+							secure: true,
+							sameSite: "Lax",
+						},
+					],
+					origins: [],
+				},
+				null,
+				2,
+			),
+			{ mode: 0o600 },
+		);
+
+		const reportPath = join(paths.workDir, "report.json");
+		const outputDir = join(paths.workDir, "output");
+		const specFilter =
+			runInput.suite !== undefined
+				? (getPreviewCheckSuite(runInput.suite)?.specFile ?? "kanban-board.spec.ts")
+				: "interactions.spec.ts";
+		const testTimeoutMs =
+			runInput.suite !== undefined
+				? PREVIEW_CHECK_TEST_TIMEOUT_MS
+				: Math.min(Math.max(policy.timeoutMs - 10_000, 10_000), 120_000);
+		const workerEnv = buildPreviewCheckWorkerEnv(
+			{
+				browsersPath: resolvePlaywrightBrowsersPath(),
+				workDir: paths.workDir,
+				baseUrl: access.url,
+				storageStatePath,
+				reportPath,
+				outputDir,
+				allowedOrigins,
+				testTimeoutMs,
+				interactions: runInput.interactions,
+			},
+			process.env,
+		);
+
+		let child: ChildProcess;
+		try {
+			child = (
+				deps.spawn ??
+				((command, args, options) => spawn(command, [...args], { ...options, stdio: ["ignore", "pipe", "pipe"] }))
+			)(process.execPath, [worker.cliPath, "test", "--config", worker.configPath, specFilter], {
+				cwd: worker.webUiDir,
+				env: workerEnv,
+			});
+		} catch (error) {
+			return await settleWithError(
+				`The check worker could not be spawned: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+
+		runState.child = child;
+		return await settleCheckRun({
+			policy,
+			runInput,
+			checkId,
+			paths,
+			child,
+			handle,
+			runState,
 			reportPath,
 			outputDir,
-			allowedOrigins,
-			testTimeoutMs,
-			interactions: runInput.interactions,
-		},
-		process.env,
-	);
-
-	let child: ChildProcess;
-	try {
-		child = (
-			deps.spawn ??
-			((command, args, options) => spawn(command, [...args], { ...options, stdio: ["ignore", "pipe", "pipe"] }))
-		)(process.execPath, [worker.cliPath, "test", "--config", worker.configPath, specFilter], {
-			cwd: worker.webUiDir,
-			env: workerEnv,
+			startedAt,
+			now,
 		});
 	} catch (error) {
-		return await settleWithError(
-			`The check worker could not be spawned: ${error instanceof Error ? error.message : String(error)}`,
+		// An unexpected throw between registration and the settle hand-off must
+		// not leak the registration or strand the work directory: a leaked handle
+		// refuses every later check for the task (and counts against the global
+		// concurrency cap) until the owning generation stops.
+		return await refuse(
+			`The preview check could not be started: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-
-	runState.child = child;
-	return await settleCheckRun({
-		policy,
-		runInput,
-		checkId,
-		paths,
-		child,
-		handle,
-		runState,
-		reportPath,
-		outputDir,
-		startedAt,
-		now,
-	});
 }
 
 interface SettleInput {
