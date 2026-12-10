@@ -349,6 +349,16 @@ export const runtimePrCommentDispatchSchema = z.object({
 	fingerprint: runtimePrFeedbackFingerprintSchema,
 	/** Restore on an unsuccessful admitted turn so explicit Resume can retry its batch. */
 	previousFeedbackFingerprint: runtimePrFeedbackFingerprintSchema.nullable().optional(),
+	/**
+	 * PR head and published-identity count observed when the turn was
+	 * authorized. A later head move plus a published identity added since then
+	 * proves the turn pushed and replied even when its outcome was recorded as
+	 * failed (the #180 sequence), so Resume can clear without re-dispatching.
+	 */
+	baseHeadSha: z.string().nullable().optional(),
+	baselinePublishedCount: z.number().int().nonnegative().optional(),
+	/** The failed dispatch this instruction retries when an explicit Resume replaced it. */
+	retryOfDispatchId: z.string().optional(),
 	/** Ownership revision the instruction was dispatched under. */
 	ownerRevision: z.number().int().nonnegative(),
 	status: runtimePrCommentDispatchStatusSchema,

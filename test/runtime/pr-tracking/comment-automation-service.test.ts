@@ -925,6 +925,10 @@ describe("PrCommentAutomationService", () => {
 			if (record.status !== "ok") throw new Error("unreachable");
 			expect(record.record.commentAutomation.dispatch?.status).toBe("running");
 			expect(record.record.commentAutomation.dispatch?.turnRef).toMatch(new RegExp(`^${agentId}:`));
+			// The turn's start head and published-identity count are recorded so a
+			// later failed outcome can still be proven handled by its own work.
+			expect(record.record.commentAutomation.dispatch?.baseHeadSha).toBe("abc");
+			expect(record.record.commentAutomation.dispatch?.baselinePublishedCount).toBe(0);
 			await captured[0]?.onSettled?.({ status: "completed" });
 			record = await loadPrTrackingRecord(KEY);
 			if (record.status !== "ok") throw new Error("unreachable");
@@ -1296,6 +1300,150 @@ describe("PrCommentAutomationService", () => {
 			throw new Error("unreachable");
 		}
 		expect(loaded.record.commentAutomation.dispatch?.status).toBe("completed");
+	});
+
+	it("resume clears a failed dispatch whose turn pushed and replied, without re-dispatching the same feedback", async () => {
+		// #180: the failed turn pushed its fix and posted the reply, but the
+		// dispatch outcome was recorded failed. Resume must clear the failure
+		// against the batch the dispatch captured instead of re-sending the same
+		// feedback; a comment that arrived since stays queued for the next batch.
+		const older = makeEvent({ providerId: "review-old", updatedAt: NOW - 200_000 });
+		const handled = makeEvent({ providerId: "review-1", updatedAt: NOW - 100_000 });
+		const reply = makeEvent({ providerId: "conversation-9", updatedAt: NOW - 80_000 });
+		const newer = makeEvent({ providerId: "review-2", updatedAt: NOW });
+		const handledFp = fingerprintOf([older, handled]);
+		await upsertSeed((record) => ({
+			...record,
+			revision: record.revision + 1,
+			taskBindings: [{ workspaceId: "w1", taskId: "t1", terminal: false }],
+			commentAutomation: {
+				...record.commentAutomation,
+				repairOwner: { workspaceId: "w1", taskId: "t1", revision: 1 },
+				// The failed turn rolled the watermark back to its previous batch.
+				lastDispatchedFeedbackFingerprint: fingerprintOf([older]),
+				publication: {
+					...record.commentAutomation.publication,
+					// The reply posted inside the failed turn's send window.
+					published: [{ kind: "conversation", id: 9 }],
+				},
+				dispatch: {
+					dispatchId: "d-failed",
+					attemptedAt: NOW - 90_000,
+					fingerprint: handledFp,
+					previousFeedbackFingerprint: fingerprintOf([older]),
+					// The head the turn started from and the published identities
+					// that predated it (the reply was added during the window).
+					baseHeadSha: "pre-push-head",
+					baselinePublishedCount: 0,
+					ownerRevision: 1,
+					status: "failed",
+					turnRef: "pi:d-failed",
+					error: "The PR repair ended without completion: Pi reported a failed PR repair turn. Resume to retry.",
+				},
+			},
+		}));
+		const harness = makeService({
+			workspaceStates: new Map([
+				["/w1", makeState([makeCard({ id: "t1", autoAddressComments: true, pullRequests: [PR] })])],
+			]),
+			// The head moved (the turn pushed) and the reply is excluded from the
+			// feedback; review-2 arrived after the failed turn.
+			snapshot: { headSha: "pushed-head", events: [older, handled, reply, newer] },
+			sendPi: async () => {
+				throw new Error("Resume must not re-dispatch the handled feedback");
+			},
+		});
+		const result = await harness.service.resumeCommentHandling(scope, "t1");
+		expect(result).toEqual({ ok: true, dispatched: false });
+		const loaded = await loadPrTrackingRecord(KEY);
+		expect(loaded.status).toBe("ok");
+		if (loaded.status !== "ok") {
+			throw new Error("unreachable");
+		}
+		const automation = loaded.record.commentAutomation;
+		expect(automation.dispatch?.status).toBe("completed");
+		expect(automation.dispatch?.error).toBeNull();
+		// The watermark advanced to exactly the batch the failed dispatch carried.
+		expect(automation.lastDispatchedFeedbackFingerprint).toEqual(handledFp);
+		// The comment that arrived during the retry stays queued for the next
+		// batch instead of being swallowed or re-dispatched as part of the clear.
+		const queued = applyPrPollOutcome(loaded.record, {
+			candidates: [{ workspaceId: "w1", workspacePath: "/w1", taskId: "t1" }],
+			snapshot: makeSnapshot({ headSha: "pushed-head", events: [older, handled, reply, newer] }),
+			nowMs: NOW,
+		});
+		expect(queued.commentAutomation.pendingCount).toBe(1);
+		expect(queued.commentAutomation.pendingFeedbackFingerprint).toEqual(fingerprintOf([newer]));
+		expect(queued.commentAutomation.dispatch?.status).toBe("queued");
+		expect(queued.commentAutomation.dispatch?.dispatchId).not.toBe("d-failed");
+	});
+
+	it("resume retries a failed dispatch without handling proof and ties the replacement turn as its retry", async () => {
+		// A moved head alone is not proof: nothing was published during the
+		// failed window, so the batch is genuinely unhandled and Resume must
+		// dispatch a replacement turn tracked as a retry of the failed dispatch.
+		const handled = makeEvent({ providerId: "review-1", updatedAt: NOW - 100_000 });
+		const handledFp = fingerprintOf([handled]);
+		await upsertSeed((record) => ({
+			...record,
+			revision: record.revision + 1,
+			taskBindings: [{ workspaceId: "w1", taskId: "t1", terminal: false }],
+			commentAutomation: {
+				...record.commentAutomation,
+				repairOwner: { workspaceId: "w1", taskId: "t1", revision: 1 },
+				lastDispatchedFeedbackFingerprint: null,
+				publication: { ...record.commentAutomation.publication, published: [{ kind: "conversation", id: 9 }] },
+				dispatch: {
+					dispatchId: "d-failed",
+					attemptedAt: NOW - 90_000,
+					fingerprint: handledFp,
+					previousFeedbackFingerprint: null,
+					// Both evidence fields are present, but the published count did
+					// not grow during the window: no reply proves the batch handled.
+					baseHeadSha: "pre-push-head",
+					baselinePublishedCount: 1,
+					ownerRevision: 1,
+					status: "failed",
+					turnRef: "pi:d-failed",
+					error: "boom",
+				},
+			},
+		}));
+		const capturedPreparations: ClineTurnPreparation[] = [];
+		const harness = makeService({
+			workspaceStates: new Map([
+				["/w1", makeState([makeCard({ id: "t1", autoAddressComments: true, pullRequests: [PR], agentId: "pi" })])],
+			]),
+			snapshot: { headSha: "pushed-head", events: [handled] },
+			sendPi: async (_scope, taskId, prepare) => {
+				expect(taskId).toBe("t1");
+				capturedPreparations.push(prepare);
+				const instruction = await prepare({ cwd: "/task-worktree", signal: new AbortController().signal });
+				expect(instruction).toContain(buildCommentHandlingInstruction(PR.url));
+				return { ok: true, summary: null, message: null };
+			},
+		});
+		expect(await harness.service.resumeCommentHandling(scope, "t1")).toEqual({ ok: true, dispatched: true });
+		const loaded = await loadPrTrackingRecord(KEY);
+		expect(loaded.status).toBe("ok");
+		if (loaded.status !== "ok") {
+			throw new Error("unreachable");
+		}
+		const automation = loaded.record.commentAutomation;
+		// The replacement turn is tracked as a retry of the failed dispatch.
+		expect(automation.dispatch?.status).toBe("running");
+		expect(automation.dispatch?.retryOfDispatchId).toBe("d-failed");
+		expect(automation.dispatch?.turnRef).toMatch(/^pi:/);
+		// The retry carries the unhandled batch and marks exactly it dispatched.
+		expect(automation.lastDispatchedFeedbackFingerprint).toEqual(handledFp);
+		// When that specific turn completes, the retry settles completed.
+		await capturedPreparations[0]?.onSettled?.({ status: "completed" });
+		const settled = await loadPrTrackingRecord(KEY);
+		expect(settled.status).toBe("ok");
+		if (settled.status !== "ok") {
+			throw new Error("unreachable");
+		}
+		expect(settled.record.commentAutomation.dispatch?.status).toBe("completed");
 	});
 
 	it("resume rejects non-owner tasks and tasks without a failed dispatch", async () => {

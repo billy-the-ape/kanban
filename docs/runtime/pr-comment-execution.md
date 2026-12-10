@@ -233,6 +233,17 @@ Failed admitted turns restore their previous feedback boundary for explicit Resu
 A runtime restart never replays an accepted waiting turn automatically: it fails
 visibly for Resume, since the scheduler's in-memory queue no longer exists.
 
+When a failed turn demonstrably did its own work, Resume clears instead of
+re-dispatching: authorized execution records the PR head and the count of already
+published identities, and if a later Resume sees the head moved and a published
+identity added since, the turn pushed and replied during its own window (the #180
+sequence — a reply is a handling act even for a disagreement). Resume then
+advances the watermark to exactly the aggregate that dispatch captured and closes
+the failure; feedback that arrived since stays queued for the next scheduled
+batch. A replacement turn dispatched by Resume is recorded as a retry of the
+failed dispatch (`retryOfDispatchId`) and settles like any other accepted repair:
+its completion clears the failure and marks only the batch it carried dispatched.
+
 ## Source map
 
 - `src/pr-tracking/github-pr-client.ts`: eligibility and feedback metadata.
