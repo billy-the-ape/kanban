@@ -47,6 +47,28 @@ export const KANBAN_PREVIEW_LAUNCH_SCRIPT = "scripts/dev-full.mjs";
  */
 export const KANBAN_PREVIEW_WRITABLE_PATHS: readonly string[] = [];
 
+/**
+ * ER-05: the install scopes Kanban's dev command needs. The root install and `web-ui` are separate
+ * units (each owns a lockfile), and `dev:full` starts one process from each, so a preview that got
+ * only the root tree would fail on the first `vite` import. `node22` is the repository's
+ * `engines.node` and the tag family of the image above: it is part of the cache identity, so a tree
+ * installed under another major is never handed to this container.
+ */
+export const KANBAN_PREVIEW_DEPENDENCY_ROOTS: readonly string[] = [".", "web-ui"];
+export const KANBAN_PREVIEW_TOOLCHAINS: readonly string[] = ["node22"];
+
+/** ER-05 sidecars: Kanban's workspace state is file-backed, so it needs none. */
+export function buildKanbanPreviewDependencyPolicy(): RuntimePreviewProfile["dependencies"] {
+	return {
+		roots: [...KANBAN_PREVIEW_DEPENDENCY_ROOTS],
+		toolchains: [...KANBAN_PREVIEW_TOOLCHAINS],
+		// A task worktree normally arrives with its dependencies already prepared by the worktree
+		// dependency layer, in which case the launch adds no mounts at all. `auto` (rather than
+		// `cache_only`) is what lets a worktree that predates that layer still come up.
+		prepare: "auto",
+	};
+}
+
 /** The arguments the profile hands to `node`. Order matters only for readability. */
 export function buildKanbanPreviewLaunchArgs(): string[] {
 	return [
@@ -95,6 +117,11 @@ export function getKanbanPreviewProfile(): RuntimePreviewProfile {
 			memoryMb: 3072,
 			pids: 512,
 		},
+		// ER-05: the prep contract above, and no services or setup steps — Kanban has no database,
+		// and inventing one for a file-backed app is exactly what the plan tells operators not to do.
+		dependencies: buildKanbanPreviewDependencyPolicy(),
+		services: [],
+		setup: { migrate: null, seed: null },
 	};
 }
 

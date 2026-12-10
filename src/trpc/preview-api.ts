@@ -25,6 +25,7 @@ import type {
 	RuntimePreviewProfileSave,
 	RuntimePreviewProfileSaveRequest,
 	RuntimePreviewProfileSaveResponse,
+	RuntimePreviewResetDataResponse,
 	RuntimePreviewStatusResponse,
 	RuntimePreviewTaskOverride,
 	RuntimePreviewTaskOverrideGetResponse,
@@ -110,6 +111,12 @@ export interface PreviewApi {
 	start(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	stop(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
 	restart(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewActionResponse>;
+	/**
+	 * ER-05: the explicit data reset — the only preview mutation that can destroy anything, and the
+	 * only lane allowed to remove retained service data. It refuses while a generation is live, and it
+	 * removes only what the feature's own volume namespace names for this task.
+	 */
+	resetData(scope: PreviewServiceScope, input: RuntimePreviewTaskRequest): Promise<RuntimePreviewResetDataResponse>;
 	/**
 	 * ER-02: issue the single-use bootstrap grant for a ready generation. This is
 	 * the fourth mutation and stays a separate procedure: no read, shortcut, or
@@ -317,6 +324,10 @@ export function createPreviewApi(deps: PreviewApiDependencies): PreviewApi {
 
 		async restart(scope, input) {
 			return await deps.getService(scope).restart(input.taskId);
+		},
+
+		async resetData(scope, input) {
+			return await deps.getService(scope).resetTaskData(input.taskId);
 		},
 
 		async openGateway(scope, input, policy) {

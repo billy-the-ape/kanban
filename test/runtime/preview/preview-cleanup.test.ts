@@ -5,6 +5,7 @@
 // prove the preview's engine objects are gone. They are covered through the
 // registry — the composition root every caller shares, which memoizes the runner
 // and the per-workspace service — rather than by calling the service directly.
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { RuntimeBoardData, RuntimePreviewProfile } from "../../../src/core/api-contract";
+import { getPreviewDependencyTaskDir } from "../../../src/preview/preview-dependencies";
 import {
 	listPreviewOverrideTaskIds,
 	readPreviewTaskOverride,
@@ -95,12 +97,12 @@ async function createWorktree(taskId: string): Promise<string> {
  * board and worktree sources stubbed, which the registry itself resolves from
  * real workspace state in production.
  */
-function installService(taskIds: string[]): TaskPreviewService {
+function installService(taskIds: string[], profileOverride?: RuntimePreviewProfile): TaskPreviewService {
 	const service = new TaskPreviewService({
 		workspaceId: WORKSPACE_ID,
 		workspacePath: WORKSPACE_PATH,
 		getRunner: getPreviewRunner,
-		getProjectProfile: async () => profile,
+		getProjectProfile: async () => profileOverride ?? profile,
 		getTaskOverride: async () => null,
 		getSecretResolver: () => null,
 		readBoard: async () => boardWith(taskIds),
@@ -283,6 +285,16 @@ describe("preview cleanup lanes", () => {
 		expect(await readdir(first)).toContain("PREVIEW_BODY.txt");
 	});
 
+	it("forgetPreviewTask drops the task's dependency trees", async () => {
+		// The task's prepared trees are its own copies of dependency snapshots; once the task is
+		// forgotten they have no owner, so the task-removal lane removes them (the shared cache keeps
+		// its entries for every other task).
+		const taskDir = getPreviewDependencyTaskDir(WORKSPACE_ID, "t1");
+		await mkdir(join(taskDir, "tree-a"), { recursive: true });
+		await forgetPreviewTask(scope, "t1");
+		expect(existsSync(taskDir)).toBe(false);
+	});
+
 	it("releases a task that never had a preview without reading board or profile", async () => {
 		let boardReads = 0;
 		let profileReads = 0;
@@ -344,6 +356,44 @@ describe("preview cleanup lanes", () => {
 		expect(result.ownershipUnknown).toBe(false);
 		expect(runner.releaseCount).toBe(2);
 		expect((await listPreviewOwnershipRecords()).records).toEqual([]);
+	});
+
+	it("a drain keeps retained service data unless the caller is removing the project", async () => {
+		// Retained data survives Stop *by design*, and a Kanban restart runs the same drain: a
+		// shutdown that silently deleted every task's database would violate the mode's whole
+		// contract. Only project removal — the lane that passes `removeRetainedData` — discards it.
+		const retainedProfile: RuntimePreviewProfile = {
+			...getDefaultPreviewProfile(),
+			enabled: true,
+			command: "node",
+			args: ["server.mjs"],
+			image: "node:22-slim",
+			applicationPort: 4173,
+			services: [
+				{
+					id: "db",
+					image: "postgres:16",
+					port: 5432,
+					readiness: { command: "pg_isready", args: ["-q", "-U", "postgres"] },
+					data: { mountPath: "/var/lib/postgresql/data", mode: "retained", retentionMb: 256 },
+				},
+			],
+		};
+		const service = installService(["tdata"], retainedProfile);
+		await service.start("tdata");
+		const volume = runner.provisionedServices[0]?.volumeName ?? "";
+		expect(volume).not.toBe("");
+
+		// The shutdown-shaped drain (no option) stops the preview and keeps the database.
+		const drained = await stopPreviewsForWorkspace(scope);
+		expect(drained.stopped).toEqual(["tdata"]);
+		expect(drained.retainedData ?? null).toBeNull();
+		expect(runner.liveVolumeNames).toContain(volume);
+
+		// Project removal is the lane that discards it.
+		const removed = await stopPreviewsForWorkspace(scope, { removeRetainedData: true });
+		expect(removed.retainedData?.removed).toBe(1);
+		expect(runner.liveVolumeNames).not.toContain(volume);
 	});
 
 	it("shutdown stops live previews and reports only what it could not release", async () => {

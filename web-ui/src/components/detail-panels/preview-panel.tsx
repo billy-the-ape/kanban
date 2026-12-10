@@ -18,7 +18,17 @@
 // * **Expand is a layout change, not a reload.** The frame keeps its place in the
 //   tree and its own key, so route and form state survive the toggle.
 
-import { AlertTriangle, ExternalLink, Globe, Home, Maximize2, Minimize2, RefreshCw, RotateCw } from "lucide-react";
+import {
+	AlertTriangle,
+	Database,
+	ExternalLink,
+	Globe,
+	Home,
+	Maximize2,
+	Minimize2,
+	RefreshCw,
+	RotateCw,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { notifyError } from "@/components/app-toaster";
@@ -38,10 +48,14 @@ import {
 	describePreviewState,
 	isPreviewGenerationLive,
 	isTransientPreviewState,
+	previewDependencyLines,
 	previewFrameUrl,
 	previewMayBeStopped,
+	previewResetDisabledReason,
+	previewServiceLines,
 	previewStartDisabledReason,
 	previewStopLabel,
+	summarizePreviewLaunch,
 	summarizePreviewOverride,
 } from "@/preview/preview-view-model";
 import type { RuntimePreviewGatewayOpenResponse } from "@/runtime/types";
@@ -92,6 +106,7 @@ export function PreviewPanel({
 		restart,
 		openGateway,
 		saveOverride,
+		resetData,
 	} = usePreviewEnvironment({ workspaceId, taskId, visible });
 
 	const [authorization, setAuthorization] = useState<PreviewFrameAuthorization | null>(null);
@@ -319,6 +334,33 @@ export function PreviewPanel({
 				(state === "starting" || state === "ready"
 					? "This generation is already running. Use Restart to reconfigure it."
 					: null));
+	// ER-05: the pane shows only what the runtime reported. An empty list means there is nothing to
+	// say (a profile with no dependencies and no services), which is the ordinary ER-04 case and must
+	// not render a section full of dashes.
+	const launchSummary = useMemo(() => summarizePreviewLaunch(status), [status]);
+	const dependencyLines = useMemo(() => previewDependencyLines(status), [status]);
+	const serviceLines = useMemo(() => previewServiceLines(status), [status]);
+	// The timeline is most useful while a launch is going on or has just failed; a ready generation
+	// would otherwise carry the whole launch history under the frame forever.
+	const progressLines = useMemo(() => {
+		if (!status) {
+			return [];
+		}
+		if (status.state === "ready" || status.state === "stopped") {
+			return [];
+		}
+		return status.progress.slice(-6);
+	}, [status]);
+	const resetReason = previewResetDisabledReason(status);
+
+	const handleResetData = useCallback(() => {
+		void resetData().then((outcome) => {
+			if (!outcome.ok && outcome.message) {
+				notifyError(outcome.message);
+			}
+		});
+	}, [resetData]);
+
 	const frameReason = useMemo(() => {
 		if (!status) {
 			return null;
@@ -538,6 +580,89 @@ export function PreviewPanel({
 				<div className="flex max-h-[45%] min-h-0 shrink-0 flex-col overflow-y-auto px-2 pb-2">
 					<PreviewSection id="logs" title="Environment logs" defaultOpen>
 						<PreviewLogs logs={logs} follow={transitional} onRefresh={refresh} mobile={mobile} />
+					</PreviewSection>
+					{/* ER-05: what this launch actually did.
+
+						Whether the app started from a warm cache or paid for an install, which sidecars came
+						up, and how much data is being kept are facts only the runtime knows, and they are the
+						facts the operator needs before deciding to restart, reset, or wait. Nothing here is
+						guessed from elapsed time, and none of it is fetched by any lane but this pane's reads. */}
+					<PreviewSection id="launch-report" title="Launch report" subtitle={launchSummary?.line ?? null}>
+						{launchSummary ? (
+							<p
+								className="m-0 text-[11px] text-text-secondary"
+								data-preview-launch-summary
+								data-preview-launch-state={launchSummary.state}
+							>
+								{launchSummary.state === "warm"
+									? "Warm launch: the dependencies came from the cache, with no install and no download."
+									: launchSummary.state === "cold"
+										? "Cold launch: something was installed or had to be prepared from scratch."
+										: "Dependency preparation: see the per-root lines below for what each root did."}
+							</p>
+						) : null}
+						{dependencyLines.length > 0 ? (
+							<ul
+								className="m-0 flex flex-col gap-0.5 pl-0 text-[11px] text-text-tertiary"
+								data-preview-dependencies
+							>
+								{dependencyLines.map((line) => (
+									<li key={line}>{line}</li>
+								))}
+							</ul>
+						) : null}
+						{serviceLines.length > 0 ? (
+							<ul
+								className="m-0 flex flex-col gap-0.5 pl-0 text-[11px] text-text-tertiary"
+								data-preview-services
+							>
+								{serviceLines.map((line) => (
+									<li key={line}>{line}</li>
+								))}
+							</ul>
+						) : null}
+						{progressLines.length > 0 ? (
+							<ol
+								className="m-0 flex flex-col gap-0.5 pl-4 text-[11px] text-text-tertiary"
+								data-preview-progress
+							>
+								{progressLines.map((entry) => (
+									// `at`+`stage` alone collide: dependency preparation appends one
+									// `dependencies_preparing` entry per root in a synchronous loop, so a
+									// multi-root profile shares a timestamp and stage across rows. The
+									// message is stable across polls (the list is a sliding window), so it
+									// keeps keys unique without the remount churn an index key would cause.
+									<li key={`${entry.at}-${entry.stage}-${entry.message}`}>{entry.message}</li>
+								))}
+							</ol>
+						) : null}
+						{status?.retainedQuotaMb ? (
+							<div className="flex items-center gap-1.5" data-preview-retained>
+								<Database size={11} />
+								<span className="text-[11px] text-text-tertiary">
+									Retained service data: {status.retainedQuotaMb} MB declared budget
+								</span>
+								<Tooltip
+									content={
+										resetReason ??
+										"Delete this task's retained service data. The next Start seeds a fresh copy; other tasks using this profile keep theirs."
+									}
+									side="bottom"
+								>
+									<Button
+										variant="ghost"
+										size="sm"
+										className="h-5 px-1.5 text-[11px]"
+										icon={<RotateCw size={11} />}
+										disabled={resetReason !== null || isPendingAction("reset")}
+										onClick={handleResetData}
+										data-preview-reset-data
+									>
+										Reset data
+									</Button>
+								</Tooltip>
+							</div>
+						) : null}
 					</PreviewSection>
 					<PreviewSection
 						id="environment"

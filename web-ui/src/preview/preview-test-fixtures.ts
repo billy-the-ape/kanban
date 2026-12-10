@@ -30,6 +30,11 @@ export function makePreviewProfile(overrides: Partial<RuntimePreviewProfile> = {
 		writablePaths: [],
 		env: [{ kind: "plain", name: "API_URL", value: "http://127.0.0.1:9000" }],
 		limits: { cpus: 1, memoryMb: 1024, pids: 256 },
+		// ER-05: the ER-04 fixture shape — no dependency roots, no sidecars, no setup steps. A pane
+		// rendering this must show the ER-04 surface, not empty service rows.
+		dependencies: { roots: [], toolchains: [], prepare: "auto" },
+		services: [],
+		setup: { migrate: null, seed: null },
 		...overrides,
 	};
 }
@@ -62,6 +67,13 @@ export function makePreviewStatus(overrides: Partial<RuntimePreviewStatusRespons
 		gatewayError: null,
 		logLines: 0,
 		logsTruncated: false,
+		// ER-05: an absent generation has nothing on its timeline, nothing prepared, no sidecars, and
+		// no retained data. The pane renders these rows only when they carry something, and a fixture
+		// that omitted them instead of emptying them is how a new required field crashes the pane.
+		progress: [],
+		dependencies: [],
+		services: [],
+		retainedQuotaMb: null,
 		...overrides,
 	};
 }
@@ -88,6 +100,9 @@ export function makePreviewEffective(
 				{ name: "API_URL", kind: "plain", value: "http://127.0.0.1:9000", secretRef: null, resolved: true },
 				{ name: "DB_PASSWORD", kind: "secret_ref", value: null, secretRef: "dev/db-password", resolved: true },
 			],
+			dependencies: { roots: [], toolchains: [], prepare: "auto" },
+			services: [],
+			setup: { migrate: null, seed: null },
 		},
 		issues: [],
 		secretResolverConfigured: true,

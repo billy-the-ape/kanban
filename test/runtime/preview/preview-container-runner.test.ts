@@ -12,11 +12,14 @@ import {
 	buildContainerFollowLogsCommand,
 	buildContainerListByTokenCommand,
 	buildContainerProbeCommand,
+	buildContainerRemoveCommand,
 	buildEngineVersionCommand,
 	buildNetworkCreateCommand,
 	buildNetworkListCommand,
 	buildPreviewLabels,
 	buildPreviewProbeUrl,
+	buildServiceCreateCommand,
+	buildVolumeInspectCommand,
 	PREVIEW_PROBE_SCRIPT,
 	parseIdNameStateLines,
 } from "../../../src/preview/preview-container-argv";
@@ -24,6 +27,7 @@ import {
 	createPreviewContainerRunner,
 	type PreviewAttachedInput,
 	type PreviewContainerRunnerOptions,
+	type PreviewEnvFileWriter,
 	writePreviewEnvFile,
 } from "../../../src/preview/preview-container-runner";
 import type { PreviewOwnershipRecord } from "../../../src/preview/preview-ownership";
@@ -31,6 +35,7 @@ import {
 	PREVIEW_LABEL_TOKEN,
 	type PreviewCommandInput,
 	type PreviewCommandResult,
+	type PreviewServiceRequest,
 	type PreviewStartedHandle,
 } from "../../../src/preview/preview-runner";
 
@@ -54,6 +59,9 @@ const profile: RuntimePreviewEffectiveProfile = {
 	env: [],
 	writablePaths: ["tmp"],
 	limits: { cpus: 1.5, memoryMb: 1024, pids: 128 },
+	dependencies: { roots: [], toolchains: [], prepare: "auto" },
+	services: [],
+	setup: { migrate: null, seed: null },
 };
 
 const createInput = {
@@ -260,6 +268,112 @@ describe("preview container argv", () => {
 		expect(args.at(-1)).toBe(createInput.networkName);
 	});
 
+	it("gives the service container the network alias the app resolves it by", () => {
+		// Docker and podman resolve user-defined-network names by container name or network alias —
+		// never by the container's `--hostname`, which every service in a generation shares. Without
+		// the alias the generated `<PREFIX>_HOST` (the service's profile id) names nothing.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: [],
+		});
+		const aliasIndex = args.indexOf("--network-alias");
+		expect(aliasIndex).toBeGreaterThan(-1);
+		expect(args[aliasIndex + 1]).toBe("db");
+	});
+
+	it("gives the service container the entrypoint capabilities a database image initializes with", () => {
+		// The official postgres, mysql/mariadb, redis and mongo entrypoints start as root, chown
+		// their data directory, and then drop privileges with gosu/setpriv. With `--cap-drop ALL`
+		// and nothing added back the container exits at start (`chown: ... Operation not permitted`),
+		// and the readiness probe only notices after the full readiness timeout. The minimal set is
+		// what those entrypoints need — nothing host-facing is added back.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: [],
+		});
+		const added: string[] = [];
+		for (let index = 0; index < args.length - 1; index += 1) {
+			if (args[index] === "--cap-add") {
+				added.push(args[index + 1]);
+			}
+		}
+		expect(added).toEqual(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]);
+		const dropIndex = args.indexOf("--cap-drop");
+		expect(args[dropIndex + 1]).toBe("ALL");
+		// Still no privilege escalation and no published port: the caps only cover the entrypoint's
+		// own chown-and-hand-over.
+		expect(args).toContain("no-new-privileges");
+		expect(args).not.toContain("--publish");
+		expect(args).not.toContain("--privileged");
+	});
+
+	it("passes a service's declared args even when the command is the image's own", () => {
+		// An empty command means "the image's own entrypoint", not "no arguments": everything after
+		// the image is positional (the `--` terminates flag parsing), and the engines hand it to the
+		// entrypoint. Dropping declared args silently would run the image's defaults instead.
+		const { args } = buildServiceCreateCommand("podman", {
+			containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+			networkName: createInput.networkName,
+			networkAlias: "db",
+			image: "postgres:16",
+			labels: createInput.labels,
+			volumeName: null,
+			volumeMountPath: null,
+			envFile: "/tmp/preview-env/db.env",
+			containerHome: "/home/preview",
+			limits: { cpus: 1, memoryMb: 512, pids: 64 },
+			stopGraceSeconds: 10,
+			command: "",
+			args: ["-c", "listen_addresses=*"],
+		});
+		const separator = args.indexOf("--");
+		expect(separator).toBeGreaterThan(-1);
+		expect(args[separator + 1]).toBe("postgres:16");
+		expect(args[separator + 2]).toBe("-c");
+		expect(args[separator + 3]).toBe("listen_addresses=*");
+	});
+
+	it("removes a container together with its anonymous volumes", () => {
+		// Without `--volumes`, an image's VOLUME directives leave anonymous volumes that outlive
+		// the container and accumulate across launches of the same image. Named volumes are
+		// unaffected by the flag and stay the ownership lane's to release from the record.
+		expect(buildContainerRemoveCommand("docker", "abc123").args).toEqual(["rm", "--force", "--volumes", "abc123"]);
+		expect(buildContainerRemoveCommand("podman", "abc123").args).toEqual(["rm", "--force", "--volumes", "abc123"]);
+	});
+
+	it("proves a volume exists without a flag the engines do not have", () => {
+		// `--type` belongs to the top-level `inspect`, not `volume inspect`: both engines answer it
+		// with `unknown flag`, which would make the retained-volume create-then-explain impossible
+		// and fail the second launch of every task with retained data.
+		const { args } = buildVolumeInspectCommand("docker", "kanban-preview-retained-volume");
+		expect(args.slice(0, 2)).toEqual(["volume", "inspect"]);
+		expect(args).not.toContain("--type");
+		expect(args).toContain("-f");
+		expect(args.at(-1)).toBe("kanban-preview-retained-volume");
+	});
+
 	it("probes readiness from inside the private network, never from the host", () => {
 		const url = buildPreviewProbeUrl(5174, "/health/live");
 		expect(url).toBe("http://127.0.0.1:5174/health/live");
@@ -399,6 +513,36 @@ const NO_EVENTS = {
 	onExit: () => undefined,
 	signal: new AbortController().signal,
 };
+
+/** The provision/step events the service lanes take; a fresh signal per use keeps tests isolated. */
+function provisionEvents(): { onLog: () => undefined; signal: AbortSignal } {
+	return { onLog: () => undefined, signal: new AbortController().signal };
+}
+
+const fakeEnvFile: PreviewEnvFileWriter = async () => ({
+	path: "/tmp/kanban-preview-fake.env",
+	dispose: async () => undefined,
+});
+
+function previewServiceRequest(overrides: Partial<PreviewServiceRequest> = {}): PreviewServiceRequest {
+	return {
+		id: "db",
+		image: "postgres:16",
+		command: "postgres",
+		args: ["-c", "listen_addresses=*"],
+		port: 5432,
+		containerName: "kanban-preview-svc-a1b2c3d4e5f6-aaaaa11111-db",
+		host: "db",
+		volumeName: null,
+		volumeMountPath: null,
+		retainedVolume: false,
+		env: { POSTGRES_PASSWORD: "generated-secret" },
+		readinessCommand: "pg_isready",
+		readinessArgs: ["-U", "postgres"],
+		readinessTimeoutMs: 30_000,
+		...overrides,
+	};
+}
 
 describe("preview container runner process handling", () => {
 	it("refuses to launch before an engine has been probed", async () => {
@@ -801,7 +945,7 @@ describe("preview container runner process handling", () => {
 			},
 		]);
 		expect(outcome?.action).toBe("released");
-		expect(stub.commands.some((entry) => entry.includes(" rm --force c1"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes(" rm --force --volumes c1"))).toBe(true);
 		expect(stub.commands.some((entry) => entry.includes(" start "))).toBe(false);
 		expect(stub.commands.some((entry) => entry.includes(" run "))).toBe(false);
 	});
@@ -879,6 +1023,145 @@ describe("preview container runner process handling", () => {
 		expect(outcome?.action).toBe("blocked");
 		expect(outcome?.detail).toContain("token");
 		expect(stub.commands.some((entry) => entry.includes(" rm "))).toBe(false);
+	});
+
+	it("fails a service whose container exited at startup instead of waiting out the readiness timeout", async () => {
+		// A database image whose entrypoint dies at start (the capability story in the argv suite)
+		// fails every readiness probe with the same generic exec error. Without a state check the
+		// launch burns the full readiness timeout to report it; one `inspect` says why in one step.
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("svccontainer123");
+				}
+				if (args[0] === "exec") {
+					return fail("OCI runtime exec failed: container not running", 125);
+				}
+				if (args[0] === "inspect") {
+					return ok("exited|1|false|");
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+			writeEnvFile: fakeEnvFile,
+		});
+		await expect(
+			runner.provisionServices(
+				{
+					scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+					generationId: GENERATION_ID,
+					ownershipToken: OWNERSHIP_TOKEN,
+					networkName: createInput.networkName,
+					// Far beyond any test budget: if the loop waited this out instead of failing
+					// fast, the test would time out rather than assert the error.
+					services: [previewServiceRequest({ readinessTimeoutMs: 600_000 })],
+					limits: createInput.limits,
+				},
+				provisionEvents(),
+			),
+		).rejects.toThrow(/container exited with exit code 1/);
+		// Exactly one state read answered for the whole loop.
+		expect(stub.commands.filter((entry) => entry.startsWith("podman inspect")).length).toBe(1);
+	});
+});
+
+describe("preview container runner network ordering", () => {
+	const PROVISION_EVENTS = provisionEvents();
+
+	// ER-05: service containers and setup runs attach to the generation network *before* the app
+	// container's `launch` runs, so the network must be ensured at those entry points too — and
+	// `network create` must tolerate a name an earlier lane already created.
+	it("creates the generation network before the first service container attaches", async () => {
+		const stub = createEngineStub({
+			responses: (args) => (args[0] === "create" ? ok("svccontainer123") : null),
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			openAttached: () => undefined,
+			writeEnvFile: fakeEnvFile,
+		});
+		const handles = await runner.provisionServices(
+			{
+				scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+				generationId: GENERATION_ID,
+				ownershipToken: OWNERSHIP_TOKEN,
+				networkName: createInput.networkName,
+				services: [previewServiceRequest()],
+				limits: createInput.limits,
+			},
+			PROVISION_EVENTS,
+		);
+		expect(handles).toHaveLength(1);
+		const order = stub.commands.map((entry) => entry.split(" ").slice(0, 2).join(" "));
+		const firstNetworkStep = order.indexOf("podman network");
+		const serviceCreateStep = order.indexOf("podman create");
+		expect(firstNetworkStep).toBeGreaterThanOrEqual(0);
+		expect(firstNetworkStep).toBeLessThan(serviceCreateStep);
+		expect(stub.commands.some((entry) => entry.startsWith("podman network create"))).toBe(true);
+	});
+
+	it("creates the generation network before a setup step runs as its own container", async () => {
+		const stub = createEngineStub({ responses: () => null });
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			writeEnvFile: fakeEnvFile,
+		});
+		const result = await runner.runSetupStep(
+			{
+				name: "migrate",
+				containerName: "kanban-preview-setup-a1b2c3d4e5f6-aaaaa11111-migrate-b3c4d5e6",
+				generationId: GENERATION_ID,
+				image: "node:22-slim",
+				command: "npm",
+				args: ["run", "migrate"],
+				workdir: "/srv/preview",
+				mounts: createInput.mounts,
+				networkName: createInput.networkName,
+				ownershipToken: OWNERSHIP_TOKEN,
+				scope: { workspaceId: WORKSPACE_ID, workspacePath: "/repo/alpha", taskId: TASK_ID },
+				env: { DB_PASSWORD: "generated-secret" },
+				limits: createInput.limits,
+				timeoutMs: 30_000,
+				execInContainer: null,
+			},
+			PROVISION_EVENTS,
+		);
+		expect(result.ok).toBe(true);
+		const order = stub.commands.map((entry) => entry.split(" ").slice(0, 2).join(" "));
+		const firstNetworkStep = order.indexOf("podman network");
+		const runStep = order.indexOf("podman run");
+		expect(firstNetworkStep).toBeGreaterThanOrEqual(0);
+		expect(firstNetworkStep).toBeLessThan(runStep);
+	});
+
+	it("reuses a network an earlier lane already created instead of failing the launch", async () => {
+		const stub = createEngineStub({
+			responses: (args) => {
+				if (args[0] === "create") {
+					return ok("containerid123");
+				}
+				if (args[0] === "network" && args[1] === "ls") {
+					return ok(createInput.networkName);
+				}
+				return null;
+			},
+		});
+		const runner = createPreviewContainerRunner({
+			engine: "podman",
+			runCommand: stub.runCommand,
+			writeEnvFile: fakeEnvFile,
+		});
+		const handle = await runner.launch(launchRequest(), NO_EVENTS);
+		expect(handle.backendId).toBe("containerid123");
+		// The listing proves the network exists, so no second `network create` is issued.
+		expect(stub.commands.some((entry) => entry.startsWith("podman network create"))).toBe(false);
+		expect(stub.commands.some((entry) => entry.startsWith("podman network ls"))).toBe(true);
 	});
 });
 
@@ -1239,7 +1522,7 @@ describe("launch cancellation and recorded engines", () => {
 		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
 		const [outcome] = await runner.reconcileOrphans([orphanRecord("docker")]);
 		expect(outcome?.action).toBe("released");
-		expect(stub.commands.some((entry) => entry.includes("docker rm --force c9"))).toBe(true);
+		expect(stub.commands.some((entry) => entry.includes("docker rm --force --volumes c9"))).toBe(true);
 		// Narrowed to the recorded engine: no scan of the preferred one.
 		expect(stub.commands.some((entry) => entry.startsWith("podman ps"))).toBe(false);
 	});
@@ -1267,5 +1550,77 @@ describe("launch cancellation and recorded engines", () => {
 		expect(outcome?.action).toBe("absent");
 		expect(stub.commands.some((entry) => entry.startsWith("podman ps"))).toBe(true);
 		expect(stub.commands.some((entry) => entry.startsWith("docker ps"))).toBe(true);
+	});
+});
+
+describe("preview container runner retained-data engine scan", () => {
+	// ER-05: retained volumes record no engine, so the cleanup must ask every engine the host could
+	// provide — and treat an installed-but-unaskable engine as unproven absence, while an engine
+	// that is not installed cannot hold data and must not block a single-engine or engine-less host.
+	it("finds a retained volume under an engine that is not the preferred one", async () => {
+		const stub = engineAwareStub((engine, args) => {
+			if (args[0] === "version") {
+				return ok(`${engine} 5.0`);
+			}
+			if (args[0] === "volume" && args[1] === "ls") {
+				// The volume lives under docker; `auto` resolves podman as the preferred engine.
+				return engine === "docker" ? ok("kanban-preview-vol-ws-alpha-t1-db") : ok("");
+			}
+			return ok("");
+		});
+		const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+		expect((await runner.inspectAvailability()).ok).toBe(true);
+
+		const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+		expect(result.blocked).toBe(false);
+		expect(result.removed).toBe(1);
+		// The scan reached docker (where the volume actually is), not just the preferred podman.
+		expect(stub.commands.some((entry) => entry.startsWith("docker volume ls"))).toBe(true);
+		expect(
+			stub.commands.some((entry) => entry.startsWith("docker volume remove kanban-preview-vol-ws-alpha-t1-db")),
+		).toBe(true);
+	});
+
+	it("blocks when an installed engine cannot be asked, rather than claim nothing retained", async () => {
+		const binDir = await mkdtemp(join(tmpdir(), "kanban-preview-retained-bin-"));
+		await writeFile(join(binDir, "docker"), "#!/bin/sh\nexit 1\n", "utf8");
+		await chmod(join(binDir, "docker"), 0o755);
+		const previousPath = process.env.PATH;
+		process.env.PATH = binDir;
+		try {
+			const stub = engineAwareStub((engine, args) => {
+				if (args[0] === "version") {
+					return engine === "docker" ? fail("docker: cannot connect to the Docker daemon", 1) : ok("podman 5.0");
+				}
+				return ok("");
+			});
+			const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+			const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+			// podman answered with nothing, but docker is installed and could not be asked, so its
+			// retained volumes are not proven absent and the cleanup must not report success.
+			expect(result.blocked).toBe(true);
+			expect(result.reason ?? "").toContain("docker");
+		} finally {
+			process.env.PATH = previousPath;
+			await rm(binDir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not block when the engine that cannot be asked is not installed at all", async () => {
+		// A host with no container engine has nothing that could hold retained data. Blocking here
+		// would make project removal impossible on every engine-less host.
+		const binDir = await mkdtemp(join(tmpdir(), "kanban-preview-retained-empty-bin-"));
+		const previousPath = process.env.PATH;
+		process.env.PATH = binDir;
+		try {
+			const stub = engineAwareStub(() => fail("command not found", 127));
+			const runner = createPreviewContainerRunner({ engine: "auto", runCommand: stub.runCommand });
+			const result = await runner.removeRetainedServiceData({ workspaceId: "ws-alpha" });
+			expect(result.blocked).toBe(false);
+			expect(result.removed).toBe(0);
+		} finally {
+			process.env.PATH = previousPath;
+			await rm(binDir, { recursive: true, force: true });
+		}
 	});
 });

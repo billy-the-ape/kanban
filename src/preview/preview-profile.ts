@@ -17,31 +17,60 @@ import {
 	PREVIEW_DEFAULT_LIMIT_MEMORY_MB,
 	PREVIEW_DEFAULT_LIMIT_PIDS,
 	PREVIEW_DEFAULT_READINESS_TIMEOUT_MS,
+	PREVIEW_DEFAULT_SERVICE_READINESS_TIMEOUT_MS,
+	PREVIEW_DEFAULT_SETUP_STEP_TIMEOUT_MS,
 	PREVIEW_MAX_APPLICATION_PORT,
 	PREVIEW_MAX_COMMAND_ARGS,
+	PREVIEW_MAX_DATA_RETENTION_MB,
+	PREVIEW_MAX_DEPENDENCY_ROOTS,
 	PREVIEW_MAX_ENV_ENTRIES,
 	PREVIEW_MAX_LIMIT_CPUS,
 	PREVIEW_MAX_LIMIT_MEMORY_MB,
 	PREVIEW_MAX_LIMIT_PIDS,
 	PREVIEW_MAX_READINESS_TIMEOUT_MS,
+	PREVIEW_MAX_SERVICE_ENV_ENTRIES,
+	PREVIEW_MAX_SERVICE_PORT,
+	PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS,
+	PREVIEW_MAX_SERVICES,
+	PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS,
+	PREVIEW_MAX_TOOLCHAINS,
 	PREVIEW_MAX_WRITABLE_PATHS,
 	PREVIEW_MIN_APPLICATION_PORT,
+	PREVIEW_MIN_DATA_RETENTION_MB,
 	PREVIEW_MIN_LIMIT_CPUS,
 	PREVIEW_MIN_LIMIT_MEMORY_MB,
 	PREVIEW_MIN_LIMIT_PIDS,
 	PREVIEW_MIN_READINESS_TIMEOUT_MS,
+	PREVIEW_MIN_SERVICE_PORT,
+	PREVIEW_MIN_SERVICE_READINESS_TIMEOUT_MS,
+	PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS,
 	PREVIEW_PROFILE_SCHEMA_VERSION,
+	type RuntimePreviewDependencyPolicy,
 	type RuntimePreviewEffectiveProfile,
 	type RuntimePreviewEnvEntry,
 	type RuntimePreviewIssue,
 	type RuntimePreviewProfile,
 	type RuntimePreviewProfileSave,
 	type RuntimePreviewResourceLimits,
+	type RuntimePreviewService,
+	type RuntimePreviewSetupStep,
 	type RuntimePreviewTaskOverride,
 	runtimePreviewProfileSaveSchema,
 	runtimePreviewProfileSchema,
 	runtimePreviewTaskOverrideSaveSchema,
 } from "../core/api-contract";
+import {
+	buildPreviewServiceEnvGuard,
+	getDefaultPreviewDependencyPolicy,
+	isSafePreviewContainerPath,
+	isSafePreviewCredentialName,
+	isSafePreviewEnvPrefix,
+	isSafePreviewServiceId,
+	isSafePreviewUrlScheme,
+	planPreviewDependencies,
+	planPreviewServices,
+	planPreviewSetup,
+} from "./preview-services";
 
 /** A per-task override may not name the runner image or raise resource limits. */
 export const PREVIEW_ABSENT_DIRECTORY = ".";
@@ -148,6 +177,10 @@ const KNOWN_PREVIEW_PROFILE_KEYS = new Set<string>([
 	"writablePaths",
 	"env",
 	"limits",
+	// ER-05: a profile that only declares a service is still a preview profile.
+	"dependencies",
+	"services",
+	"setup",
 ]);
 
 export interface PreviewProfileValidationOptions {
@@ -190,6 +223,11 @@ export function getDefaultPreviewProfile(): RuntimePreviewProfile {
 		writablePaths: [],
 		env: [],
 		limits: {},
+		// ER-05: the defaults are the "single app, no sidecars" shape ER-04 shipped, so a project
+		// that never declared a service launches exactly as it did before this contract existed.
+		dependencies: getDefaultPreviewDependencyPolicy(),
+		services: [],
+		setup: { migrate: null, seed: null },
 	};
 }
 
@@ -363,14 +401,30 @@ function validateEnvEntries(
 	issues: RuntimePreviewIssue[],
 	env: readonly RuntimePreviewEnvEntry[],
 	options: PreviewProfileValidationOptions,
+	scope: {
+		field?: string;
+		maxEntries?: number;
+		/** ER-05: refuses the names this profile's own services own (see `buildPreviewServiceEnvGuard`). */
+		serviceOwned?: (name: string) => boolean;
+	} = {},
 ): void {
-	if (env.length > PREVIEW_MAX_ENV_ENTRIES) {
-		issue(issues, "env", `declares ${env.length} variables, above the ${PREVIEW_MAX_ENV_ENTRIES} limit.`);
+	const field = scope.field ?? "env";
+	const maxEntries = scope.maxEntries ?? PREVIEW_MAX_ENV_ENTRIES;
+	if (env.length > maxEntries) {
+		issue(issues, field, `declares ${env.length} variables, above the ${maxEntries} limit.`);
 	}
 	const seen = new Set<string>();
 	env.forEach((entry, index) => {
 		if (!ENV_NAME_PATTERN.test(entry?.name ?? "")) {
-			issue(issues, `env[${index}]`, `"${entry?.name ?? ""}" is not a valid environment variable name.`);
+			issue(issues, `${field}[${index}]`, `"${entry?.name ?? ""}" is not a valid environment variable name.`);
+			return;
+		}
+		if (scope.serviceOwned?.(entry.name)) {
+			issue(
+				issues,
+				`${field}[${index}]`,
+				`"${entry.name}" is set by the preview's own services (a network location or a generated credential) and cannot be declared here.`,
+			);
 			return;
 		}
 		if (isReservedPreviewEnvName(entry.name)) {
@@ -415,8 +469,366 @@ function validateEnvEntries(
 	});
 }
 
-/** Report every problem in one pass so an operator fixes the profile in one edit. */
-export function inspectPreviewProfile(
+/**
+ * ER-05: the dependency-preparation contract.
+ *
+ * `roots` are install scopes inside the task worktree, so the same path rules as a writable path
+ * apply (`.` is allowed here — the repository root *is* an install scope — but `.git` never is).
+ * `toolchains` name what the runner image provides and take part in the cache identity, so they are
+ * restricted to a shape that cannot smuggle a path or a flag into a cache key.
+ */
+function validatePreviewDependencyPolicy(
+	issues: RuntimePreviewIssue[],
+	policy: RuntimePreviewDependencyPolicy | undefined,
+): void {
+	if (policy === undefined) {
+		return;
+	}
+	const roots = policy.roots ?? [];
+	if (roots.length > PREVIEW_MAX_DEPENDENCY_ROOTS) {
+		issue(
+			issues,
+			"dependencies.roots",
+			`declares ${roots.length} roots, above the ${PREVIEW_MAX_DEPENDENCY_ROOTS} limit.`,
+		);
+	}
+	const seenRoots = new Set<string>();
+	roots.forEach((root, index) => {
+		const field = `dependencies.roots[${index}]`;
+		if (!isSafePreviewRelativePath(root)) {
+			issue(issues, field, "must be a path inside the task worktree (relative, no `..`, no absolute path).");
+			return;
+		}
+		if (previewPathSegments(root).some((segment) => segment === ".git")) {
+			issue(issues, field, "may not be inside `.git`.");
+			return;
+		}
+		const key = previewPathSegments(root).join("/");
+		if (seenRoots.has(key)) {
+			issue(issues, field, `names "${root}" more than once.`);
+			return;
+		}
+		seenRoots.add(key);
+	});
+	const toolchains = policy.toolchains ?? [];
+	if (toolchains.length > PREVIEW_MAX_TOOLCHAINS) {
+		issue(
+			issues,
+			"dependencies.toolchains",
+			`declares ${toolchains.length} toolchains, above the ${PREVIEW_MAX_TOOLCHAINS} limit.`,
+		);
+	}
+	toolchains.forEach((toolchain, index) => {
+		if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/.test(toolchain) || toolchain.includes("..")) {
+			issue(
+				issues,
+				`dependencies.toolchains[${index}]`,
+				`"${toolchain}" must be a short toolchain name such as \`node22\` (it becomes part of a cache key).`,
+			);
+		}
+	});
+}
+
+/**
+ * ER-05: one declared sidecar.
+ *
+ * The image rule is the load-bearing one: an untagged or `:latest` image means "whatever this host
+ * pulled last", and a service whose database version can change between two launches of the same
+ * profile has no reproducible test data, so both are refused. A credentialed service must name a
+ * port, because a credential with no port cannot be connected to and would hide a mistake behind a
+ * generated URL nobody can use.
+ */
+function validatePreviewService(
+	issues: RuntimePreviewIssue[],
+	service: RuntimePreviewService,
+	index: number,
+	options: PreviewProfileValidationOptions,
+	serviceGuard: (name: string) => boolean,
+): void {
+	const where = `services[${index}]`;
+	const id = service.id ?? "";
+	if (!isSafePreviewServiceId(id)) {
+		issue(
+			issues,
+			`${where}.id`,
+			`"${id}" must be a lowercase hostname slug (letters, digits, hyphens, starting with a letter) — it is the name the app connects to.`,
+		);
+	}
+	const image = service.image?.trim() ?? "";
+	if (image.length === 0) {
+		issue(issues, `${where}.image`, "is required: name the service image to run.");
+	} else if (!IMAGE_NAME_PATTERN.test(image) || image.includes("..")) {
+		issue(issues, `${where}.image`, `"${image}" is not a valid image reference.`);
+	} else if (!image.includes("@") && !/:[^:/]+$/.test(image)) {
+		issue(
+			issues,
+			`${where}.image`,
+			`"${image}" is not pinned: name a tag (\`postgres:17-bookworm\`) or a digest, or the database version could change between two launches of the same profile.`,
+		);
+	} else if (/:latest$/.test(image)) {
+		issue(
+			issues,
+			`${where}.image`,
+			`"${image}" moves under the profile: pin a specific version so seeded data stays reproducible.`,
+		);
+	}
+	const command = service.command ?? "";
+	if (command.trim().length > 0 && !isSafePreviewExecutable(command)) {
+		issue(
+			issues,
+			`${where}.command`,
+			`"${command}" is not allowed: leave it empty to use the image's own entrypoint, or name an executable with no shell metacharacters.`,
+		);
+	}
+	if ((service.args ?? []).some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+		issue(issues, `${where}.args`, "must be strings without NUL characters.");
+	}
+	const port = service.port;
+	if (port === null || port === undefined) {
+		issue(
+			issues,
+			`${where}.port`,
+			"is required: name the TCP port the app connects to inside the generation network.",
+		);
+	} else if (!Number.isInteger(port) || port < PREVIEW_MIN_SERVICE_PORT || port > PREVIEW_MAX_SERVICE_PORT) {
+		issue(
+			issues,
+			`${where}.port`,
+			`must be an integer between ${PREVIEW_MIN_SERVICE_PORT} and ${PREVIEW_MAX_SERVICE_PORT}.`,
+		);
+	}
+	const readinessCommand = service.readiness?.command ?? "";
+	if (readinessCommand.trim().length === 0) {
+		issue(
+			issues,
+			`${where}.readiness.command`,
+			"is required: name a command to exec inside the service container whose exit code answers readiness (`pg_isready`, `redis-cli ping`).",
+		);
+	} else if (!isSafePreviewExecutable(readinessCommand)) {
+		issue(
+			issues,
+			`${where}.readiness.command`,
+			`"${readinessCommand}" is not allowed: use an image-resolved executable name with no shell metacharacters.`,
+		);
+	}
+	const readinessTimeout = service.readiness?.timeoutMs ?? PREVIEW_DEFAULT_SERVICE_READINESS_TIMEOUT_MS;
+	if (
+		!Number.isInteger(readinessTimeout) ||
+		readinessTimeout < PREVIEW_MIN_SERVICE_READINESS_TIMEOUT_MS ||
+		readinessTimeout > PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS
+	) {
+		issue(
+			issues,
+			`${where}.readiness.timeoutMs`,
+			`must be an integer between ${PREVIEW_MIN_SERVICE_READINESS_TIMEOUT_MS} and ${PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS}.`,
+		);
+	}
+	validateEnvEntries(issues, service.env ?? [], options, {
+		field: `${where}.env`,
+		maxEntries: PREVIEW_MAX_SERVICE_ENV_ENTRIES,
+		// A service container's own environment is where a profile could still name an endpoint or
+		// overwrite a generated credential, so the same guard applies here as to the app's env —
+		// applied across every declared service, since one service shadowing another's coordinates
+		// is exactly as confusing as shadowing them from the profile.
+		serviceOwned: serviceGuard,
+	});
+	validatePreviewServiceData(issues, service, index, where);
+	validatePreviewServiceCredentials(issues, service, index, where);
+}
+
+function validatePreviewServiceData(
+	issues: RuntimePreviewIssue[],
+	service: RuntimePreviewService,
+	_index: number,
+	where: string,
+): void {
+	const data = service.data;
+	if (data === null) {
+		issue(
+			issues,
+			`${where}.data`,
+			"must name where the service keeps its data (`{ mountPath, mode }`), or be omitted when the service holds none.",
+		);
+		return;
+	}
+	if (data === undefined) {
+		return;
+	}
+	const mountPath = data.mountPath ?? "";
+	if (!isSafePreviewContainerPath(mountPath)) {
+		issue(
+			issues,
+			`${where}.data.mountPath`,
+			`"${mountPath}" must be an absolute path inside the service image (for example \`/var/lib/postgresql/data\`) — service data is never a worktree path.`,
+		);
+	}
+	const mode = data.mode ?? "ephemeral";
+	if (mode !== "ephemeral" && mode !== "retained") {
+		issue(issues, `${where}.data.mode`, `"${mode}" must be \`ephemeral\` or \`retained\`.`);
+	}
+	if (mode === "ephemeral" && data.retentionMb !== null && data.retentionMb !== undefined) {
+		issue(
+			issues,
+			`${where}.data.retentionMb`,
+			"only applies to a `retained` service: an ephemeral volume is removed with the generation, so it cannot be quota-bound.",
+		);
+	}
+	if (mode === "retained" && data.retentionMb !== null && data.retentionMb !== undefined) {
+		if (
+			!Number.isInteger(data.retentionMb) ||
+			data.retentionMb < PREVIEW_MIN_DATA_RETENTION_MB ||
+			data.retentionMb > PREVIEW_MAX_DATA_RETENTION_MB
+		) {
+			issue(
+				issues,
+				`${where}.data.retentionMb`,
+				`must be an integer between ${PREVIEW_MIN_DATA_RETENTION_MB} and ${PREVIEW_MAX_DATA_RETENTION_MB}.`,
+			);
+		}
+	}
+}
+
+function validatePreviewServiceCredentials(
+	issues: RuntimePreviewIssue[],
+	service: RuntimePreviewService,
+	_index: number,
+	where: string,
+): void {
+	const credentials = service.credentials;
+	if (credentials === null) {
+		issue(
+			issues,
+			`${where}.credentials`,
+			"must name the user and database the runner generates an ephemeral password for, or be omitted when the service needs none.",
+		);
+		return;
+	}
+	if (credentials === undefined) {
+		return;
+	}
+	if (!isSafePreviewCredentialName(credentials.username ?? "")) {
+		issue(
+			issues,
+			`${where}.credentials.username`,
+			`"${credentials.username ?? ""}" must be a plain identifier (letters, digits, underscores).`,
+		);
+	}
+	if (!isSafePreviewCredentialName(credentials.database ?? "")) {
+		issue(
+			issues,
+			`${where}.credentials.database`,
+			`"${credentials.database ?? ""}" must be a plain identifier (letters, digits, underscores).`,
+		);
+	}
+	if (credentials.prefix !== null && credentials.prefix !== undefined && !isSafePreviewEnvPrefix(credentials.prefix)) {
+		issue(
+			issues,
+			`${where}.credentials.prefix`,
+			`"${credentials.prefix}" must be an upper-case environment-variable prefix such as \`POSTGRES\`.`,
+		);
+	}
+	if (
+		credentials.urlScheme !== null &&
+		credentials.urlScheme !== undefined &&
+		!isSafePreviewUrlScheme(credentials.urlScheme)
+	) {
+		issue(
+			issues,
+			`${where}.credentials.urlScheme`,
+			`"${credentials.urlScheme}" must be a URL scheme such as \`postgresql\` — a scheme only, never an address.`,
+		);
+	}
+	if (service.port === null || service.port === undefined) {
+		issue(
+			issues,
+			`${where}.credentials`,
+			"needs `port` on the service: a generated credential with no port cannot be connected to.",
+		);
+	}
+}
+
+function validatePreviewSetupStep(
+	issues: RuntimePreviewIssue[],
+	step: RuntimePreviewSetupStep | null | undefined,
+	name: "migrate" | "seed",
+	serviceIds: readonly string[],
+): void {
+	if (step === null || step === undefined) {
+		return;
+	}
+	const where = `setup.${name}`;
+	const command = step.command ?? "";
+	if (command.trim().length === 0) {
+		issue(issues, `${where}.command`, "is required: name the command to run, or omit the step.");
+	} else if (!isSafePreviewExecutable(command)) {
+		issue(
+			issues,
+			`${where}.command`,
+			`"${command}" is not allowed: use an image-resolved executable name or a worktree-relative path, with no shell metacharacters.`,
+		);
+	}
+	if ((step.args ?? []).some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+		issue(issues, `${where}.args`, "must be strings without NUL characters.");
+	}
+	const timeoutMs = step.timeoutMs ?? PREVIEW_DEFAULT_SETUP_STEP_TIMEOUT_MS;
+	if (
+		!Number.isInteger(timeoutMs) ||
+		timeoutMs < PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS ||
+		timeoutMs > PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS
+	) {
+		issue(
+			issues,
+			`${where}.timeoutMs`,
+			`must be an integer between ${PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS} and ${PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS}.`,
+		);
+	}
+	const runsOn = step.runsOn ?? "app";
+	if (runsOn !== "app" && runsOn !== "service") {
+		issue(issues, `${where}.runsOn`, `"${runsOn}" must be \`app\` or \`service\`.`);
+	}
+	if (runsOn === "service") {
+		const serviceId = step.serviceId ?? "";
+		if (!serviceIds.includes(serviceId)) {
+			issue(
+				issues,
+				`${where}.serviceId`,
+				`"${serviceId}" is not one of this profile's services (${serviceIds.join(", ") || "none declared"}).`,
+			);
+		}
+	}
+}
+
+/** ER-05: every rule for the service/prep contract, reported in the same pass as the rest. */
+function validatePreviewEr05Fields(
+	issues: RuntimePreviewIssue[],
+	profile: RuntimePreviewProfile,
+	options: PreviewProfileValidationOptions,
+): void {
+	validatePreviewDependencyPolicy(issues, profile.dependencies);
+	const services = profile.services ?? [];
+	if (services.length > PREVIEW_MAX_SERVICES) {
+		issue(issues, "services", `declares ${services.length} services, above the ${PREVIEW_MAX_SERVICES} limit.`);
+	}
+	const serviceGuard = buildPreviewServiceEnvGuard(services);
+	const seen = new Set<string>();
+	services.forEach((service, index) => {
+		validatePreviewService(issues, service, index, options, serviceGuard);
+		const id = service.id ?? "";
+		if (id.length > 0) {
+			if (seen.has(id)) {
+				issue(issues, `services[${index}].id`, `names "${id}" more than once.`);
+			} else {
+				seen.add(id);
+			}
+		}
+	});
+	const serviceIds = services.map((service) => service.id ?? "").filter((id) => id.length > 0);
+	const setup = profile.setup ?? { migrate: null, seed: null };
+	validatePreviewSetupStep(issues, setup.migrate, "migrate", serviceIds);
+	validatePreviewSetupStep(issues, setup.seed, "seed", serviceIds);
+}
+
+/** Report every problem in one pass so an operator fixes the profile in one edit. */ export function inspectPreviewProfile(
 	profile: RuntimePreviewProfile,
 	options: PreviewProfileValidationOptions,
 ): PreviewProfileInspection {
@@ -516,7 +928,14 @@ export function inspectPreviewProfile(
 		}
 	}
 	validatePreviewResourceLimitFields(issues, profile.limits);
-	validateEnvEntries(issues, profile.env, options);
+	// ER-05: a profile with services has no way to name where they live, so the names that would do it
+	// are refused here rather than silently overridden at launch. Without services the ER-04 surface is
+	// untouched, which is what keeps an existing profile's `API_URL` a normal dev-only override.
+	validateEnvEntries(issues, profile.env, options, {
+		serviceOwned:
+			(profile.services?.length ?? 0) > 0 ? buildPreviewServiceEnvGuard(profile.services ?? []) : undefined,
+	});
+	validatePreviewEr05Fields(issues, profile, options);
 	return { valid: issues.length === 0, issues };
 }
 
@@ -612,7 +1031,15 @@ export function normalizePreviewProfile(value: unknown): RuntimePreviewProfile |
  * itself is absent here because the *stored* profile may hold null ("the runner picks a port");
  * these fields must be numbers, so a clear has to delete rather than store null.
  */
-const CLEARED_TO_DEFAULT_FIELDS = ["readinessTimeoutMs"] as const;
+const CLEARED_TO_DEFAULT_FIELDS = [
+	"readinessTimeoutMs",
+	// ER-05: `null` clears the prep policy / the service list / the setup steps back to the
+	// "single app, no sidecars" shape these fields default to. `undefined` still means "untouched",
+	// so a save that names two fields never silently deletes a declared service.
+	"dependencies",
+	"services",
+	"setup",
+] as const;
 const CLEARED_TO_DEFAULT_LIMIT_FIELDS = ["cpus", "memoryMb", "pids"] as const;
 
 function clearedKeysIn(record: unknown, keys: readonly string[]): string[] {
@@ -812,6 +1239,11 @@ export function resolveEffectivePreviewProfile(
 			readinessTimeoutMs: merged.readinessTimeoutMs,
 			image: merged.image,
 			writablePaths: [...merged.writablePaths],
+			// ER-05: planned (total) shapes, so a pane and a launch read the same numbers the
+			// stored partial shape would have defaulted to.
+			dependencies: planPreviewDependencies(merged),
+			services: planPreviewServices(merged),
+			setup: planPreviewSetup(merged),
 			limits: {
 				cpus: merged.limits.cpus ?? PREVIEW_DEFAULT_LIMIT_CPUS,
 				memoryMb: merged.limits.memoryMb ?? PREVIEW_DEFAULT_LIMIT_MEMORY_MB,
@@ -862,6 +1294,12 @@ export function previewProfileFingerprint(profile: RuntimePreviewEffectiveProfil
 		image: profile.image,
 		writablePaths: profile.writablePaths,
 		limits: profile.limits,
+		// ER-05: changing a service image, a seed command, or the dependency policy must make the
+		// live generation read as stale — those are exactly the fields where "restart to apply" is
+		// the only honest answer, and leaving them out of the fingerprint would hide it.
+		dependencies: profile.dependencies ?? null,
+		services: profile.services ?? [],
+		setup: profile.setup ?? null,
 		env: [...plain, ...secrets],
 	});
 }

@@ -243,7 +243,10 @@ appear in a response, in argv, or in stored logs (`[redacted]`). Browser-exposed
 inside the bundle: `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `SVELTE_PUBLIC_`,
 `NUXT_PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `PUBLIC_`, `PREACT_APP_`, `ANGULAR_ENV`. A profile with a
 `secret_ref` and no configured resolver is refused at **save** time and again at
-launch, never silently launched without it.
+launch, never silently launched without it. A declared **service's** `env` is resolved the same
+way: its `secret_ref` entries are resolved at launch and handed to the sidecar through the same
+private env file, and the resolved values join the same redaction set — a service is never
+silently started without a variable its profile declared.
 
 The launch environment is built by the runner and applied last, so an operator entry
 cannot spoof it: `PATH`, `HOME`, `PWD`, `PORT` (the internal port), `HOST=0.0.0.0`,
@@ -314,7 +317,9 @@ worktree path, phase). Cleanup lanes:
 For the container runner, *released* means the engine objects are gone: each owned
 container is stopped **and removed** (a stopped container still pins its private network,
 which the engine then refuses to remove, and still shows in `podman ps`), and only then is
-the network removed. An engine error is never read as "already gone" — podman exits 125
+the network removed. Removal carries `--volumes` so the *anonymous* volumes an image's
+`VOLUME` directives created for the container do not outlive it; named volumes are untouched
+by the flag and stay the ownership lane's to release from the record. An engine error is never read as "already gone" — podman exits 125
 for any failure of the command itself, so only the engine's own not-found wording counts
 as proof, and everything else is `released: false`.
 
@@ -946,6 +951,210 @@ repository is an ordinary project again: no profile, no Start, and the launcher'
 by `npm run dev:full`, which behaves exactly as before when they are absent. `KANBAN_HOME_DIR` and
 `KANBAN_WORKTREES_HOME_DIR` are inert once unset, `KANBAN_DEV_SERVER_ORIGINS` only matters in
 development, and the demo project lives under a state root nothing else reads.
+
+## Dependency reuse and disposable dev services (ER-05)
+
+An ER-04 profile can now declare what a launch *needs* before the app starts: dependency roots to
+warm from a cache, disposable sidecar services on the generation's private network, and ordered
+migration/seed commands. The ER-04 profile (no services, no dependencies) keeps behaving exactly as
+before; every ER-05 field is optional and defaults to "nothing extra".
+
+### The profile contract
+
+Three new profile fields, all validated by the same `inspectPreviewProfile` pass that already guards
+ER-04 profiles:
+
+- **`dependencies`** — `roots` (worktree-relative install scopes; `"."` is the repo root),
+  `toolchains` (the Node majors the runner image provides), and `prepare`
+  (`auto | cache_only | off`). The Kanban profile ships `roots: [".", "web-ui"]`,
+  `toolchains: ["node22"]`, `prepare: "auto"`.
+- **`services`** — up to `PREVIEW_MAX_SERVICES` (4) sidecars. Each has an `id` (the slug doubles as
+  the in-network hostname and the env-var prefix), an `image`, an optional `port` (`null` =
+  file-only), a `readiness` exec (`pg_isready`, `redis-cli ping`, …), optional plain `env`, a
+  `data` policy (`ephemeral` — destroyed with the generation — or `retained`, whose declared MB
+  budget is validated between 64 MB and 20 GB but is **advisory**: the local volume drivers have no
+  per-volume size limit, so it is displayed and validated, not enforced against the host's disk),
+  and optional `credentials` (username/database; the runner generates the password).
+  **There is deliberately no host, URL, or endpoint field**: a service is reachable only by its name
+  inside the generation network, so a profile cannot point a "database" at a live endpoint. The
+  runner registers that name as a `--network-alias` on the service container, which is how Docker
+  and podman resolve it (they resolve user-defined-network names by container name or alias, never
+  by the container's own `--hostname`).
+
+  Two runner-side details make the documented images actually start. The image's **init variables**
+  (`POSTGRES_USER/_PASSWORD/_DB`, `MYSQL_ROOT_PASSWORD` and friends) are derived from the *image*,
+  not from the service id: the id is the env prefix, so a postgres sidecar named `db` owns `DB_*`
+  while the official image reads `POSTGRES_*` — and the env guard refuses those names in a profile's
+  `env`, so the runner is the only place they can come from. And the service container gets
+  `--cap-drop ALL` **plus** exactly the capability set those entrypoints need to chown a data
+  directory and hand themselves over to their own uid (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
+  `SETUID`); with everything dropped they exit at `chown: ... Operation not permitted`, and a
+  readiness probe that never checks the container state would only notice after the full readiness
+  timeout — so a service whose container exits is reported as such, immediately. An empty
+  `command` means "the image's own entrypoint", not "no arguments": declared `args` still reach
+  the container (everything after the image is positional, and the engines hand it to the
+  entrypoint, replacing its CMD) — they are never silently dropped.
+- **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
+  shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
+  every service ready → migrate → seed → app. A step that runs as its own container gets the same
+  runner-owned env the app launch gets (`HOME=/home/preview`, `PATH`, `NODE_ENV`, `KANBAN_PREVIEW_*`):
+  the container is read-only with an explicit uid, and an image with no passwd entry for that uid
+  would otherwise resolve `HOME` to the read-only root, failing a migration that writes `~/.npm` or
+  `~/.cache`.
+
+### Dev-only environment overrides
+
+The profile's `env` entries still reach the app, which is how an app declares a dev-only override
+like `API_URL` pointing at its own sidecar. The validator refuses only what would let a profile
+*lie about where its own declared services live*: names reserved by the plan (the generated
+`<PREFIX>_HOST/_PORT/_USER/_PASSWORD/_DATABASE/_URL` trio, `DATABASE_URL`, and the well-known client
+variables of each declared service) are rejected at save time with the offending name. Ordinary
+overrides are never blocked.
+
+### The dependency cache
+
+Preparation runs host-side, before any engine object exists, and reuses the worktree dependency
+layer's detection, fingerprinting, and snapshot store:
+
+- **Cache identity** is the manifests and lockfiles plus the package manager, platform/arch,
+  Node major — and the **runner**: engine, runner id, and the profile's declared toolchains. A tree
+  built for one ABI is never handed to a container built for another; a changed lockfile is a safe
+  miss. A vanished cache entry is also a miss (the launch installs), never a failure.
+- **A symlinked `node_modules` is not an already-present install**: the worktree layer mirrors
+  ignored paths (like `node_modules`) into the task worktree as absolute symlinks into the main
+  checkout, and `stat`-based discovery follows a symlink, so such a link looks present — but inside
+  the read-only container mount the link's host target does not exist, so the dev server would get a
+  dangling MODULE_NOT_FOUND while the pane reported a warm launch. Only a real directory inside the
+  worktree counts as already-present; a symlinked output falls through to the snapshot or install
+  path, which mounts a real tree over the link. Because the install runs in place, a symlinked
+  output is unlinked before the package manager runs (pnpm/yarn/bun follow the link and would
+  rewrite the main checkout); the unlink happens only once the package manager is known to exist, so
+  a **skipped** install leaves the link alone, and a **failed or cancelled** install puts the link
+  back — the task's agent (typecheck, tests) never loses its dependencies to a preview that did not
+  produce a tree.
+- **Task-owned writable storage**: a restored tree lives under the preview state dir
+  (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
+  belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
+  recreated, never dereferenced. Restores **copy** (reflink where the filesystem offers it) rather
+  than hardlink: the tree is bind-mounted writable into a running dev server, and an in-place
+  rewrite under `node_modules` would edit the shared snapshot every other task with the same key
+  restores — the publish side already copies for exactly this reason. Each task keeps at most
+  `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2) *stale* trees; eviction is least-recently-used first (a
+  tree's own meta records last use, not creation) and never touches another task's tree. The trees
+  the current launch's dependency report named are exempt: the cap bounds stale accumulation, and
+  evicting a tree a running container has bind-mounted would pull `node_modules` out from under the
+  task.
+- **Reuse follows the tree's own meta**: a task-owned tree is reused when its recorded cache key
+  still matches and every output it *declares* still exists — and the mounts carry every declared
+  output. The worktree's current `node_modules` is not the source of truth: a workspace snapshot
+  holds member packages' trees too, and a fresh worktree shows none of them, so a reuse check built
+  from the worktree would report a cache hit that mounts only the root tree.
+- **A failed or cancelled install leaves nothing behind**: the install runs in place in the
+  worktree and `npm ci` removes `node_modules` first, so a cancel, timeout or failure can leave a
+  half-written tree there — which the next launch's discovery would accept as already-present,
+  serving a dev server that dies on missing modules with no self-healing. Every non-success path
+  removes the output directories the attempt left (a *successful* install whose staging failed
+  keeps the worktree's tree: it is complete, and the next launch adopts it). Discovery — before
+  the install, after it, and in the cleanup — excludes the other detected units' install paths: a
+  repo with a root unit *and* a nested unit has both `node_modules` trees in the same worktree,
+  and one unit's install, cleanup, or outputs must never claim or delete the other's.
+- **Publish after readiness**: a snapshot is published only once the environment is ready, so a
+  launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
+- **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
+  an empty userconfig — a private registry `_authToken` can neither be used nor copied into a
+  snapshot), `HUSKY=0`, and no corepack auto-pin. The base env is an **allow-list**, not
+  `process.env`: only what an install needs to run and reach a registry (`PATH`, `HOME`, `TMPDIR`,
+  the locale, proxy/CA settings) is forwarded, because a cloned repo's `.npmrc` can interpolate a
+  token from the environment (`//registry/:_authToken=${NODE_AUTH_TOKEN}`) and the trusted-registry
+  pin covers only the *default* registry, not scoped ones — so passing the whole environment through
+  would hand the repo-chosen registry the developer's credentials. The plan's frozen/ci flags are
+  derived from the unit's actual lockfiles — a manifest without a lockfile installs instead of
+  failing on `npm ci`. A trusted registry can be pinned with `KANBAN_PREVIEW_REGISTRY`; only
+  `https://` URLs without embedded credentials are honored, and a refused value is reported, not
+  silently ignored.
+- **A cancelled launch cancels the install**: preparation holds the task's lifecycle chain, so the
+  install runs under the launch's abort signal and is tree-killed (with the timeout's kill
+  escalation) when it fires — a cold install's 15-minute budget never blocks a Stop, a worktree
+  delete, project removal, or shutdown.
+- **`KANBAN_WORKTREE_DEPS_INSTALL=off` is honored**: with installs off (or `prepare: cache_only`),
+  a cache miss is reported as a miss with the reason and the fix — the launch is not pretending to
+  be warm.
+
+### Services, credentials, and retained data
+
+- The ownership record is written **before** the first service container exists and names the
+  planned volumes and services, so release, restart, task cleanup, project removal, and startup
+  reconciliation all work from it. A failed partial launch releases what came up; an ephemeral
+  volume is destroyed with its generation — including on a Stop of a ready generation, whose live
+  release lane reads the volumes off the started handle.
+- Generated passwords are never persisted (not in the profile, ownership record, status responses, or
+  logs — they join the redaction set), and the app env is composed *after* the operator's entries so a
+  profile cannot shadow where a service points. An **ephemeral** volume dies with its generation, so
+  every launch initializes a fresh database and can safely use a fresh random password. A **retained**
+  volume is reused by name across generations, and the database image skips initialization when the
+  data directory already exists — a fresh random password per generation would leave the app
+  connecting with a credential the stored database never learned (and a readiness probe like
+  `pg_isready` would still pass, hiding it). Retained+credentialed services therefore derive a stable
+  per-volume password (HMAC over the volume name) from a per-workspace **seed**: random key material
+  written `0600` under the preview state dir (`<state root>/preview/service-secrets/…`), next to the
+  ownership token. The seed is not the password — the password itself is still never persisted — but
+  it must outlive the volumes it derives passwords for, so it is removed only after a *proven*
+  retained-data removal (project cleanup), never on a Stop or a task-scoped reset.
+- **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
+  thing `data.mode: retained` means. Retained data is removed only by the explicit reset
+  (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
+  live — or when the task's ownership record cannot be read, because then no generation can be
+  *shown* to own nothing — and is scoped to one task) or by **project removal**, which is the one
+  drain lane that passes `removeRetainedData`. The status reports the retained quota from the
+  in-memory runtime when one exists and derives it from the effective profile otherwise, so the
+  reset control stays reachable across a Kanban restart: a retained volume outlives both a Stop
+  and a restart, but no runtime exists in the new process. A Kanban shutdown runs the same drain without it: restarting Kanban never
+  discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
+  removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
+  volumes no later lane can attribute. The scan that proves it asks **every engine the host could
+  provide** — a retained volume records no engine, so narrowing to the one this process prefers
+  could miss a volume under the other — and treats an engine that is installed but cannot be driven
+  as unproven absence. An engine that is not installed cannot hold data, so it never blocks a
+  single-engine host or an engine-less one (preview is opt-in, and a null runner is the default,
+  not a blocker).
+- The status response carries the launch report the acceptance asks for: progress entries
+  (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
+  cache key, duration), per-service states, and the retained quota. The pane's warm/cold sentence is
+  derived from every source the runtime reported, never from the cache count alone: **warm** only
+  when at least one root came from the cache and none was installed, skipped, off, failed or
+  unprepared; **cold** only when something was actually installed; **neutral** otherwise — so an
+  all-`already-present` launch is never called cold ("something was installed") and a launch with an
+  unprepared root is never called warm ("no install and no download").
+
+### Adapting a real app (the operator guide)
+
+1. Pick the service image(s) and declare them with an explicit `readiness` command that exists in
+   that image (`pg_isready -q -U postgres` for `postgres:*`, `redis-cli ping` for `redis:*`).
+2. Declare `dependencies.roots` for every lockfile-owning directory and `toolchains` for the Node
+   major the image provides.
+3. Write `setup.migrate`/`setup.seed` as deterministic commands against the app image or the service
+   container (`runsOn: "service"`), using only synthetic data. Seed steps must not need network
+   access beyond what the profile already allows.
+4. Point the app at the sidecar with a dev-only `env` entry (e.g. `API_URL`) or the generated
+   `<PREFIX>_URL`/`DATABASE_URL`; never hard-code a host in the image.
+5. For a database you want to keep across restarts, set `data.mode: retained` with a
+   `retentionMb` you can justify; otherwise leave it `ephemeral`. Document that "Reset data" is the
+   only way to discard retained data short of deleting the project.
+
+### Cache size and eviction
+
+The shared snapshot cache (`<state root>/dep-cache/entries`) is bounded by the worktree dependency
+layer's existing pruning; preview trees add a per-task cap (2) with oldest-first eviction. Publish
+replaces an entry only by renaming the stale one aside, so a concurrent restore always sees either
+the whole old entry or the whole new one. Runner/network prerequisites are unchanged from ER-01:
+a container engine on PATH and the private generation network.
+
+### Rollback
+
+Set `services: []` and `setup: {}` (or delete the `preview` key entirely) and the profile is an
+ER-04 profile again: launches skip dependency preparation and service provisioning, and retained
+volumes can be discarded with the project or with `resetTaskEnvironmentData`. `KANBAN_PREVIEW_REGISTRY`
+is only read during preview installs.
 
 ## Verification
 

@@ -31,6 +31,7 @@ import type {
 	RuntimePreviewGatewayOpenResponse,
 	RuntimePreviewLogsResponse,
 	RuntimePreviewProfileGetResponse,
+	RuntimePreviewResetDataResponse,
 	RuntimePreviewStatusResponse,
 	RuntimePreviewTaskOverride,
 	RuntimePreviewTaskOverrideGetResponse,
@@ -39,7 +40,12 @@ import type {
 import { useTrpcQuery } from "@/runtime/use-trpc-query";
 import { useInterval } from "@/utils/react-use";
 
-export type PreviewActionName = "start" | "stop" | "restart" | "override";
+// ER-05 adds `reset`: the one preview mutation that can destroy anything, and the only lane allowed
+// to remove retained service data. It is listed alongside the lifecycle actions because it shares
+// their per-task chain on the server — and, unlike `override`, it must never run alongside anything
+// else, because a reset that lands while a launch is still provisioning would race the very
+// generation it is meant to outlive.
+export type PreviewActionName = "start" | "stop" | "restart" | "override" | "reset";
 
 export interface PreviewActionOutcome {
 	ok: boolean;
@@ -72,11 +78,13 @@ export interface UsePreviewEnvironmentResult {
 	restart: () => Promise<PreviewActionOutcome>;
 	openGateway: () => Promise<RuntimePreviewGatewayOpenResponse>;
 	saveOverride: (override: RuntimePreviewTaskOverride | null) => Promise<PreviewActionOutcome>;
+	/** ER-05: delete this task's retained service data. Refused while the environment is live. */
+	resetData: () => Promise<PreviewActionOutcome>;
 }
 
 function actionOutcome(
 	kind: PreviewActionName,
-	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse,
+	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse | RuntimePreviewResetDataResponse,
 ): PreviewActionOutcome {
 	if (response.ok) {
 		return { ok: true, message: null, action: "state" in response ? response : null };
@@ -96,7 +104,7 @@ function actionOutcome(
  */
 function refusalDetail(
 	kind: PreviewActionName,
-	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse,
+	response: RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse | RuntimePreviewResetDataResponse,
 ): string {
 	const parts: string[] = [];
 	const error = "error" in response ? response.error : undefined;
@@ -108,6 +116,11 @@ function refusalDetail(
 	}
 	if ("issues" in response && response.issues.length > 0) {
 		parts.push(previewIssueLines(response.issues).join("; "));
+	}
+	// A refused reset carries its own `reason`, and it is the sentence that tells the operator to
+	// stop the environment before resetting — the only reason they cannot click the button.
+	if ("reason" in response && typeof response.reason === "string" && response.reason.length > 0) {
+		parts.push(response.reason);
 	}
 	return parts.length > 0 ? parts.join(" — ") : `The ${kind} request was refused.`;
 }
@@ -305,7 +318,9 @@ export function usePreviewEnvironment(input: {
 	const runAction = useCallback(
 		async (
 			kind: PreviewActionName,
-			mutate: () => Promise<RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse>,
+			mutate: () => Promise<
+				RuntimePreviewActionResponse | RuntimePreviewTaskOverrideSaveResponse | RuntimePreviewResetDataResponse
+			>,
 		): Promise<PreviewActionOutcome> => {
 			const inFlight = inFlightRef.current;
 			if (!mayRunAlongside(kind, inFlight)) {
@@ -360,6 +375,17 @@ export function usePreviewEnvironment(input: {
 			};
 		}
 		return await runAction("restart", () => client.preview.restartTaskEnvironment.mutate({ taskId }));
+	}, [client, runAction, taskId]);
+
+	// ER-05: destructive, and deliberately its own action rather than a variant of Stop. Stopping an
+	// environment has always thrown away everything the generation owned; a reset additionally deletes
+	// the data the operator *asked* to keep, so it is a separate click with its own confirmation in the
+	// runtime's refusal message.
+	const resetData = useCallback(async (): Promise<PreviewActionOutcome> => {
+		if (client === null) {
+			return { ok: false, message: "Open the task in a workspace to reset its preview data.", action: null };
+		}
+		return await runAction("reset", () => client.preview.resetTaskEnvironmentData.mutate({ taskId }));
 	}, [client, runAction, taskId]);
 
 	const saveOverride = useCallback(
@@ -425,5 +451,6 @@ export function usePreviewEnvironment(input: {
 		restart,
 		openGateway,
 		saveOverride,
+		resetData,
 	};
 }

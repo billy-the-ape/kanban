@@ -42,6 +42,11 @@ import {
 	buildNetworkListCommand,
 	buildNetworkRemoveCommand,
 	buildPreviewProbeUrl,
+	buildServiceCreateCommand,
+	buildVolumeCreateCommand,
+	buildVolumeInspectCommand,
+	buildVolumeListByTokenCommand,
+	buildVolumeRemoveCommand,
 	type PreviewContainerCreateInput,
 } from "../../src/preview/preview-container-argv";
 
@@ -50,6 +55,10 @@ const TOKEN = "0123456789abcdef0123456789abcdef01234567";
 const PROBE_CONTAINER = "kanban-preview-argv-probe-does-not-exist";
 /** An invalid name, so `create` cannot succeed even on a reachable daemon. */
 const PROBE_CONTAINER_NAME = "!!kanban-preview-argv-probe";
+/** A well-formed name that cannot exist, so read commands fail after parsing, never before. */
+const PROBE_VOLUME = "kanban-preview-argv-probe-does-not-exist";
+/** An invalid volume name, so `volume create` cannot succeed even on a reachable daemon. */
+const PROBE_VOLUME_NAME = "!!kanban-preview-argv-probe";
 
 function cliAvailable(command: string): boolean {
 	const probed = spawnSync(command, ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -191,6 +200,46 @@ describe("preview engine argv against the installed docker CLI", () => {
 			},
 			{ label: "create", args: buildContainerCreateCommand("docker", createInput).args },
 			{
+				// The reported bug: `--type` is a flag of the top-level `inspect`, not of `volume
+				// inspect`, and both engines answer it with `unknown flag` — which broke the
+				// create-then-explain that accepts an existing retained volume and failed the second
+				// launch of every task with retained data.
+				label: "volume inspect",
+				args: buildVolumeInspectCommand("docker", PROBE_VOLUME).args,
+			},
+			{ label: "volume list", args: buildVolumeListByTokenCommand("docker", TOKEN).args },
+			{ label: "volume remove", args: buildVolumeRemoveCommand("docker", PROBE_VOLUME).args },
+			{
+				// An invalid volume name: the daemon refuses it, so nothing is created even on a
+				// reachable daemon, and the label/mount argv still parses.
+				label: "volume create",
+				args: buildVolumeCreateCommand("docker", {
+					name: PROBE_VOLUME_NAME,
+					labels: createInput.labels,
+					retained: true,
+				}).args,
+			},
+			{
+				// The whole ER-05 sidecar flag set: network alias, the entrypoint capability set,
+				// and the volume mount. The container name is invalid, so it cannot succeed.
+				label: "service create",
+				args: buildServiceCreateCommand("docker", {
+					containerName: PROBE_CONTAINER_NAME,
+					networkName: "kanban-preview-argv-probe-network",
+					networkAlias: "db",
+					image: "postgres:16",
+					labels: createInput.labels,
+					volumeName: PROBE_VOLUME,
+					volumeMountPath: "/var/lib/postgresql/data",
+					envFile: "/dev/null",
+					containerHome: "/home/preview",
+					limits: { cpus: 1, memoryMb: 512, pids: 64 },
+					stopGraceSeconds: 10,
+					command: "",
+					args: [],
+				}).args,
+			},
+			{
 				// Flags are parsed before the driver is resolved, so an impossible driver
 				// exercises the whole flag set without leaving a network behind.
 				label: "network create",
@@ -208,11 +257,14 @@ describe("preview engine argv against the installed docker CLI", () => {
 			// network driver). If one ever succeeded on a reachable daemon, take it back
 			// instead of leaving engine state behind.
 			if (probed.status === 0) {
-				if (entry.label === "create") {
+				if (entry.label === "create" || entry.label === "service create") {
 					runDocker(["rm", "--force", PROBE_CONTAINER_NAME]);
 				}
 				if (entry.label === "network create") {
 					runDocker(["network", "remove", "kanban-preview-argv-probe"]);
+				}
+				if (entry.label === "volume create") {
+					runDocker(["volume", "rm", PROBE_VOLUME_NAME]);
 				}
 			}
 		}
