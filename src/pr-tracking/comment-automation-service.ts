@@ -1251,6 +1251,8 @@ export class PrCommentAutomationService {
 		accessScopeId: string,
 		snapshot: GitHubPrSnapshot,
 		capturedAt: number,
+		/** Failed dispatch this send retries, when an explicit Resume replaced it. */
+		retryOfDispatchId?: string,
 	): Promise<DispatchOutcome> {
 		// One send per PR at a time: a concurrent settle or Resume (two tabs)
 		// must never deliver the instruction twice.
@@ -1259,7 +1261,7 @@ export class PrCommentAutomationService {
 		}
 		this.sendsInFlight.add(sub.key);
 		try {
-			return await this.sendDispatch(sub, owner, scope, accessScopeId, snapshot, capturedAt);
+			return await this.sendDispatch(sub, owner, scope, accessScopeId, snapshot, capturedAt, retryOfDispatchId);
 		} finally {
 			this.sendsInFlight.delete(sub.key);
 		}
@@ -1283,6 +1285,8 @@ export class PrCommentAutomationService {
 		accessScopeId: string,
 		snapshot: GitHubPrSnapshot,
 		capturedAt: number,
+		/** Failed dispatch this send retries, when an explicit Resume replaced it. */
+		retryOfDispatchId?: string,
 	): Promise<DispatchOutcome> {
 		const identity = { accessScopeId, pr: sub.pr };
 		const nowMs = this.nowMs();
@@ -1348,6 +1352,7 @@ export class PrCommentAutomationService {
 					attemptedAt: null,
 					fingerprint: captured,
 					previousFeedbackFingerprint: preAutomation.lastDispatchedFeedbackFingerprint,
+					...(retryOfDispatchId !== undefined ? { retryOfDispatchId } : {}),
 					ownerRevision: record.commentAutomation.repairOwner?.revision ?? 0,
 					status: "queued",
 					turnRef: null,
@@ -1602,6 +1607,12 @@ export class PrCommentAutomationService {
 								...current.dispatch,
 								status: "running",
 								fingerprint: computePrFeedbackFingerprint(events) ?? current.dispatch.fingerprint,
+								// The head the turn starts from and the published
+								// identities that predate it: a later head move plus an
+								// identity added since proves the turn pushed and replied
+								// even when its outcome was recorded failed.
+								baseHeadSha: snapshot.headSha,
+								baselinePublishedCount: automation.publication.published.length,
 								error: null,
 							}
 						: null,
@@ -2799,6 +2810,47 @@ export class PrCommentAutomationService {
 			});
 			return { ok: true, dispatched: false };
 		}
+		// The failed turn's own send window holds a pushed head and a published
+		// reply: the turn demonstrably handled the batch it carried (the
+		// instruction contract makes a posted reply a handling act, even for a
+		// disagreement). Advance the watermark to exactly the aggregate that
+		// dispatch captured and close the failure, so Resume never re-dispatches
+		// the same feedback; anything that arrived since stays pending for the
+		// next scheduled batch. Without this proof the retry below is the path.
+		const failedDispatch = automation.dispatch;
+		if (
+			failedDispatch !== null &&
+			failedDispatch.status === "failed" &&
+			failedDispatch.attemptedAt !== null &&
+			failedDispatch.baseHeadSha != null &&
+			failedDispatch.baselinePublishedCount !== undefined &&
+			snapshot.headSha != null &&
+			snapshot.headSha !== failedDispatch.baseHeadSha &&
+			automation.publication.published.length > failedDispatch.baselinePublishedCount
+		) {
+			const identity = { accessScopeId: record.accessScopeId, pr: record.pr };
+			await upsertPrTrackingRecord(key, identity, (current) => {
+				const currentDispatch = current.commentAutomation.dispatch;
+				if (currentDispatch === null || currentDispatch.status !== "failed") {
+					return current;
+				}
+				return {
+					...current,
+					revision: current.revision + 1,
+					commentAutomation: {
+						...current.commentAutomation,
+						lastDispatchedFeedbackFingerprint: currentDispatch.fingerprint,
+						pendingFeedbackFingerprint: null,
+						pendingCount: null,
+						debounceDeadline: null,
+						firstPendingAt: null,
+						dispatchHold: null,
+						dispatch: { ...currentDispatch, status: "completed", error: null },
+					},
+				};
+			});
+			return { ok: true, dispatched: false };
+		}
 		if (!this.subscriptions.has(key)) {
 			await this.refreshWorkspace(scope);
 		}
@@ -2820,7 +2872,17 @@ export class PrCommentAutomationService {
 		if (!owner) {
 			return { ok: false, error: `The repair owner is unavailable.`, dispatched: false };
 		}
-		const outcome = await this.executeDispatch(sub, owner, candidate, record.accessScopeId, snapshot, nowMs);
+		// The replacement turn is tracked as a retry of the failed dispatch it
+		// replaces, so the retry relationship is durable and inspectable.
+		const outcome = await this.executeDispatch(
+			sub,
+			owner,
+			candidate,
+			record.accessScopeId,
+			snapshot,
+			nowMs,
+			failedDispatch?.dispatchId,
+		);
 		if (outcome.status === "held") {
 			return { ok: false, error: outcome.reason, dispatched: false };
 		}
