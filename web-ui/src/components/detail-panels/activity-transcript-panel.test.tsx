@@ -8,6 +8,7 @@ import type { RuntimeTaskSessionSummary, RuntimeTaskTranscriptResponse, RuntimeT
 const transcriptQueryMock = vi.hoisted(() => vi.fn());
 const openTerminalMock = vi.hoisted(() => vi.fn());
 const stopSessionMock = vi.hoisted(() => vi.fn());
+const sendPromptMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
@@ -127,6 +128,8 @@ describe("ActivityTranscriptPanel", () => {
 		transcriptQueryMock.mockReset();
 		openTerminalMock.mockReset();
 		stopSessionMock.mockReset();
+		sendPromptMock.mockReset();
+		sendPromptMock.mockResolvedValue({ ok: true });
 	});
 
 	afterEach(() => {
@@ -296,4 +299,181 @@ describe("ActivityTranscriptPanel", () => {
 
 		expect(transcriptQueryMock.mock.calls.length).toBe(callsAfterMount);
 	}, 10_000);
+
+	/**
+	 * AA-ACTIVITY: the prompt box under the transcript. A reader who spots the thing
+	 * to fix should be able to say it without leaving the page they are reading, and
+	 * a card with no session behind it should say so instead of swallowing the text.
+	 */
+	describe("prompt composer", () => {
+		function requireComposerBox(): HTMLTextAreaElement {
+			const box = container.querySelector<HTMLTextAreaElement>("textarea");
+			if (!box) {
+				throw new Error("Expected a prompt box under the transcript.");
+			}
+			return box;
+		}
+
+		function requireSendButton(): HTMLButtonElement {
+			return requireButton(container, "Send prompt to Pi");
+		}
+
+		async function typePrompt(text: string): Promise<void> {
+			await act(async () => {
+				const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+				if (!valueSetter) {
+					throw new Error("Expected a textarea value setter.");
+				}
+				const box = requireComposerBox();
+				valueSetter.call(box, text);
+				box.dispatchEvent(new Event("input", { bubbles: true }));
+				await Promise.resolve();
+			});
+		}
+
+		/** Returns whether the browser was told to keep the newline. */
+		async function pressEnter(options: { shift?: boolean; composing?: boolean } = {}): Promise<boolean> {
+			let defaultPrevented = false;
+			await act(async () => {
+				const event = new KeyboardEvent("keydown", {
+					key: "Enter",
+					code: "Enter",
+					bubbles: true,
+					cancelable: true,
+					shiftKey: options.shift === true,
+					isComposing: options.composing === true,
+				});
+				requireComposerBox().dispatchEvent(event);
+				defaultPrevented = event.defaultPrevented;
+				await Promise.resolve();
+			});
+			return defaultPrevented;
+		}
+
+		function exitedSummary(): RuntimeTaskSessionSummary {
+			// The state a CLI that exited cleanly leaves behind: it still reads as the
+			// agent having finished a turn, with no process to write to.
+			return { ...createSummary("awaiting_review"), pid: null, reviewReason: "exit" };
+		}
+
+		it("sends the prompt on Enter and empties the box once it lands", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+
+			await render({ onSendPrompt: sendPromptMock });
+			await typePrompt("  Add a regression test for this.  ");
+			expect(requireSendButton().disabled).toBe(false);
+
+			await pressEnter();
+
+			expect(sendPromptMock).toHaveBeenCalledWith("Add a regression test for this.");
+			expect(requireComposerBox().value).toBe("");
+		});
+
+		it("sends from the button too, so the box works without the keyboard", async () => {
+			// The transcript has not named its agent yet, so the label has to come from
+			// the session summary rather than telling the reader to address "Activity".
+			transcriptQueryMock.mockResolvedValue(
+				page({ agentId: null, entries: [entry({ id: "a1", text: "Reading the spec." })] }),
+			);
+
+			await render({ onSendPrompt: sendPromptMock });
+			expect(requireComposerBox().getAttribute("placeholder")).toContain("Pi");
+			await typePrompt("Rename that helper");
+			click(requireSendButton());
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			expect(sendPromptMock).toHaveBeenCalledWith("Rename that helper");
+		});
+
+		it("leaves Shift+Enter to the browser as a new line", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+
+			await render({ onSendPrompt: sendPromptMock });
+			await typePrompt("First line");
+			const prevented = await pressEnter({ shift: true });
+
+			expect(sendPromptMock).not.toHaveBeenCalled();
+			expect(prevented).toBe(false);
+			expect(requireComposerBox().value).toBe("First line");
+		});
+
+		it("leaves an input method's confirming Enter to the editor", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+
+			await render({ onSendPrompt: sendPromptMock });
+			// Half a composed word: in Chrome the keystroke that commits the composition
+			// arrives as Enter with the composition flag still set, and sending here
+			// would put a fragment of a word in front of the agent.
+			await typePrompt("renam");
+			const prevented = await pressEnter({ composing: true });
+
+			expect(sendPromptMock).not.toHaveBeenCalled();
+			expect(prevented).toBe(false);
+			expect(requireComposerBox().value).toBe("renam");
+		});
+
+		it("refuses an empty draft rather than firing a bare Enter at the CLI", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+
+			await render({ onSendPrompt: sendPromptMock });
+
+			expect(requireSendButton().disabled).toBe(true);
+			const prevented = await pressEnter();
+			expect(sendPromptMock).not.toHaveBeenCalled();
+			// The key is still swallowed: an inert send must not append a stray line.
+			expect(prevented).toBe(true);
+		});
+
+		it("keeps the draft and names the reason when the session refuses the prompt", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+			sendPromptMock.mockResolvedValue({ ok: false, message: "Task session is not running." });
+
+			await render({ onSendPrompt: sendPromptMock });
+			await typePrompt("Still there?");
+			click(requireSendButton());
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			requireByText(container, "Task session is not running.");
+			expect(requireComposerBox().value).toBe("Still there?");
+			expect(requireSendButton().disabled).toBe(false);
+		});
+
+		it("reports a send whose request fell over instead of refilling the box silently", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Reading the spec." })] }));
+			sendPromptMock.mockRejectedValue(new Error("Could not reach the Kanban runtime."));
+
+			await render({ onSendPrompt: sendPromptMock });
+			await typePrompt("Still there?");
+			click(requireSendButton());
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			requireByText(container, "Could not reach the Kanban runtime.");
+			expect(requireComposerBox().value).toBe("Still there?");
+		});
+
+		it("says what to do instead of showing a box with nothing behind it", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Final summary." })] }));
+
+			await render({ summary: exitedSummary(), onSendPrompt: sendPromptMock });
+
+			expect(container.querySelector("textarea")).toBeNull();
+			expect(sendPromptMock).not.toHaveBeenCalled();
+			requireByText(container, "Pi is not running, so there is nothing to send a prompt to.");
+		});
+
+		it("offers no box for a host with no input lane for this card", async () => {
+			transcriptQueryMock.mockResolvedValue(page({ entries: [entry({ id: "a1", text: "Final summary." })] }));
+
+			await render({});
+
+			expect(container.querySelector("textarea")).toBeNull();
+			expect(container.textContent ?? "").not.toContain("nothing to send a prompt to");
+		});
+	});
 });

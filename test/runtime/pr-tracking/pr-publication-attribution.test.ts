@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
@@ -10,6 +11,84 @@ import {
 } from "../../../src/pr-tracking/pr-publication-attribution";
 
 const TARGET: PrPublicationTarget = { host: "github.com", repository: "octo/repo", number: 42 };
+
+describe("publications following a shell heredoc", () => {
+	it("detects the actual write after markdown containing shell-like text and unmatched quotes", () => {
+		const commands = [
+			"cat > /tmp/feedback.md <<'BODY'\nI've fixed it.\ngh pr comment 99 -b example\nBODY\n" +
+				"gh api -X POST repos/octo/repo/pulls/42/comments -F body=@/tmp/feedback.md -F in_reply_to=7",
+		];
+		const observation = analyzePrPublication({
+			toolName: "bash",
+			commands,
+			phase: "finished",
+			output: '{"id":81,"in_reply_to_id":7}\nURL: https://github.com/octo/repo/pull/42#discussion_r81',
+			error: null,
+			linkedPullRequests: [TARGET],
+		});
+		expect(observation.identities).toEqual([{ kind: "inline", id: 81 }]);
+		expect(observation.evidence).toMatchObject({ replyToId: 7, bodyDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+	});
+});
+
+describe("heredoc bodies fed to a shell", () => {
+	const digest = (body: string) => createHash("sha256").update(body.trim(), "utf8").digest("hex");
+	const analyze = (commands: string[], output: string | null, phase: "started" | "finished" = "finished") =>
+		analyzePrPublication({
+			toolName: "bash",
+			commands,
+			phase,
+			output,
+			error: null,
+			linkedPullRequests: [TARGET],
+		});
+
+	it("detects the write inside a script fed to `bash <<'EOF'`, with its body evidence", () => {
+		const commands = ["bash <<'SH'\ngh pr comment 42 --repo octo/repo -b 'Fixed in the repair turn.'\nSH"];
+		expect(detectPublicationOperations(commands).map((operation) => operation.fragment)).toEqual([
+			"gh pr comment 42 --repo octo/repo -b 'Fixed in the repair turn.'",
+		]);
+		const observation = analyze(commands, "https://github.com/octo/repo/pull/42#issuecomment-11");
+		expect(observation.status).toBe("published");
+		expect(observation.identities).toEqual([{ kind: "conversation", id: 11 }]);
+		expect(observation.evidence).toEqual({ bodyDigest: digest("Fixed in the repair turn."), replyToId: null });
+	});
+
+	it("resolves a reply written by a nested heredoc inside a shell-fed heredoc", () => {
+		const commands = [
+			"bash <<'SH'\ncat > /tmp/reply.md <<'MD'\nReplying to the review.\nMD\n" +
+				"gh api -X POST repos/octo/repo/pulls/42/comments -F body=@/tmp/reply.md -F in_reply_to=7\nSH",
+		];
+		const observation = analyze(
+			commands,
+			'{"id":81,"in_reply_to_id":7}\nURL: https://github.com/octo/repo/pull/42#discussion_r81',
+		);
+		expect(observation.identities).toEqual([{ kind: "inline", id: 81 }]);
+		expect(observation.evidence).toEqual({ bodyDigest: digest("Replying to the review."), replyToId: 7 });
+	});
+
+	it("detects the writes of a script piped into a shell", () => {
+		expect(
+			detectPublicationOperations(["cat <<'SH' | bash\ngh pr comment 42 --repo octo/repo -b hi\nSH"]).length,
+		).toBe(1);
+		// `bash -c '<script>' <<EOF` runs the inline script, so that body is only
+		// stdin data, and a body piped to a non-shell never runs either.
+		expect(detectPublicationOperations(["bash -c 'echo done' <<'SH'\ngh pr comment 42 -b hi\nSH"])).toEqual([]);
+		expect(detectPublicationOperations(["cat <<'SH' | bashish\ngh pr comment 42 -b hi\nSH"])).toEqual([]);
+	});
+
+	it("treats a body written to a file as data, since no shell runs it here", () => {
+		expect(detectPublicationOperations(["cat > /tmp/post-reply.sh <<'SH'\ngh pr comment 42 -b hi\nSH"])).toEqual([]);
+	});
+
+	it("reports a shell-fed write as pending before execution so it can be retried", () => {
+		const commands = ["sh -s << EOF\ngh api -X POST repos/octo/repo/issues/42/comments -f body=working\nEOF\n"];
+		const observation = analyze(commands, null, "started");
+		expect(observation.status).toBe("pending");
+		expect(observation.operation).toBe("gh api");
+		expect(observation.evidence).toEqual({ bodyDigest: digest("working"), replyToId: null });
+	});
+});
 
 describe("filtered REST publication responses", () => {
 	const command = "gh api repos/octo/repo/issues/42/comments --input body.json --jq '{id, url}'";

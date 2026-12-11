@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -698,7 +699,7 @@ describe("PrCommentAutomationService", () => {
 			[
 				`Address comments on the linked PR: ${PR.url}.`,
 				"Check the feedback against the current code and original task requirements.",
-				"Fix valid issues, explain any disagreements, and update the same PR.",
+				"Fix valid issues, explain any disagreements, and update the same PR. If an earlier repair already addressed an item, verify the existing change and avoid duplicate commits or replies.",
 				"When you post a PR comment, review, or reply, keep its API response (full JSON) or returned comment/review URL visible in the tool result — do not filter it to just `.id`/`.body`, suppress it, or mix it with unrelated output; post one publication per tool result where practical.",
 				"Explain changes and disagreements in PR comments and within task chat.",
 				"If an item is your own earlier implementation reply, it is not new review feedback; do not reply to it or make a new commit. Report the duplicate in task chat only.",
@@ -2697,6 +2698,61 @@ describe("COMMENT-0 publication capture", () => {
 		expect(record.commentAutomation.publication.published).toEqual([]);
 	});
 
+	it.each(["unique", "ambiguous", "incomplete", "missing finish"])(
+		"reconciles a %s GitHub publication without consuming other feedback",
+		async (mode) => {
+			let clock = NOW;
+			const body = "I've addressed this comment.";
+			const reply = makeEvent({
+				kind: "inline",
+				providerId: "inline-81",
+				createdAt: NOW,
+				updatedAt: NOW,
+				author: "scope-1",
+				replyToId: 7,
+				body,
+				bodyDigest: createHash("sha256").update(body).digest("hex"),
+			});
+			const oldEdit = { ...reply, providerId: "inline-82", createdAt: NOW - 10_000 };
+			const otherThread = { ...reply, providerId: "inline-83", replyToId: 9 };
+			const reviewer = { ...reply, providerId: "inline-84", author: "reviewer" };
+			const events = [reply, oldEdit, otherThread, reviewer];
+			if (mode === "ambiguous") events.push({ ...reply, providerId: "inline-85" });
+			const harness = makeService({
+				workspaceStates: cardState(),
+				snapshot: { events, complete: mode !== "incomplete" },
+				now: () => clock,
+			});
+			const publication = toolEvent({
+				phase: "started",
+				commands: [
+					`cat > /tmp/feedback.md <<'BODY'\n${body}\nBODY\n` +
+						"gh api -X POST repos/octo/repo/pulls/42/comments -F body=@/tmp/feedback.md -F in_reply_to=7",
+				],
+				output: null,
+			});
+			await harness.service.recordPrPublicationToolEvent(publication);
+			if (mode === "missing finish") {
+				clock += 601_000;
+			} else {
+				await harness.service.recordPrPublicationToolEvent({ ...publication, phase: "finished", output: "" });
+			}
+			await harness.service.refreshWorkspace(scope);
+			await harness.service.runTick();
+			const automation = (await load()).commentAutomation;
+			if (mode === "ambiguous" || mode === "incomplete") {
+				expect(automation.publication.pending).toHaveLength(1);
+				expect(automation.publication.published).toEqual([]);
+				expect(harness.sent).toHaveLength(0);
+			} else {
+				expect(automation.publication.pending).toEqual([]);
+				expect(automation.publication.published).toEqual([{ kind: "inline", id: 81 }]);
+				const fingerprint = automation.pendingFeedbackFingerprint ?? automation.lastDispatchedFeedbackFingerprint;
+				expect(fingerprint).toEqual(fingerprintOf([oldEdit, otherThread, reviewer]));
+			}
+		},
+	);
+
 	it("captures a gh api in-thread inline reply write (…/comments/<id>/replies)", async () => {
 		const harness = makeService({ workspaceStates: cardState() });
 		await harness.service.recordPrPublicationToolEvent(
@@ -3300,6 +3356,7 @@ describe("PR repair execution freshness", () => {
 			await harness.service.runTick();
 			const prepare = harness.preparations[0];
 			prepare?.onQueued?.();
+			if (status === "failed") await prepare?.(context());
 			await prepare?.onSettled?.({ status, error: "Actual turn failure" });
 			expect((await record()).dispatch).toMatchObject({
 				status: "failed",
@@ -3609,6 +3666,20 @@ describe("PR repair execution freshness", () => {
 		} finally {
 			await restarted.service.dispose();
 		}
+	});
+
+	it("retries a confirmed pre-execution failure using current feedback without advancing the boundary", async () => {
+		const snapshot = { events: [first] };
+		const harness = makeService({ deferPreparation: true, workspaceStates: states(), snapshot });
+		await harness.service.refreshWorkspace(scope);
+		await harness.service.runTick();
+		expect((await record()).dispatch?.status).toBe("waiting");
+
+		await harness.preparations[0]?.onSettled?.({ status: "failed", error: "Session ended before admission." });
+		expect((await record()).lastDispatchedFeedbackFingerprint).toBeNull();
+		await harness.service.runTick();
+		expect(harness.sent).toHaveLength(2);
+		expect(await harness.preparations[1]?.(context())).toContain(first.body);
 	});
 
 	it("never replays an accepted capacity-waiting repair after restart", async () => {

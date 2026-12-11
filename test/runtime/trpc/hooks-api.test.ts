@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeBoardData, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { resolveTaskDisplayState, sessionCanAcceptPrompt } from "../../../src/core/task-display-state";
 import { loadWorkspaceState, saveWorkspaceState } from "../../../src/state/workspace-state";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import { createHooksApi } from "../../../src/trpc/hooks-api";
@@ -69,6 +70,56 @@ function createSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): Runt
 }
 
 describe("createHooksApi", () => {
+	it("pauses an aborted Pi turn without triggering review and resumes the same PTY", async () => {
+		const manager = new TerminalSessionManager();
+		const summary = createSummary({ agentId: "pi", launchAttemptId: "pi-attempt" });
+		manager.hydrateFromRecord({ [summary.taskId]: summary });
+		const write = vi.fn();
+		const { entries } = manager as unknown as {
+			entries: Map<string, { active: { session: { write: typeof write } } | null }>;
+		};
+		const entry = entries.get(summary.taskId);
+		if (!entry) throw new Error("Expected a hydrated Pi entry.");
+		entry.active = { session: { write } };
+		const captureTaskTurnCheckpoint = vi.fn();
+		const broadcastTaskReadyForReview = vi.fn();
+		const fireReviewPullRequestLookup = vi.fn();
+		const api = createHooksApi({
+			getWorkspacePathById: () => "/tmp/repo",
+			ensureTerminalManagerForWorkspace: async () => manager,
+			broadcastRuntimeWorkspaceStateUpdated: vi.fn(),
+			broadcastTaskReadyForReview,
+			fireReviewPullRequestLookup,
+			captureTaskTurnCheckpoint,
+		});
+		const scope = { taskId: summary.taskId, workspaceId: "workspace-1", attemptId: "pi-attempt" };
+		const settle = {
+			...scope,
+			event: "activity" as const,
+			metadata: { source: "pi", hookEventName: "agent_settled", notificationType: "aborted" },
+		};
+		await expect(api.ingest({ ...settle, attemptId: "superseded" })).resolves.toEqual({ ok: true });
+		expect(manager.getSummary(summary.taskId)?.state).toBe("running");
+
+		await expect(api.ingest(settle)).resolves.toEqual({ ok: true });
+		const paused = manager.getSummary(summary.taskId);
+		expect(paused).toMatchObject({ state: "paused", pid: summary.pid, reviewReason: null });
+		expect(resolveTaskDisplayState("in_progress", paused)).toBe("paused");
+		expect(sessionCanAcceptPrompt(paused)).toBe(true);
+		expect(captureTaskTurnCheckpoint).not.toHaveBeenCalled();
+		expect(broadcastTaskReadyForReview).not.toHaveBeenCalled();
+		expect(fireReviewPullRequestLookup).not.toHaveBeenCalled();
+
+		manager.writeInput(summary.taskId, Buffer.from("Resume\r"));
+		expect(write).toHaveBeenCalledWith(Buffer.from("Resume\r"));
+		await api.ingest({ ...scope, event: "to_in_progress", metadata: { source: "pi", hookEventName: "agent_start" } });
+		expect(manager.getSummary(summary.taskId)).toMatchObject({ state: "running", pid: summary.pid });
+
+		await api.ingest({ ...scope, event: "to_review", metadata: { source: "pi", hookEventName: "agent_settled" } });
+		expect(manager.getSummary(summary.taskId)).toMatchObject({ state: "awaiting_review", reviewReason: "hook" });
+		expect(broadcastTaskReadyForReview).toHaveBeenCalledWith(scope.workspaceId, scope.taskId);
+	});
+
 	it("treats ineligible hook transitions as successful no-ops", async () => {
 		const manager = {
 			getSummary: vi.fn(() => createSummary({ state: "running" })),

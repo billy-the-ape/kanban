@@ -116,6 +116,29 @@ describe("PR automation creation defaults", () => {
 		expect(created.task.autoAddressComments).toBe(false);
 		expect(created.task.autoFinishOnMerge).toBe(false);
 	});
+
+	// AM: the auto-merge opt-in is default on, so the field stays ABSENT for
+	// omitted/true (absent reads true) and only an explicit false persists.
+	it("leaves the auto-merge preference absent unless creation opts out", () => {
+		const omitted = addTaskToColumn(createBoard(), "backlog", { prompt: "Task", baseRef: "main" }, () => "aaaaa111");
+		expect(omitted.task.autoMergeWhenApproved).toBeUndefined();
+
+		const explicitTrue = addTaskToColumn(
+			createBoard(),
+			"backlog",
+			{ prompt: "Task", baseRef: "main", autoMergeWhenApproved: true },
+			() => "aaaaa111",
+		);
+		expect(explicitTrue.task.autoMergeWhenApproved).toBeUndefined();
+
+		const explicitFalse = addTaskToColumn(
+			createBoard(),
+			"backlog",
+			{ prompt: "Task", baseRef: "main", autoMergeWhenApproved: false },
+			() => "aaaaa111",
+		);
+		expect(explicitFalse.task.autoMergeWhenApproved).toBe(false);
+	});
 });
 
 describe("task images", () => {

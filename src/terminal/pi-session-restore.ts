@@ -7,6 +7,7 @@
 // recovery; reattaching the second would relaunch a finished, crashed, or
 // intentionally stopped agent, so every attach path uses this one predicate.
 import type { RuntimeBoardData, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { isLiveTaskSessionState } from "../core/task-display-state";
 
 /**
  * The only lanes whose detached Pi session the task-detail terminal asks to be
@@ -45,7 +46,7 @@ export function isDetachedPiRestoreCandidate(summary: RuntimeTaskSessionSummary 
 	}
 	// A record that still claims a pid predates the runtime answering it, so the
 	// process is gone regardless; only the guarded restore may reattach it.
-	if (summary.state === "running" || summary.state === "awaiting_review") {
+	if (isLiveTaskSessionState(summary.state)) {
 		return summary.pid !== null;
 	}
 	// `idle`/`failed` never had a turn to resume, and a session whose process

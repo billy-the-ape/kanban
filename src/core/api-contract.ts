@@ -403,6 +403,13 @@ export const runtimePrPublicationPendingSchema = z.object({
 		})
 		.nullable(),
 	startedAt: z.number().int().nonnegative(),
+	/** Correlates a missing result with the provider's exact body and reply parent. */
+	evidence: z
+		.object({
+			bodyDigest: z.string().regex(/^[0-9a-f]{64}$/),
+			replyToId: z.number().int().positive().nullable(),
+		})
+		.optional(),
 	/** True when the exact identity is unknowable from existing evidence. */
 	uncertain: z.boolean(),
 	uncertainReason: z.string().nullable(),
@@ -827,7 +834,14 @@ export const runtimeGitDiscardResponseSchema = z.object({
 });
 export type RuntimeGitDiscardResponse = z.infer<typeof runtimeGitDiscardResponseSchema>;
 
-export const runtimeTaskSessionStateSchema = z.enum(["idle", "running", "awaiting_review", "failed", "interrupted"]);
+export const runtimeTaskSessionStateSchema = z.enum([
+	"idle",
+	"running",
+	"paused",
+	"awaiting_review",
+	"failed",
+	"interrupted",
+]);
 export type RuntimeTaskSessionState = z.infer<typeof runtimeTaskSessionStateSchema>;
 
 export const runtimeTaskSessionModeSchema = z.enum(["act", "plan"]);
@@ -2657,6 +2671,15 @@ export const runtimeTaskSessionInputRequestSchema = z.object({
 	taskId: z.string(),
 	text: z.string(),
 	appendNewline: z.boolean().optional(),
+	/**
+	 * Deliver `text` to the task's terminal as one paste rather than as typed
+	 * keystrokes: framed for bracketed paste, with control characters removed so
+	 * the text cannot close its own frame. Without the frame a multi-line prompt
+	 * submits on its first line, because a CLI sitting on its prompt treats every
+	 * Enter as a submit. Ignored by a native Cline chat session, which receives the
+	 * text itself.
+	 */
+	paste: z.boolean().optional(),
 });
 export type RuntimeTaskSessionInputRequest = z.infer<typeof runtimeTaskSessionInputRequestSchema>;
 
@@ -2771,6 +2794,25 @@ export const runtimeTaskChatReloadResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeTaskChatReloadResponse = z.infer<typeof runtimeTaskChatReloadResponseSchema>;
+
+/**
+ * NEW-SESSION: explicit "start this chat over from scratch" request. Unlike a
+ * `/clear` message it is a session-control call rather than prompt text, so the
+ * caller never risks sending the words to the model, and a surface can reset a
+ * session it did not compose the last message for.
+ */
+export const runtimeTaskChatClearRequestSchema = z.object({
+	taskId: z.string(),
+});
+export type RuntimeTaskChatClearRequest = z.infer<typeof runtimeTaskChatClearRequestSchema>;
+
+export const runtimeTaskChatClearResponseSchema = z.object({
+	ok: z.boolean(),
+	/** Null when the session had no in-memory entry; the conversation is still gone. */
+	summary: runtimeTaskSessionSummarySchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskChatClearResponse = z.infer<typeof runtimeTaskChatClearResponseSchema>;
 
 export const runtimeTaskChatAbortRequestSchema = z.object({
 	taskId: z.string(),

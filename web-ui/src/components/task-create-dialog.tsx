@@ -116,6 +116,7 @@ export function TaskCreateDialog({
 	onAutoReviewModeChange,
 	prAutoAddressComments,
 	prAutoFinishOnMerge,
+	prAutoMergeWhenApproved,
 	startInPlanModeDisabled = false,
 	/** AA-UNSUPPORTED: why plan mode is unavailable for the effective agent. */
 	planModeNotice = null,
@@ -160,6 +161,8 @@ export function TaskCreateDialog({
 	 */
 	prAutoAddressComments?: { checked: boolean; onChange: (value: boolean) => void };
 	prAutoFinishOnMerge?: { checked: boolean; onChange: (value: boolean) => void };
+	/** AM: auto-merge when CI passes (server-owned; the opt-in is default on). */
+	prAutoMergeWhenApproved?: { checked: boolean; onChange: (value: boolean) => void };
 	startInPlanModeDisabled?: boolean;
 	/** Explanatory text rendered beside the disabled plan-mode option. */
 	planModeNotice?: string | null;
@@ -195,6 +198,7 @@ export function TaskCreateDialog({
 	const updateBaseRefBeforeStartId = useId();
 	const prAutoAddressCommentsId = useId();
 	const prAutoFinishOnMergeId = useId();
+	const prAutoMergeWhenApprovedId = useId();
 	const createMoreId = useId();
 	const [primaryStartAction, setPrimaryStartAction] = useRawLocalStorageValue<TaskCreateStartAction>(
 		LocalStorageKey.TaskCreatePrimaryStartAction,
@@ -631,7 +635,7 @@ export function TaskCreateDialog({
 						</NativeSelect>
 					</div>
 
-					{prAutoAddressComments || prAutoFinishOnMerge ? (
+					{prAutoAddressComments || prAutoFinishOnMerge || prAutoMergeWhenApproved ? (
 						<div className="flex items-center gap-4 flex-wrap">
 							{prAutoAddressComments ? (
 								<label
@@ -669,6 +673,25 @@ export function TaskCreateDialog({
 										</RadixCheckbox.Indicator>
 									</RadixCheckbox.Root>
 									Auto complete when the PR merges
+								</label>
+							) : null}
+							{prAutoMergeWhenApproved ? (
+								<label
+									htmlFor={prAutoMergeWhenApprovedId}
+									className="flex items-center gap-2 text-[12px] select-none text-text-primary cursor-pointer"
+								>
+									<RadixCheckbox.Root
+										id={prAutoMergeWhenApprovedId}
+										aria-label="Auto-merge when CI passes"
+										checked={prAutoMergeWhenApproved.checked}
+										onCheckedChange={(checked) => prAutoMergeWhenApproved.onChange(checked === true)}
+										className="flex h-3.5 w-3.5 items-center justify-center rounded-sm border border-border-bright bg-surface-3 data-[state=checked]:bg-accent data-[state=checked]:border-accent data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+									>
+										<RadixCheckbox.Indicator>
+											<Check size={10} className="text-white" />
+										</RadixCheckbox.Indicator>
+									</RadixCheckbox.Root>
+									Auto-merge when CI passes
 								</label>
 							) : null}
 						</div>

@@ -474,6 +474,107 @@ describe("sendPreparedPiRepair", () => {
 		expect(pi.writes).toEqual([]);
 	});
 
+	it("submits feedback into a live Paused session the human interrupted", async () => {
+		// Escape ends the turn but keeps the CLI alive, and the card is Paused rather
+		// than in Review because the work is unfinished. Refusing here would strand
+		// feedback on the most common card a reviewer leaves behind: one whose agent
+		// was stopped mid-task.
+		const pi = createPiManager();
+		pi.emit({
+			state: "paused",
+			reviewReason: null,
+			lastHookAt: Date.now(),
+			latestHookActivity: piActivity("agent_settled", "aborted"),
+		});
+		const restore = vi.fn(async () => ({ ok: true }));
+		const { prepare, settled } = createPreparation();
+		const result = await sendPreparedPiRepair({
+			manager: pi.manager,
+			taskId: "pi-task",
+			prepare,
+			restoreSavedSession: restore,
+		});
+		expect(result.ok).toBe(true);
+		expect(restore).not.toHaveBeenCalled();
+		expect(pi.writes).toEqual(["\x1b[200~Address the linked PR feedback.\x1b[201~", "\r"]);
+		// The completion watcher has to start from `paused`: the paste begins a real
+		// turn and only Pi's clean settle hook closes the durable receipt.
+		pi.emit({ state: "running", reviewReason: null, latestHookActivity: piActivity("agent_start") });
+		expect(settled).not.toHaveBeenCalled();
+		pi.emit({
+			state: "awaiting_review",
+			reviewReason: "hook",
+			lastHookAt: Date.now(),
+			latestHookActivity: piActivity("agent_settled"),
+		});
+		expect(settled).toHaveBeenCalledExactlyOnceWith({ status: "completed" });
+	});
+
+	it("repairs a restored In Progress card that comes back Paused", async () => {
+		// A tracked-PR card left In Progress is restored through `startTaskSession`,
+		// which parks an In Progress conversation Paused instead of in Review. The
+		// repair owns that restore, so the pause is the shape it has to accept —
+		// otherwise every repair after a restart failed with "not in Review".
+		const pi = createPiManager();
+		pi.setActive(false);
+		pi.emit({ state: "interrupted", reviewReason: "interrupted", pid: null });
+		const { prepare, settled } = createPreparation();
+		const result = await sendPreparedPiRepair({
+			manager: pi.manager,
+			taskId: "pi-task",
+			prepare,
+			restoreSavedSession: async () => {
+				pi.setActive(true);
+				pi.emit({
+					state: "paused",
+					reviewReason: null,
+					pid: 450,
+					startedAt: Date.now(),
+					lastHookAt: Date.now(),
+					latestHookActivity: piActivity("session_start"),
+				});
+				return { ok: true };
+			},
+		});
+		expect(result.ok).toBe(true);
+		expect(pi.writes).toEqual(["\x1b[200~Address the linked PR feedback.\x1b[201~", "\r"]);
+		pi.emit({ state: "running", reviewReason: null, latestHookActivity: piActivity("agent_start") });
+		pi.emit({
+			state: "awaiting_review",
+			reviewReason: "hook",
+			lastHookAt: Date.now(),
+			latestHookActivity: piActivity("agent_settled"),
+		});
+		expect(settled).toHaveBeenCalledExactlyOnceWith({ status: "completed" });
+	});
+
+	it("settles the receipt when the human pauses the repair turn itself", async () => {
+		// The same Escape that pauses a normal turn can land during a repair. The
+		// aborted settle hook is what reports it: leaving the receipt open would
+		// hold the batch as in-flight and keep the feedback watermark advanced.
+		const pi = createPiManager();
+		const { prepare, settled } = createPreparation();
+		const result = await sendPreparedPiRepair({
+			manager: pi.manager,
+			taskId: "pi-task",
+			prepare,
+			restoreSavedSession: async () => ({ ok: true }),
+		});
+		expect(result.ok).toBe(true);
+		pi.emit({ state: "running", reviewReason: null, latestHookActivity: piActivity("agent_start") });
+		pi.emit({
+			state: "paused",
+			reviewReason: null,
+			lastHookAt: Date.now(),
+			latestHookActivity: piActivity("agent_settled", "aborted"),
+		});
+		expect(settled).toHaveBeenCalledExactlyOnceWith({
+			status: "failed",
+			error: "Pi aborted its PR repair turn.",
+		});
+		expect(pi.listeners.size).toBe(0);
+	});
+
 	it("awaits the durable settle before reporting a post-prepare send failure", async () => {
 		// The service writes the failed dispatch the moment this function
 		// returns; the `onSettled` watermark rollback must land first, or

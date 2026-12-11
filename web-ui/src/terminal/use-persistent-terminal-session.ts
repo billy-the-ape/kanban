@@ -28,6 +28,7 @@ export interface UsePersistentTerminalSessionResult {
 	isStopping: boolean;
 	clearTerminal: () => void;
 	stopTerminal: () => Promise<void>;
+	focusTerminal: () => void;
 }
 
 export function usePersistentTerminalSession({
@@ -200,8 +201,13 @@ export function usePersistentTerminalSession({
 		terminalRef.current?.clear();
 	}, []);
 
+	const focusTerminal = useCallback(() => {
+		terminalRef.current?.focus();
+	}, []);
+
 	return {
 		containerRef,
+		focusTerminal,
 		lastError,
 		isStopping,
 		clearTerminal,

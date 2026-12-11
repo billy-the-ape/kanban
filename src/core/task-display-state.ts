@@ -21,10 +21,37 @@ export { runtimeTaskDisplayStateSchema } from "./api-contract";
 
 /** Session states where the agent is not working, so an In Progress card displays as Paused. */
 export const PAUSED_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set([
+	"paused",
 	"idle",
 	"interrupted",
 	"failed",
 ]);
+
+/**
+ * Session states that still describe a live process.
+ *
+ * The terminal runtime refuses to replace a session recorded in one of these
+ * states while its process handle exists: starting again answers with the
+ * existing summary and spawns nothing. `stopTaskSession` only signals the
+ * process, so the state leaves this set later, in the PTY exit handler. Any
+ * caller that stops a session and immediately wants a new one must therefore
+ * wait for that transition instead of issuing the start right away.
+ */
+export const LIVE_TASK_SESSION_STATES: ReadonlySet<RuntimeTaskSessionState> = new Set([
+	"running",
+	"paused",
+	"awaiting_review",
+]);
+
+export function isLiveTaskSessionState(state: RuntimeTaskSessionState): boolean {
+	return LIVE_TASK_SESSION_STATES.has(state);
+}
+
+export function hasLiveTaskSession(
+	summary: Pick<RuntimeTaskSessionSummary, "state"> | null | undefined,
+): summary is RuntimeTaskSessionSummary {
+	return summary !== null && summary !== undefined && isLiveTaskSessionState(summary.state);
+}
 
 /**
  * Hook event that marks a session queued behind a model-capacity slot.
@@ -56,7 +83,7 @@ export function isPlaceholderSessionSummary(summary: RuntimeTaskSessionSummary):
  *   so just-started sessions do not flash Paused before they report.
  * - A running session queued for a concurrency slot is `paused` (no agent is
  *   working yet); the queued check precedes the general running check.
- * - `awaiting_review` displays as `review`; `idle`, `interrupted` and
+ * - `awaiting_review` displays as `review`; `paused`, `idle`, `interrupted` and
  *   `failed` display as `paused`.
  */
 export function resolveTaskDisplayState(
@@ -210,4 +237,40 @@ export function compareProjectTaskListItems(a: RuntimeProjectTaskListItem, b: Ru
 		return a.projectId < b.projectId ? -1 : 1;
 	}
 	return 0;
+}
+
+/**
+ * Whether a prompt typed for this session can actually reach it.
+ *
+ * Kanban delivers a follow-up prompt by writing into the CLI's own terminal,
+ * so both halves have to hold: the summary must describe a run that is live or
+ * merely parked between turns, and it must carry a pid. The pid is what tells a
+ * finished run apart from an identical-looking card whose process Kanban has
+ * already reaped — an exited CLI still reads as "Ready for review", and a
+ * composer that ignored the pid would quietly drop the prompt on the floor.
+ */
+export function sessionCanAcceptPrompt(summary: RuntimeTaskSessionSummary | null | undefined): boolean {
+	if (!summary || isPlaceholderSessionSummary(summary) || summary.pid === null) {
+		return false;
+	}
+	return isLiveTaskSessionState(summary.state);
+}
+
+/**
+ * Why the composer cannot deliver a prompt, or null when it can.
+ *
+ * Said as a state of affairs rather than an error: a card whose run has ended
+ * is an ordinary place for a transcript to stop, not something that failed.
+ */
+export function describePromptBlockedSession(
+	summary: RuntimeTaskSessionSummary | null | undefined,
+	agentLabel: string,
+): string | null {
+	if (sessionCanAcceptPrompt(summary)) {
+		return null;
+	}
+	if (!summary || isPlaceholderSessionSummary(summary)) {
+		return `${agentLabel} has not started for this card, so there is nothing here to send a prompt to.`;
+	}
+	return `${agentLabel} is not running, so there is nothing to send a prompt to. Start the run again to keep steering it.`;
 }

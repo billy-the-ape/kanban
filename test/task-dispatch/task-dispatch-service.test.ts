@@ -117,6 +117,17 @@ function waitingSession(taskId: string): TaskDispatchSessionSnapshot {
 	return { summary: createSummary(taskId, "idle"), live: false, waitingForCapacity: true };
 }
 
+/**
+ * A Pi turn the human interrupted with Escape: the CLI is alive and waiting for
+ * Resume, and the card displays as Paused while the board keeps it In Progress.
+ */
+function pausedSession(taskId: string): TaskDispatchSessionSnapshot {
+	return {
+		summary: { ...createSummary(taskId, "paused", "pi"), pid: 4242 },
+		live: true,
+	};
+}
+
 function createReceipt(
 	taskId: string,
 	status: "delivered" | "no_op" | "paused" | "failed",
@@ -555,6 +566,21 @@ describe("getActiveWorkerTaskIds", () => {
 		expect(ids).toEqual([]);
 	});
 
+	it("counts a live Paused Pi as a held slot", () => {
+		// Interrupting a Pi turn ends the turn, not the session: Resume goes through
+		// the model-capacity gate but not this limit, so releasing the slot here let
+		// another backlog card start alongside the still-live CLI.
+		const ids = getActiveWorkerTaskIds([pausedSession("t-running")], board);
+		expect(ids).toEqual(["t-running"]);
+	});
+
+	it("ignores a summary hydrated from disk that still claims to be paused", () => {
+		// Same rule as a hydrated `running` record: nothing runs here, and the
+		// guarded Pi reattachment (not the queue) owns bringing that conversation
+		// back, so a dead record must not stall the worker budget forever.
+		expect(getActiveWorkerTaskIds([hydratedSession("t-dead", "paused")], board)).toEqual([]);
+	});
+
 	it("never counts shell terminals or the home agent as workers", () => {
 		const ids = getActiveWorkerTaskIds(
 			[
@@ -824,6 +850,29 @@ describe("dispatchReadyTasks", () => {
 		expect(startedTasks).toHaveLength(0);
 		// Diagnostics report the same worker set the pass used.
 		expect((await getTaskDispatchStatus(deps)).activeWorkerTaskIds).toEqual(["queued"]);
+	});
+
+	it("holds a worker slot for a card the human paused", async () => {
+		// One model slot, and `paused` is a live Pi whose turn was interrupted with
+		// Escape. Resume goes through the model-capacity gate rather than this pass,
+		// so a released slot let a second backlog card start next to the still-live
+		// CLI, and the board ended up with more agents than `workerLimit`.
+		const board = createBoard({
+			cardsByColumn: {
+				backlog: [createCard("b"), createCard("c")],
+				in_progress: [createCard("paused")],
+			},
+		});
+		const { deps, startedTasks } = createTestDeps({
+			board,
+			workerLimit: 1,
+			sessions: [pausedSession("paused")],
+		});
+		const response = await dispatchReadyTasks(deps);
+		expect(response.dispatchedTaskId).toBeNull();
+		expect(response.skippedReason).toBe("worker_busy");
+		expect(startedTasks).toHaveLength(0);
+		expect((await getTaskDispatchStatus(deps)).activeWorkerTaskIds).toEqual(["paused"]);
 	});
 
 	it("starts the next card once a queued card's wait ends", async () => {

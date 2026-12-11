@@ -63,8 +63,9 @@ function canTransitionTaskForHookEvent(summary: RuntimeTaskSessionSummary, event
 		return summary.state === "running";
 	}
 	return (
-		summary.state === "awaiting_review" &&
-		(summary.reviewReason === "attention" || summary.reviewReason === "hook" || summary.reviewReason === "error")
+		(summary.state === "paused" && summary.agentId === "pi") ||
+		(summary.state === "awaiting_review" &&
+			(summary.reviewReason === "attention" || summary.reviewReason === "hook" || summary.reviewReason === "error"))
 	);
 }
 

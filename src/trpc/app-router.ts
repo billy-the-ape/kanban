@@ -98,6 +98,8 @@ import type {
 	RuntimeTaskChatAbortResponse,
 	RuntimeTaskChatCancelRequest,
 	RuntimeTaskChatCancelResponse,
+	RuntimeTaskChatClearRequest,
+	RuntimeTaskChatClearResponse,
 	RuntimeTaskChatMessagesRequest,
 	RuntimeTaskChatMessagesResponse,
 	RuntimeTaskChatReloadRequest,
@@ -300,6 +302,8 @@ import {
 	runtimeTaskChatAbortResponseSchema,
 	runtimeTaskChatCancelRequestSchema,
 	runtimeTaskChatCancelResponseSchema,
+	runtimeTaskChatClearRequestSchema,
+	runtimeTaskChatClearResponseSchema,
 	runtimeTaskChatMessagesRequestSchema,
 	runtimeTaskChatMessagesResponseSchema,
 	runtimeTaskChatReloadRequestSchema,
@@ -546,6 +550,14 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskChatAbortRequest,
 		) => Promise<RuntimeTaskChatAbortResponse>;
+		/**
+		 * NEW-SESSION: wipe one native chat conversation so the next message starts a
+		 * fresh session. Used by the Kanbani sidebar's new-session action.
+		 */
+		clearTaskChatSession: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskChatClearRequest,
+		) => Promise<RuntimeTaskChatClearResponse>;
 		cancelTaskChatTurn: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskChatCancelRequest,
@@ -1048,6 +1060,12 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeTaskPrCommentResumeResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.runtimeApi.resumeTaskPrCommentHandling(ctx.workspaceScope, input);
+			}),
+		clearTaskChatSession: workspaceProcedure
+			.input(runtimeTaskChatClearRequestSchema)
+			.output(runtimeTaskChatClearResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.runtimeApi.clearTaskChatSession(ctx.workspaceScope, input);
 			}),
 		abortTaskChatTurn: workspaceProcedure
 			.input(runtimeTaskChatAbortRequestSchema)

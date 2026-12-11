@@ -87,13 +87,50 @@ describe("TaskPromptSection (AA-UNSUPPORTED)", () => {
 	});
 
 	it("copies the complete prompt", () => {
-		render({ prompt: LONG_PROMPT });
+		// The stored prompt can carry surrounding whitespace; the copy must
+		// put the complete prompt on the clipboard, not the trimmed value.
+		const prompt = "  Investigate the flaky suite  ";
+		render({ prompt });
 		expand();
 		act(() => {
 			(container.querySelector('button[aria-label="Copy task prompt"]') as HTMLButtonElement).click();
 		});
 
-		expect(writeText).toHaveBeenCalledWith(LONG_PROMPT);
+		expect(writeText).toHaveBeenCalledWith(prompt);
+	});
+
+	it("indicates that the prompt was copied", async () => {
+		render({ prompt: "Fix the login redirect" });
+		const copyButton = container.querySelector('button[aria-label="Copy task prompt"]');
+		expect(copyButton).toBeTruthy();
+		act(() => {
+			(copyButton as HTMLButtonElement).click();
+		});
+		await act(async () => {
+			for (let i = 0; i < 5; i++) {
+				await Promise.resolve();
+			}
+		});
+
+		expect(writeText).toHaveBeenCalledWith("Fix the login redirect");
+		// After a successful copy the icon switches to a check.
+		expect(container.querySelector('button[aria-label="Copy task prompt"] svg.lucide-check')).toBeTruthy();
+	});
+
+	it("falls back to execCommand when the Clipboard API is unavailable", () => {
+		const nav = navigator as unknown as { clipboard?: unknown };
+		delete nav.clipboard;
+		const execCommand = vi.fn(() => true);
+		Object.defineProperty(document, "execCommand", { value: execCommand, configurable: true, writable: true });
+
+		render({ prompt: "Fix the login redirect" });
+		expand();
+		act(() => {
+			(container.querySelector('button[aria-label="Copy task prompt"]') as HTMLButtonElement).click();
+		});
+
+		expect(execCommand).toHaveBeenCalledWith("copy");
+		expect(writeText).not.toHaveBeenCalled();
 	});
 
 	it("offers the edit affordance only for a task that may still be corrected", () => {

@@ -1,10 +1,12 @@
 import { getTaskTranscriptAgentLabel } from "@runtime-agent-transcript-support";
-import { ArrowDownToLine, CircleStop, History, Loader2, MessagesSquare, Terminal, X } from "lucide-react";
+import { describePromptBlockedSession, sessionCanAcceptPrompt } from "@runtime-task-display-state";
+import { ArrowDownToLine, CircleStop, History, Loader2, MessagesSquare, Pause, Terminal, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ActivityEntryRow } from "@/components/detail-panels/activity-entry-row";
 import { TaskSessionActions } from "@/components/detail-panels/task-session-actions";
+import { TranscriptPromptComposer } from "@/components/detail-panels/transcript-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
@@ -20,14 +22,24 @@ import { captureAnchor, restoreAnchor, type TranscriptAnchor, type TranscriptRow
  * different job from steering one: a reader wants to select and copy text, find
  * with the browser, scroll back through an hour of tool calls, and see which
  * turn is live now. The terminal stays one click away (`Open terminal`) for
- * typing, approval prompts, and every session whose history Kanban cannot read —
- * an agent with no structured history, a card with no bound session, or history
- * older than the bounded page Kanban reads.
+ * approval prompts and every session whose history Kanban cannot read — an agent
+ * with no structured history, a card with no bound session, or history older
+ * than the bounded page Kanban reads.
+ *
+ * Typing no longer needs that click: while the session can still read input, the
+ * panel carries a prompt box that writes to the same CLI the transcript is
+ * showing, so a reader answers the run from where they are reading it.
  */
 
 /** Within this many pixels of the last entry counts as "reading the live end". */
 const FOLLOW_BOTTOM_THRESHOLD_PX = 80;
 const LIVE_POLL_INTERVAL_MS = 2_500;
+
+/** What one prompt send answered: whether it landed, and why not when it did not. */
+export interface TranscriptPromptResult {
+	ok: boolean;
+	message?: string;
+}
 
 export interface ActivityTranscriptPanelProps {
 	taskId: string;
@@ -40,7 +52,11 @@ export interface ActivityTranscriptPanelProps {
 	 * (tests, embedders) still renders the transcript and simply has no button. */
 	onOpenTerminal?: () => void;
 	isOpeningTerminal?: boolean;
+	/** Delivers a typed prompt to the card's live session. Absent for a host that
+	 * has no input lane for this card (an archived column, an embedder). */
+	onSendPrompt?: (text: string) => Promise<TranscriptPromptResult>;
 	onStopSession?: () => Promise<void> | void;
+	onPauseSession?: () => Promise<void>;
 	isStopping?: boolean;
 	onCommit?: () => void;
 	onOpenPr?: () => void;
@@ -59,6 +75,7 @@ export interface ActivityTranscriptPanelProps {
 
 const stateLabels: Record<string, string> = {
 	running: "Running",
+	paused: "Paused",
 	awaiting_review: "Ready for review",
 	interrupted: "Interrupted",
 	failed: "Failed",
@@ -67,6 +84,7 @@ const stateLabels: Record<string, string> = {
 
 const stateTagStyles: Record<string, string> = {
 	running: "bg-status-green/15 text-status-green",
+	paused: "bg-status-orange/15 text-status-orange",
 	awaiting_review: "bg-status-orange/15 text-status-orange",
 	interrupted: "bg-status-red/15 text-status-red",
 	failed: "bg-status-red/15 text-status-red",
@@ -108,7 +126,9 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 		isVisible = true,
 		onOpenTerminal,
 		isOpeningTerminal = false,
+		onSendPrompt,
 		onStopSession,
+		onPauseSession,
 		isStopping = false,
 		panelBackgroundColor = "var(--color-surface-0)",
 	} = props;
@@ -127,6 +147,17 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 	// one formula covering both shifted the reader for one of them. Re-positioning
 	// the anchor row is correct for either, and a no-op when nothing moved.
 	const pendingAnchorRef = useRef<TranscriptAnchor | null>(null);
+	// A draft belongs to the conversation being read, so it survives every re-render
+	// of this card (a poll, an expanded tool row) and is dropped when the reader
+	// switches cards. Clearing it on unmount instead would punish a reader who
+	// blinked at a long tool row mid-sentence.
+	const [promptDraft, setPromptDraft] = useState("");
+	const [isSendingPrompt, setIsSendingPrompt] = useState(false);
+	const [promptError, setPromptError] = useState<string | null>(null);
+	// A prompt can outlive the card it was typed for: the reader may click another
+	// card while the write is in flight, and its failure line must not be painted
+	// onto a card that never asked for it.
+	const activeTaskIdRef = useRef(taskId);
 
 	const turnKey = useMemo(
 		() => [summary?.state ?? "none", summary?.startedAt ?? "none", summary?.exitCode ?? "none"].join(":"),
@@ -145,7 +176,14 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 		transcript;
 
 	useEffect(() => {
+		const switched = activeTaskIdRef.current !== taskId;
+		activeTaskIdRef.current = taskId;
 		isFollowingRef.current = true;
+		if (switched) {
+			setPromptDraft("");
+			setPromptError(null);
+			setIsSendingPrompt(false);
+		}
 	}, [taskId]);
 
 	const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
@@ -232,6 +270,46 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 		scrollToBottom("smooth");
 	}, [scrollToBottom, transcript.jumpToLatest]);
 
+	/**
+	 * Writes the draft to the card's own session. What the CLI then does with it —
+	 * answer an approval, take the next turn, fold it into the turn it is running —
+	 * is the agent's business; this only promises the bytes reached a session that
+	 * could read them.
+	 */
+	const handleSendPrompt = useCallback(async () => {
+		const text = promptDraft.trim();
+		if (!onSendPrompt || text.length === 0 || isSendingPrompt) {
+			return;
+		}
+		const targetTaskId = taskId;
+		setIsSendingPrompt(true);
+		setPromptError(null);
+		try {
+			const result = await onSendPrompt(text);
+			if (activeTaskIdRef.current !== targetTaskId) {
+				return;
+			}
+			if (result.ok) {
+				// The box empties only once the text is in the session, so a send that
+				// failed leaves the draft next to the reason it failed.
+				setPromptDraft("");
+				// A reader who has just spoken wants the answer: follow the live end again
+				// even if they had scrolled up a page to read something earlier.
+				scrollToBottom("smooth");
+			} else {
+				setPromptError(result.message ?? "Could not send the prompt to this session.");
+			}
+		} catch (error) {
+			// A dropped request is still an answer the reader needs: without this the
+			// box just refills itself and says nothing about why.
+			if (activeTaskIdRef.current === targetTaskId) {
+				setPromptError(error instanceof Error ? error.message : "Could not send the prompt to this session.");
+			}
+		} finally {
+			setIsSendingPrompt(false);
+		}
+	}, [isSendingPrompt, onSendPrompt, promptDraft, scrollToBottom, taskId]);
+
 	const toggleOutput = useCallback((id: string) => {
 		setOpenOutputIds((current) => {
 			const next = new Set(current);
@@ -247,8 +325,21 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 	const stateLabel = stateLabels[summary?.state ?? "idle"] ?? stateLabels.idle;
 	const stateTagStyle = stateTagStyles[summary?.state ?? "idle"] ?? "bg-surface-3 text-text-secondary";
 	const agentLabel = transcript.agentId ? getTaskTranscriptAgentLabel(transcript.agentId) : "Activity";
-	const canStop = summary?.state === "running" || summary?.state === "awaiting_review";
+	// The transcript names its agent only once the first page has landed, but the
+	// session summary already knows who would read a prompt, so a box rendered in
+	// that first frame never tells the reader to "Tell Activity what to do next".
+	const promptAgentLabel = getTaskTranscriptAgentLabel(transcript.agentId ?? summary?.agentId);
+	const handleSessionAction = onPauseSession ?? onStopSession;
+	const actionLabel = onPauseSession ? "Pause session" : "Stop session";
+	const canStop = onPauseSession
+		? summary?.state === "running" && summary.pid !== null
+		: summary?.state === "running" || summary?.state === "awaiting_review";
 	const showFallback = unsupported !== null && entries.length === 0 && !isLoading;
+	// A prompt goes to the CLI's own input, so the panel offers the box exactly when
+	// there is an input to write to, and says what to do otherwise rather than
+	// showing a box that would swallow the text.
+	const canAcceptPrompt = sessionCanAcceptPrompt(summary);
+	const blockedPromptHint = describePromptBlockedSession(summary, promptAgentLabel);
 
 	return (
 		// Radix `Tooltip` refuses to render without a provider, and this panel is
@@ -297,7 +388,7 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 							</Button>
 						) : null}
 						{onOpenTerminal ? (
-							<Tooltip side="bottom" content="Open the terminal for input and approvals">
+							<Tooltip side="bottom" content="Open the terminal to answer an approval prompt">
 								<Button
 									variant="default"
 									size="sm"
@@ -315,17 +406,25 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 								</Button>
 							</Tooltip>
 						) : null}
-						{onStopSession ? (
-							<Tooltip side="bottom" content={canStop ? "Stop session" : null}>
+						{handleSessionAction ? (
+							<Tooltip side="bottom" content={canStop ? actionLabel : null}>
 								<Button
-									icon={isStopping ? <Spinner size={12} /> : <CircleStop size={14} />}
+									icon={
+										isStopping ? (
+											<Spinner size={12} />
+										) : onPauseSession ? (
+											<Pause size={14} />
+										) : (
+											<CircleStop size={14} />
+										)
+									}
 									variant="ghost"
 									size="sm"
 									onClick={() => {
-										void onStopSession();
+										void handleSessionAction();
 									}}
 									disabled={!canStop || isStopping}
-									aria-label="Stop session"
+									aria-label={actionLabel}
 								/>
 							</Tooltip>
 						) : null}
@@ -438,6 +537,48 @@ export function ActivityTranscriptPanel(props: ActivityTranscriptPanelProps): Re
 					</div>
 				)}
 
+				{promptError ? (
+					<div className="flex items-center gap-2 border-t border-status-red/30 bg-status-red/10 px-3 py-1.5 text-[12px] text-status-red">
+						<span className="min-w-0 flex-1">{promptError}</span>
+						{onOpenTerminal ? (
+							<button
+								type="button"
+								onClick={onOpenTerminal}
+								className="shrink-0 text-accent hover:text-accent-hover"
+							>
+								Open terminal
+							</button>
+						) : null}
+						<Button
+							variant="ghost"
+							size="sm"
+							icon={<X size={12} />}
+							aria-label="Dismiss prompt error"
+							onClick={() => {
+								setPromptError(null);
+							}}
+						/>
+					</div>
+				) : null}
+				{onSendPrompt ? (
+					canAcceptPrompt ? (
+						<TranscriptPromptComposer
+							agentLabel={promptAgentLabel}
+							value={promptDraft}
+							onValueChange={setPromptDraft}
+							onSend={() => {
+								void handleSendPrompt();
+							}}
+							isSending={isSendingPrompt}
+						/>
+					) : (
+						// Not a disabled box: there is no session behind this card to type at,
+						// and an inert input reads as a broken one.
+						<p className="border-t border-border px-3 py-2 text-[11px] leading-relaxed text-text-tertiary">
+							{blockedPromptHint}
+						</p>
+					)
+				) : null}
 				<TaskSessionActions
 					taskId={taskId}
 					taskColumnId={taskColumnId}

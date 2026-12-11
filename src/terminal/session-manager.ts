@@ -4,11 +4,14 @@
 import type {
 	RuntimeTaskHookActivity,
 	RuntimeTaskImage,
-	RuntimeTaskSessionState,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
-import { MODEL_CAPACITY_WAIT_ACTIVITY_TEXT, MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME } from "../core/task-display-state";
+import {
+	isLiveTaskSessionState,
+	MODEL_CAPACITY_WAIT_ACTIVITY_TEXT,
+	MODEL_CAPACITY_WAIT_HOOK_EVENT_NAME,
+} from "../core/task-display-state";
 import {
 	type AgentAdapterLaunchInput,
 	type AgentOutputTransitionDetector,
@@ -109,6 +112,7 @@ export interface StartTaskSessionRequest {
 	resumeFromTrash?: boolean;
 	/** Reattach a saved Pi conversation but do not begin a model turn. */
 	restoreDetachedSession?: boolean;
+	restorePaused?: boolean;
 	cols?: number;
 	rows?: number;
 	env?: Record<string, string | undefined>;
@@ -164,10 +168,6 @@ function updateSummary(entry: SessionEntry, patch: Partial<RuntimeTaskSessionSum
 		updatedAt: now(),
 	};
 	return entry.summary;
-}
-
-function isActiveState(state: RuntimeTaskSessionState): boolean {
-	return state === "running" || state === "awaiting_review";
 }
 
 function cloneStartTaskSessionRequest(request: StartTaskSessionRequest): StartTaskSessionRequest {
@@ -407,7 +407,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				request: cloneStartTaskSessionRequest(request),
 			};
 		}
-		if (entry.active && isActiveState(entry.summary.state)) {
+		if (entry.active && isLiveTaskSessionState(entry.summary.state)) {
 			return cloneSummary(entry.summary);
 		}
 
@@ -704,9 +704,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			startedAt,
 			previousConfigFingerprint,
 		});
-		// Restored Pi starts idle. An "interrupted" state cannot be
-		// exited by Pi's normal hooks, so park it in an input-ready
-		// attention state until the next actual agent turn begins.
+		// A restored Pi has a live prompt and no active turn. Its board lane
+		// determines whether to show Pause or retain its previous review reason.
 		const restoredReviewReason =
 			summaryBeforeRestore.state === "awaiting_review" &&
 			(summaryBeforeRestore.reviewReason === "hook" ||
@@ -714,18 +713,25 @@ export class TerminalSessionManager implements TerminalSessionService {
 				summaryBeforeRestore.reviewReason === "error")
 				? summaryBeforeRestore.reviewReason
 				: "attention";
+		const restorePausedPi = request.restoreDetachedSession && request.restorePaused;
 		updateSummary(entry, {
-			state: request.restoreDetachedSession || request.resumeFromTrash ? "awaiting_review" : "running",
+			state: restorePausedPi
+				? "paused"
+				: request.restoreDetachedSession || request.resumeFromTrash
+					? "awaiting_review"
+					: "running",
 			agentId: request.agentId,
 			workspacePath: request.cwd,
 			pid: session.pid,
 			startedAt,
 			lastOutputAt: request.restoreDetachedSession ? summaryBeforeRestore.lastOutputAt : null,
-			reviewReason: request.restoreDetachedSession
-				? restoredReviewReason
-				: request.resumeFromTrash
-					? "attention"
-					: null,
+			reviewReason: restorePausedPi
+				? null
+				: request.restoreDetachedSession
+					? restoredReviewReason
+					: request.resumeFromTrash
+						? "attention"
+						: null,
 			exitCode: null,
 			lastHookAt: null,
 			latestHookActivity: null,
@@ -910,7 +916,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!entry) {
 			return null;
 		}
-		if (entry.active || !isActiveState(entry.summary.state)) {
+		if (entry.active || !isLiveTaskSessionState(entry.summary.state)) {
 			return cloneSummary(entry.summary);
 		}
 
@@ -1203,11 +1209,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 			next.hookEventName !== (previous?.hookEventName ?? null) ||
 			next.notificationType !== (previous?.notificationType ?? null) ||
 			next.source !== (previous?.source ?? null);
-		if (!didChange) {
+		// Pi reports an aborted turn independently of process exit. Keep the live
+		// PTY and publish the pause with the settle marker the capacity gate consumes.
+		const pausedPiTurn =
+			entry.active !== null &&
+			entry.summary.agentId === "pi" &&
+			(entry.summary.state === "running" ||
+				(entry.summary.state === "awaiting_review" && entry.summary.reviewReason === "attention")) &&
+			activity.source === "pi" &&
+			activity.hookEventName === "agent_settled" &&
+			activity.notificationType === "aborted";
+		if (!didChange && !pausedPiTurn) {
 			return cloneSummary(entry.summary);
 		}
 
 		const summary = updateSummary(entry, {
+			...(pausedPiTurn ? { state: "paused", reviewReason: null, warningMessage: null } : {}),
 			lastHookAt: now(),
 			latestHookActivity: next,
 		});

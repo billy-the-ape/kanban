@@ -40,6 +40,8 @@ export interface TaskDraft {
 	/** PRTRACK-1: server-owned PR automation preferences (explicit values win on save). */
 	autoAddressComments?: boolean;
 	autoFinishOnMerge?: boolean;
+	/** AM: auto-merge when CI passes (server-owned; only an explicit false persists at creation). */
+	autoMergeWhenApproved?: boolean;
 }
 
 export interface TaskMoveEvent {
@@ -227,6 +229,7 @@ function normalizeCard(rawCard: unknown): BoardCard | null {
 		pullRequests?: unknown;
 		autoAddressComments?: unknown;
 		autoFinishOnMerge?: unknown;
+		autoMergeWhenApproved?: unknown;
 		selectedAutomationPrKey?: unknown;
 		settingsRevision?: unknown;
 		lastPrompt?: unknown;
@@ -278,6 +281,7 @@ function normalizeCard(rawCard: unknown): BoardCard | null {
 		// normalize (the server re-owns them on save).
 		...(typeof card.autoAddressComments === "boolean" ? { autoAddressComments: card.autoAddressComments } : {}),
 		...(typeof card.autoFinishOnMerge === "boolean" ? { autoFinishOnMerge: card.autoFinishOnMerge } : {}),
+		...(typeof card.autoMergeWhenApproved === "boolean" ? { autoMergeWhenApproved: card.autoMergeWhenApproved } : {}),
 		...(typeof card.selectedAutomationPrKey === "string" && card.selectedAutomationPrKey
 			? { selectedAutomationPrKey: card.selectedAutomationPrKey }
 			: {}),
@@ -454,6 +458,9 @@ export function addTaskToColumnWithResult(
 			// PRTRACK-1: server-owned PR automation preferences.
 			autoAddressComments: draft.autoAddressComments,
 			autoFinishOnMerge: draft.autoFinishOnMerge,
+			// AM: only an explicit false persists at creation (the opt-in is
+			// default on; absent/true leaves the field unset).
+			autoMergeWhenApproved: draft.autoMergeWhenApproved,
 		},
 		createBrowserUuid,
 	);
@@ -673,6 +680,11 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 				autoAddressComments:
 					draft.autoAddressComments === undefined ? card.autoAddressComments : draft.autoAddressComments,
 				autoFinishOnMerge: draft.autoFinishOnMerge === undefined ? card.autoFinishOnMerge : draft.autoFinishOnMerge,
+				// AM: the auto-merge preference is written through the
+				// revision-checked settings mutation; the draft only preserves
+				// the card value when the field is omitted.
+				autoMergeWhenApproved:
+					draft.autoMergeWhenApproved === undefined ? card.autoMergeWhenApproved : draft.autoMergeWhenApproved,
 				updatedAt: Date.now(),
 			};
 		});

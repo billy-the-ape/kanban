@@ -620,7 +620,7 @@ export function useBoardInteractions({
 					}
 					continue;
 				}
-				if (summary.state === "running" && columnId === "review") {
+				if ((summary.state === "running" || summary.state === "paused") && columnId === "review") {
 					const programmaticMoveAttempt = tryProgrammaticCardMove(summary.taskId, columnId, "in_progress", {
 						skipKickoff: true,
 					});
@@ -906,18 +906,20 @@ export function useBoardInteractions({
 		[board, maybeRequestNotificationPermissionForTaskStart, startBacklogTaskWithAnimation],
 	);
 
-	// Resuming a paused In Progress task sends "Resume" as a chat prompt on
-	// the task's chat path, which re-activates (or rebinds) its session and
-	// lets the agent continue its existing workload.
 	const handleResumeTask = useCallback(
 		(taskId: string) => {
-			void sendTaskChatMessage(taskId, "Resume").then((result) => {
+			// Send Pi's Resume through tRPC so it takes the normal model-capacity path.
+			const sendResume =
+				sessions[taskId]?.agentId === "pi"
+					? sendTaskSessionInput(taskId, "Resume\r", { appendNewline: false, preferTerminal: false })
+					: sendTaskChatMessage(taskId, "Resume");
+			void sendResume.then((result) => {
 				if (!result.ok) {
 					notifyError(result.message ?? "Could not resume task session.");
 				}
 			});
 		},
-		[sendTaskChatMessage],
+		[sendTaskChatMessage, sendTaskSessionInput, sessions],
 	);
 
 	const handleStartAllBacklogTasks = useCallback(

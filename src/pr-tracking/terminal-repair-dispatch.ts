@@ -2,26 +2,13 @@
 // task's idle terminal, then settle the dispatch using the agent's turn hooks.
 import type { ClineTurnOutcome, ClineTurnPreparation } from "../cline-sdk/cline-turn-preparation";
 import type { RuntimeTaskChatSendResponse, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { buildBracketedPasteFrame } from "../terminal/bracketed-paste";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 
 const PI_READY_TIMEOUT_MS = 15_000;
 const REPAIR_TURN_START_TIMEOUT_MS = 60_000;
 const REPAIR_TURN_TIMEOUT_MS = 60 * 60_000;
 const REPAIR_PASTE_SETTLE_MS = 200;
-
-/**
- * Keep printable Unicode, tabs, and line breaks. Exclude terminal control
- * characters from untrusted GitHub feedback so they cannot break the
- * bracketed-paste frame or inject terminal shortcuts.
- */
-function stripTerminalControls(prompt: string): string {
-	return Array.from(prompt)
-		.filter((character) => {
-			const code = character.charCodeAt(0);
-			return code === 9 || code === 10 || (code >= 32 && code !== 127 && (code < 128 || code > 159));
-		})
-		.join("");
-}
 
 export interface PiPreparedRepairInput {
 	manager: TerminalSessionManager;
@@ -55,6 +42,12 @@ function isReadyPi(
 	manager: TerminalSessionManager,
 	taskId: string,
 ): boolean {
+	// A turn that ended with the CLI still alive is what can take a pasted
+	// repair. That is `awaiting_review` (a finished turn) and `paused` (the
+	// human interrupted the turn with Pi's Escape binding, or the card was
+	// restored into its In Progress lane without a turn), and both keep a live
+	// prompt. `running` cannot: pasting would land mid-turn.
+	//
 	// A Pi paused on an extension dialog (`ui_prompt_start`) is also
 	// `awaiting_review`, but pasting would answer the dialog instead of
 	// starting a turn. Key on the live dialog hook, not `reviewReason`:
@@ -64,7 +57,7 @@ function isReadyPi(
 	return (
 		summary?.agentId === "pi" &&
 		manager.hasActiveProcess(taskId) &&
-		summary.state === "awaiting_review" &&
+		(summary.state === "awaiting_review" || summary.state === "paused") &&
 		summary.latestHookActivity?.hookEventName !== "ui_prompt_start"
 	);
 }
@@ -197,7 +190,7 @@ async function sendPreparedTerminalRepair(
 			summary,
 			error:
 				agentId === "pi"
-					? "Pi is not in Review with an idle task session. Resolve an interrupted turn before resuming PR repairs."
+					? "Pi is not in Review or Paused with an idle task session. Resolve an interrupted turn before resuming PR repairs."
 					: "OpenCode needs an idle Build session after a completed turn. Finish the current turn or resume the task before retrying PR repair.",
 		};
 	}
@@ -341,9 +334,10 @@ async function sendPreparedTerminalRepair(
 				accepted = true;
 			}
 			// Paste as a single multiline prompt (not individual terminal commands).
-			// Strip control characters that could terminate the bracketed-paste frame.
-			const safePrompt = stripTerminalControls(prompt);
-			if (!manager.writeInput(taskId, Buffer.from(`\x1b[200~${safePrompt}\x1b[201~`, "utf8"))) {
+			// The frame builder strips control characters that could terminate the
+			// frame, which matters because this text is GitHub feedback.
+			const safePrompt = buildBracketedPasteFrame(prompt);
+			if (!manager.writeInput(taskId, Buffer.from(safePrompt, "utf8"))) {
 				throw new Error(`${agentName} terminal process disappeared before the repair was submitted.`);
 			}
 			await new Promise<void>((resolve) => setTimeout(resolve, REPAIR_PASTE_SETTLE_MS));
