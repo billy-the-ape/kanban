@@ -18,6 +18,7 @@
 // * bounded engine-side logs — the engine's own log rotation is capped, since
 //   an unbounded dev-server log is a disk-full bug on the host.
 import {
+	PREVIEW_LABEL_DATA_RETAINED,
 	PREVIEW_LABEL_ENGINE,
 	PREVIEW_LABEL_GENERATION_ID,
 	PREVIEW_LABEL_MANAGED_BY,
@@ -123,6 +124,300 @@ export function buildNetworkCreateCommand(
 
 export function buildNetworkRemoveCommand(engine: PreviewContainerEngine, networkName: string): PreviewEngineCommand {
 	return { command: engine, args: ["network", "remove", networkName] };
+}
+
+// --- ER-05: volumes, sidecars, setup steps -----------------------------------
+
+function labelFlagsWithExtra(labels: PreviewLabelInput, extraLabels: readonly string[] = []): string[] {
+	return [...buildPreviewLabels(labels), ...extraLabels].flatMap((label) => ["--label", label]);
+}
+
+/**
+ * A preview volume is named by Kanban and labelled like everything else, and only a name this
+ * feature gave (`kanban-preview-vol-…`, checked by the caller) is ever removed: an engine host
+ * usually holds other projects' volumes, and a mistaken `volume rm` destroys data no preview wrote.
+ *
+ * `retained` is recorded as a label rather than encoded in the name so the bulk lanes (project
+ * cleanup, an explicit reset) can list exactly what a Stop was not allowed to remove.
+ */
+export function buildVolumeCreateCommand(
+	engine: PreviewContainerEngine,
+	input: { name: string; labels: PreviewLabelInput; retained: boolean },
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: [
+			"volume",
+			"create",
+			...labelFlagsWithExtra(input.labels, input.retained ? [`${PREVIEW_LABEL_DATA_RETAINED}=true`] : []),
+			input.name,
+		],
+	};
+}
+
+export function buildVolumeRemoveCommand(engine: PreviewContainerEngine, volumeName: string): PreviewEngineCommand {
+	return { command: engine, args: ["volume", "remove", volumeName] };
+}
+
+/**
+ * Whether one named volume exists. A **retained** volume is created again on the launch after a
+ * Stop, and that is the expected case rather than an error, so `create` failing with "volume already
+ * exists" has to be told apart from a create that genuinely failed — and only this command proves
+ * which one happened. Absence is answered by a non-zero exit and a non-zero exit is also what a dead
+ * engine answers, so the caller must read the *wording* before concluding anything (see
+ * `isNotFoundFailure` in the runner).
+ *
+ * No `--type`: that is a flag of the top-level `inspect` (`inspect --type volume`), not of
+ * `volume inspect`, and both engines answer it with `unknown flag` — which would make this proof
+ * impossible and fail the second launch of every task with retained data.
+ */
+export function buildVolumeInspectCommand(engine: PreviewContainerEngine, volumeName: string): PreviewEngineCommand {
+	return { command: engine, args: ["volume", "inspect", "-f", "{{.Name}}", volumeName] };
+}
+
+/**
+ * Volumes carrying one generation's ownership token. No `--no-trunc`: podman's `volume ls` has no
+ * such flag (`unknown flag`, and a failed listing is *not* an empty one), and `{{.Name}}` needs no
+ * truncation. Absence is an empty result on exit 0, so callers must check the exit code first.
+ */
+export function buildVolumeListByTokenCommand(
+	engine: PreviewContainerEngine,
+	ownershipToken: string,
+): PreviewEngineCommand {
+	return {
+		command: engine,
+		args: ["volume", "ls", "--filter", `label=${PREVIEW_LABEL_TOKEN}=${ownershipToken}`, "--format", "{{.Name}}"],
+	};
+}
+
+/**
+ * Retained volumes for one workspace, and optionally one task. This is the listing behind project
+ * cleanup and **Reset data**, which have to reach data whose generation ended long ago and whose
+ * ownership record may already be gone.
+ */
+export function buildRetainedVolumeListCommand(
+	engine: PreviewContainerEngine,
+	scope: { workspaceId: string; taskId?: string },
+): PreviewEngineCommand {
+	const filters = [
+		"--filter",
+		`label=${PREVIEW_LABEL_DATA_RETAINED}=true`,
+		"--filter",
+		`label=${PREVIEW_LABEL_WORKSPACE_ID}=${scope.workspaceId}`,
+	];
+	if (scope.taskId !== undefined) {
+		filters.push("--filter", `label=${PREVIEW_LABEL_TASK_ID}=${scope.taskId}`);
+	}
+	return { command: engine, args: ["volume", "ls", ...filters, "--format", "{{.Name}}"] };
+}
+
+export interface PreviewServiceCreateInput {
+	containerName: string;
+	networkName: string;
+	/**
+	 * The name the app resolves the service by (its profile `id`). Docker and podman resolve
+	 * user-defined-network names by container name *or network alias*, never by the container's own
+	 * `--hostname` — and every service in a generation would share one hostname anyway. Without this
+	 * alias the generated `<PREFIX>_HOST` would name something the network does not know.
+	 */
+	networkAlias: string;
+	image: string;
+	labels: PreviewLabelInput;
+	volumeName: string | null;
+	volumeMountPath: string | null;
+	envFile: string;
+	containerHome: string;
+	limits: PreviewResourceLimits;
+	stopGraceSeconds: number;
+	command: string;
+	args: string[];
+}
+
+/**
+ * The sidecar container.
+ *
+ * It differs from the app container in exactly one way, and the difference is deliberate: a service
+ * gets **no `--read-only` root**. A database image legitimately writes to its own filesystem (a
+ * socket directory, a runtime config, an init step before the data volume is usable), and refusing
+ * that would break the only supported service type for a guarantee that is worth less than the
+ * equivalent one on the app container — which mounts the operator's worktree and must not be able to
+ * write to it. Everything that carries isolation across the *host* boundary stays: the `--internal`
+ * network, no published port, no cap, no new privileges, a pid cap, a pinned memory cap, and the
+ * same bounded engine-side log rotation.
+ *
+ * There is no `--user` either: an image's entrypoint expects its own uid, and mapping Kanban's uid
+ * into a Postgres container produces a data directory nobody can chown.
+ */
+export function buildServiceCreateCommand(
+	engine: PreviewContainerEngine,
+	input: PreviewServiceCreateInput,
+): PreviewEngineCommand {
+	const args: string[] = [
+		"create",
+		"--name",
+		input.containerName,
+		...labelFlagsWithExtra(input.labels),
+		"--network",
+		input.networkName,
+		"--network-alias",
+		input.networkAlias,
+		// No `--publish`/`--expose`: like the app, a service is reachable only from inside the
+		// generation network, so two tasks can each run `postgres:17` on 5432 at the same time and
+		// neither is a host listener.
+		"--hostname",
+		"kanban-preview-service",
+		"--env-file",
+		input.envFile,
+		"--tmpfs",
+		"/tmp:rw,size=64m,nosuid,nodev",
+		"--tmpfs",
+		buildHomeTmpfsOption(input.containerHome, "0:0"),
+		"--security-opt",
+		"no-new-privileges",
+		"--cap-drop",
+		"ALL",
+		// The entrypoint init set documented above: chown the data directory, then gosu/setpriv
+		// down to the image's own uid. Dropping these is what makes a database service die at
+		// `chown: ... Operation not permitted` instead of ever answering its readiness probe.
+		"--cap-add",
+		"CHOWN",
+		"--cap-add",
+		"DAC_OVERRIDE",
+		"--cap-add",
+		"FOWNER",
+		"--cap-add",
+		"SETGID",
+		"--cap-add",
+		"SETUID",
+		"--pids-limit",
+		String(input.limits.pids),
+		"--memory",
+		`${input.limits.memoryMb}m`,
+		"--memory-swap",
+		`${input.limits.memoryMb}m`,
+		"--cpus",
+		String(input.limits.cpus),
+		"--stop-signal",
+		"SIGTERM",
+		"--stop-timeout",
+		String(input.stopGraceSeconds),
+		"--log-driver",
+		"json-file",
+		"--log-opt",
+		"max-file=2",
+		"--log-opt",
+		"max-size=2m",
+	];
+	if (input.volumeName !== null && input.volumeMountPath !== null) {
+		args.push(volumeMountFlag(input.volumeName, input.volumeMountPath));
+	}
+	args.push("--", enginePositional(input.image, "image"));
+	if (input.command.trim().length > 0) {
+		args.push(enginePositional(input.command, "command"));
+	}
+	// An empty command means "the image's own entrypoint", not "no arguments": everything after
+	// the image is a positional (the `--` above terminates flag parsing), and the engines pass it
+	// to the entrypoint, replacing the image's CMD. A profile that declared args without a command
+	// asked for exactly that; dropping them silently would run the image's defaults instead.
+	args.push(...input.args);
+	return { command: engine, args };
+}
+
+/**
+ * A named volume mount. Like a bind mount the engine parses this as a comma-separated field, so the
+ * same path rules apply (checked by the caller and again here).
+ */
+function volumeMountFlag(volumeName: string, mountPath: string): string {
+	const source = assertMountPath(volumeName, "source");
+	const target = assertMountPath(mountPath, "target");
+	return `--mount=type=volume,src=${source},dst=${target}`;
+}
+
+export interface PreviewSetupRunInput {
+	containerName: string;
+	networkName: string;
+	image: string;
+	labels: PreviewLabelInput;
+	mounts: readonly PreviewContainerMountArg[];
+	envFile: string;
+	workdir: string;
+	containerHome: string;
+	limits: PreviewResourceLimits;
+	user: string;
+	useUserNamespace: boolean;
+	command: string;
+	args: string[];
+}
+
+/**
+ * A one-shot setup container (`run --rm`): it is built from the app's image and mounts, so a
+ * migration runs against the same code and `node_modules` the dev server will use, and `--rm` means
+ * a failed migration leaves no container behind for the release lane to discover.
+ *
+ * The root filesystem stays read-only, exactly as it is for the app: a setup command is code from
+ * the mounted worktree, and giving it a writable root would trade the isolation this whole module
+ * exists for in order to save declaring one writable path.
+ */
+export function buildSetupRunCommand(
+	engine: PreviewContainerEngine,
+	input: PreviewSetupRunInput,
+): PreviewEngineCommand {
+	const args: string[] = [
+		"run",
+		"--rm",
+		"--name",
+		input.containerName,
+		...labelFlagsWithExtra(input.labels),
+		"--network",
+		input.networkName,
+		"--hostname",
+		"kanban-preview-setup",
+		"--workdir",
+		input.workdir,
+		"--env-file",
+		input.envFile,
+		"--user",
+		input.user,
+		"--read-only",
+		"--tmpfs",
+		buildHomeTmpfsOption(input.containerHome, input.user),
+		"--tmpfs",
+		"/tmp:rw,size=256m,nosuid,nodev",
+		"--security-opt",
+		"no-new-privileges",
+		"--cap-drop",
+		"ALL",
+		"--pids-limit",
+		String(input.limits.pids),
+		"--memory",
+		`${input.limits.memoryMb}m`,
+		"--memory-swap",
+		`${input.limits.memoryMb}m`,
+		"--cpus",
+		String(input.limits.cpus),
+	];
+	if (input.useUserNamespace) {
+		args.splice(args.indexOf("--user"), 0, "--userns=keep-id");
+	}
+	for (const mount of input.mounts) {
+		args.push(mountFlag(mount));
+	}
+	args.push("--", enginePositional(input.image, "image"), enginePositional(input.command, "command"), ...input.args);
+	return { command: engine, args };
+}
+
+/**
+ * Exec a command inside an already-running service container, where the service's own client tools
+ * live (`psql`, `redis-cli`, a schema loader). Exit code is the answer, and nothing about the
+ * command survives: the container it ran in is the generation's.
+ */
+export function buildContainerExecCommand(
+	engine: PreviewContainerEngine,
+	containerId: string,
+	command: string,
+	args: readonly string[],
+): PreviewEngineCommand {
+	return { command: engine, args: ["exec", containerId, enginePositional(command, "command"), ...args] };
 }
 
 export function buildNetworkListCommand(engine: PreviewContainerEngine, ownershipToken: string): PreviewEngineCommand {
@@ -340,18 +635,21 @@ export function buildContainerLogsCommand(
 }
 
 /**
- * `logs -f` for the lifetime of the generation (the caller aborts it on stop).
+ * `logs -f` for the lifetime of a generation (the caller aborts it on stop).
  *
- * `--tail` is omitted deliberately: docker spells "everything" `all` and podman
- * rejects it (`invalid argument "all" for "--tail" flag: strconv.ParseInt`), while
- * both engines default to everything when the flag is absent — which is what a
- * following log stream means anyway.
+ * `--tail` is omitted deliberately: docker spells "everything" `all` and podman rejects it
+ * (`invalid argument "all" for "--tail" flag: strconv.ParseInt`), while both engines default to
+ * everything when the flag is absent — which is what a following log stream means anyway.
  */
+export function buildContainerFollowLogsArgs(containerId: string): string[] {
+	return ["logs", "--follow", containerId];
+}
+
 export function buildContainerFollowLogsCommand(
 	engine: PreviewContainerEngine,
 	containerId: string,
 ): PreviewEngineCommand {
-	return { command: engine, args: ["logs", "--follow", containerId] };
+	return { command: engine, args: buildContainerFollowLogsArgs(containerId) };
 }
 
 export function buildContainerStopCommand(
@@ -363,7 +661,11 @@ export function buildContainerStopCommand(
 }
 
 export function buildContainerRemoveCommand(engine: PreviewContainerEngine, containerId: string): PreviewEngineCommand {
-	return { command: engine, args: ["rm", "--force", containerId] };
+	// `--volumes` removes the *anonymous* volumes an image's VOLUME directives (or the engine)
+	// created for this container: without it they outlive the container and accumulate across
+	// launches of the same image. Named volumes are untouched by the flag and stay the ownership
+	// lane's to release from the record.
+	return { command: engine, args: ["rm", "--force", "--volumes", containerId] };
 }
 
 /** `|`-separated id/name/state, so a caller can read a listing without a parser. */
@@ -483,4 +785,9 @@ export function parseNetworkNames(output: string): string[] {
 		.split("\n")
 		.map((line) => line.trim())
 		.filter((line) => line.length > 0);
+}
+
+/** Volume listings answer one name per line; see `buildVolumeListByTokenCommand`. */
+export function parseVolumeNames(output: string): string[] {
+	return parseNetworkNames(output);
 }

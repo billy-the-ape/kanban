@@ -45,6 +45,46 @@ const previewOwnershipRecordSchema = z.object({
 	worktreePath: z.string(),
 	/** `launching` never survived a crash without engine objects to find. */
 	phase: z.enum(["launching", "live", "releasing"]),
+	/**
+	 * ER-05: the volumes this generation created, and whether each one outlives it.
+	 *
+	 * Optional because a record written before ER-05 owns no volumes — that is "none", not
+	 * "unknown": an old record cannot describe a service that did not exist yet. The list has to be
+	 * durable for the same reason the container name is: after a crash it is the only way to tell an
+	 * ephemeral volume (remove it with the generation) from retained data (only a reset may).
+	 */
+	volumes: z
+		.array(
+			z.object({
+				name: z.string().min(1),
+				retained: z.boolean(),
+			}),
+		)
+		.nullable()
+		.optional(),
+	/**
+	 * ER-05: the sidecars this generation brought up, recorded for the same reason: cleanup reporting
+	 * and the fact that a service container is released by its ownership label like any other. Null
+	 * means "none", and a record from before ER-05 has none to name.
+	 */
+	services: z
+		.array(
+			z.object({
+				id: z.string().min(1),
+				image: z.string(),
+				containerName: z.string(),
+				retained: z.boolean(),
+			}),
+		)
+		.nullable()
+		.optional(),
+	/**
+	 * ER-05: the declared (advisory) MB budget for the task's retained service data, from the profile
+	 * that started this generation. Reported so an operator can see the budget the retained fixture
+	 * declares; it is not an enforced disk limit (the local volume drivers have no per-volume size
+	 * cap). null when nothing here retains anything.
+	 */
+	retainedQuotaMb: z.number().int().nullable().optional(),
 	startedAt: z.number().int().nonnegative(),
 	updatedAt: z.number().int().nonnegative(),
 });

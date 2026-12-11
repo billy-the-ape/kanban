@@ -4,12 +4,15 @@ import type {
 	RuntimeBoardData,
 	RuntimeDirectoryListResponse,
 	RuntimeProjectAddResponse,
+	RuntimeProjectRemoveResponse,
 	RuntimeProjectSummary,
 	RuntimeProjectTaskCounts,
 	RuntimeProjectTasksResponse,
 } from "../core/api-contract";
 import { parseDirectoryListRequest, parseProjectAddRequest, parseProjectRemoveRequest } from "../core/api-validation";
+import { removePreviewDependencyWorkspaceTrees } from "../preview/preview-dependencies";
 import { stopPreviewsForWorkspace } from "../preview/preview-registry";
+import type { PreviewWorkspaceDrainResult } from "../preview/preview-service";
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceContext,
@@ -190,17 +193,22 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 
 				// ER-01: removing the project removes every task worktree it owns, so
 				// its previews are drained first; a task whose preview could not be
-				// proven released keeps its worktree.
-				const previewCleanup = await stopPreviewsForWorkspace({
-					workspaceId: body.projectId,
-					workspacePath: projectToRemove.repoPath,
-				}).catch((error: unknown) => {
+				// proven released keeps its worktree. This is the one lane allowed to
+				// discard retained service data: the operator has said the project is
+				// going away, and no later lane can attribute the volumes to anything.
+				const previewCleanup = await stopPreviewsForWorkspace(
+					{
+						workspaceId: body.projectId,
+						workspacePath: projectToRemove.repoPath,
+					},
+					{ removeRetainedData: true },
+				).catch((error: unknown): PreviewWorkspaceDrainResult => {
 					deps.warn(
 						`[preview] Could not drain previews for ${body.projectId}: ${error instanceof Error ? error.message : String(error)}`,
 					);
 					// A drain that threw proves nothing about what is owned, so it is the same
 					// "unknown ownership" state as an unreadable record.
-					return { stopped: [] as string[], blocked: [] as [], ownershipUnknown: true };
+					return { stopped: [], blocked: [], ownershipUnknown: true };
 				});
 				const previewBlockedTaskIds = new Set(previewCleanup.blocked.map((outcome) => outcome.taskId));
 				if (previewCleanup.ownershipUnknown) {
@@ -220,6 +228,33 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					taskIdsToCleanup.delete(taskId);
 				}
 
+				// ER-05: project removal is the one lane allowed to discard retained service data —
+				// and it may only do so when it can *prove* the data gone. Two shapes of "cannot
+				// prove": a blocked removal, and ownership state that could not be read at all (the
+				// drain then skips the retained-data lane entirely, and the drain-throw fallback
+				// reports the same unknown). In both, deleting the index entry now would leave named
+				// volumes no later lane can attribute. Keep the project (its previews were already
+				// stopped by the drain, which is not destructive) and let the operator retry once the
+				// state is readable or the engine can reach the volumes.
+				const retainedData = previewCleanup.retainedData;
+				const refusalReason = previewCleanup.ownershipUnknown
+					? "the preview ownership state could not be read, so no retained data can be shown to be absent"
+					: retainedData?.blocked === true
+						? (retainedData.reason ?? "the retained service data could not be removed")
+						: null;
+				if (refusalReason !== null) {
+					deps.warn(
+						`[preview] Project ${body.projectId} was not removed: ${refusalReason}. Removing it now would orphan the retained service data, so the project and its worktrees were kept.`,
+					);
+					return {
+						ok: false,
+						error:
+							`Could not remove project "${body.projectId}": ${refusalReason}. ` +
+							"The retained service data could not be proven removed, so the project and its worktrees were kept; " +
+							"resolve the preview state (or the container engine's access to the volumes) and try again.",
+					} satisfies RuntimeProjectRemoveResponse;
+				}
+
 				const removedTerminalManager = deps.getTerminalManagerForWorkspace(body.projectId);
 				if (removedTerminalManager) {
 					removedTerminalManager.markInterruptedAndStopAll();
@@ -230,6 +265,10 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					throw new Error(`Could not remove project index entry for "${body.projectId}".`);
 				}
 				await removeWorkspaceStateFiles(body.projectId);
+				// The project's tasks are gone, so their prepared dependency trees (the project's own
+				// copies of dependency snapshots) have no owner and would otherwise accumulate on the
+				// host. The shared snapshot cache keeps its entries for every other project.
+				await removePreviewDependencyWorkspaceTrees(body.projectId);
 				deps.disposeWorkspace(body.projectId, {
 					stopTerminalSessions: false,
 				});

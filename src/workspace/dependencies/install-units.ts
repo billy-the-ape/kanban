@@ -122,7 +122,7 @@ export function parsePnpmWorkspacePatterns(raw: string | null): string[] {
 			insidePackagesBlock = false;
 			continue;
 		}
-		const pattern = entry[1].trim().replace(/^['"]|['"]$/g, "");
+		const pattern = (entry[1] ?? "").trim().replace(/^['"]|['"]$/g, "");
 		if (pattern.length > 0) {
 			patterns.push(pattern);
 		}
@@ -233,7 +233,7 @@ export function parseDeclaredPackageManager(declared: string): WorktreePackageMa
 	if (match === null) {
 		return null;
 	}
-	const major = Number.parseInt(match[2], 10);
+	const major = Number.parseInt(match[2] ?? "", 10);
 	if (Number.isNaN(major) || major < 0) {
 		return null;
 	}
@@ -367,7 +367,12 @@ export async function detectInstallUnits(reader: CheckoutReader): Promise<Detect
 
 	// Workspace members contribute their manifests to the root install, whose
 	// output tree resolves them.
+	// A checkout with no install unit at all has no root to widen, and the caller already refuses
+	// that shape; guarding here keeps the guard visible to a reader who only sees this function.
 	const rootUnit = units[0];
+	if (rootUnit === undefined) {
+		return { units, projectDirectories };
+	}
 	for (const member of rootWorkspaceMembers) {
 		const manifest = await reader.readText(joinCheckoutPath(member, MANIFEST_FILENAME));
 		if (manifest === null) {

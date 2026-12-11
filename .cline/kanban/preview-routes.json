@@ -1,0 +1,25 @@
+{
+	"schemaVersion": 1,
+	"routes": [
+		{
+			"id": "kanban-board",
+			"match": [
+				"web-ui/src/components/board-card.tsx",
+				"web-ui/src/components/board-card-description.tsx",
+				"web-ui/src/components/board-column.tsx",
+				"web-ui/src/components/kanban-board.tsx"
+			],
+			"route": "/demo-project",
+			"component": null
+		},
+		{
+			"id": "kanban-task-detail",
+			"match": [
+				"web-ui/src/components/card-detail-view.tsx",
+				"web-ui/src/components/detail-panels"
+			],
+			"route": "/demo-project?task=demo4",
+			"component": null
+		}
+	]
+}

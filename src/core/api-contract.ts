@@ -4908,6 +4908,37 @@ export const PREVIEW_MAX_LIMIT_CPUS = 16;
 export const PREVIEW_MAX_LIMIT_MEMORY_MB = 32_768;
 export const PREVIEW_MAX_LIMIT_PIDS = 8192;
 
+// ER-05: the service and prep contract. Bounds only — the *rules* live in
+// `inspectPreviewProfile` (see the note on `runtimePreviewResourceLimitsSchema`),
+// so a profile that holds one out-of-range number is still readable enough to be
+// refused with a message that names the field.
+/** How many sidecars one generation may ask for. Each is a full container. */
+export const PREVIEW_MAX_SERVICES = 4;
+export const PREVIEW_MAX_SERVICE_ENV_ENTRIES = 32;
+export const PREVIEW_MIN_SERVICE_PORT = 1;
+export const PREVIEW_MAX_SERVICE_PORT = 65535;
+export const PREVIEW_DEFAULT_SERVICE_READINESS_TIMEOUT_MS = 60_000;
+export const PREVIEW_MIN_SERVICE_READINESS_TIMEOUT_MS = 1_000;
+export const PREVIEW_MAX_SERVICE_READINESS_TIMEOUT_MS = 600_000;
+export const PREVIEW_DEFAULT_SETUP_STEP_TIMEOUT_MS = 300_000;
+export const PREVIEW_MIN_SETUP_STEP_TIMEOUT_MS = 1_000;
+export const PREVIEW_MAX_SETUP_STEP_TIMEOUT_MS = 900_000;
+/**
+ * The declared MB budget for retained service data. It is **advisory**: validated against the
+ * documented bounds and shown in the UI, but not enforced — neither Docker's nor podman's local
+ * volume driver supports a per-volume size limit, so a profile can still fill the host's disk.
+ */
+export const PREVIEW_DEFAULT_DATA_RETENTION_MB = 1_024;
+export const PREVIEW_MIN_DATA_RETENTION_MB = 64;
+export const PREVIEW_MAX_DATA_RETENTION_MB = 20_480;
+export const PREVIEW_MAX_DEPENDENCY_ROOTS = 16;
+export const PREVIEW_MAX_TOOLCHAINS = 8;
+/** Bounded launch timeline: cache hit/miss, service, migration, seed, readiness. */
+export const PREVIEW_MAX_PROGRESS_ENTRIES = 64;
+export const PREVIEW_MAX_SERVICE_ID_LENGTH = 32;
+/** How many prepared dependency trees one task keeps before the oldest is dropped. */
+export const PREVIEW_DEPS_MAX_TREES_PER_TASK = 2;
+
 /**
  * One development environment variable. Secrets are stored as references only:
  * a plain value is written to disk, a secret reference is resolved at launch by
@@ -4959,6 +4990,112 @@ export const runtimePreviewResourceLimitsSaveSchema = z.object({
 export type RuntimePreviewResourceLimitsSave = z.infer<typeof runtimePreviewResourceLimitsSaveSchema>;
 
 /**
+ * ER-05: how the preview gets its `node_modules`.
+ *
+ * `roots` names the install scopes the dev server needs (`.` plus nested projects such as
+ * `web-ui`); `toolchains` names what the runner image provides (`node22`) and is part of the cache
+ * identity, so a tree built for one ABI is never handed to a container built for another.
+ * `prepare` is the install policy on top of `KANBAN_WORKTREE_DEPS_INSTALL`: `cache_only` restores a
+ * snapshot and says so when there is none, and `off` grants nothing beyond what the worktree
+ * already has.
+ *
+ * Deep-partial on purpose, exactly like the resource limits above: a stored value has to stay
+ * **readable** so it can be refused with a reason naming its field, because a profile whose parse
+ * failed reads as *absent* — which would let one half-written service entry delete the operator's
+ * whole preview configuration on the next unrelated project-config save. Every rule about these
+ * shapes therefore lives in `inspectPreviewProfile` (`src/preview/preview-profile.ts`), which the
+ * settings save and a launch share.
+ */
+export const runtimePreviewDependencyPolicySchema = z.object({
+	roots: z.array(z.string()).optional(),
+	toolchains: z.array(z.string()).optional(),
+	prepare: z.enum(["auto", "cache_only", "off"]).optional(),
+});
+export type RuntimePreviewDependencyPolicy = z.infer<typeof runtimePreviewDependencyPolicySchema>;
+
+/**
+ * ER-05: one disposable sidecar service (a database, a queue) that lives on the generation's own
+ * private network for the lifetime of one launch.
+ *
+ * There is deliberately **no host, URL, or endpoint field**: a service is reachable only by its
+ * service name inside the generation network, so no live production endpoint can be supplied here.
+ * `credentials` names the user and database the runner generates an ephemeral password for; that
+ * password never appears in a profile, an ownership record, a status response, or a log line.
+ */
+export const runtimePreviewServiceDataSchema = z.object({
+	/** Where the service's data lives inside its container (a volume, never the worktree). */
+	mountPath: z.string().optional(),
+	/** `ephemeral` is destroyed with the generation; `retained` survives Stop only. */
+	mode: z.enum(["ephemeral", "retained"]).optional(),
+	/** Quota bound for retained data, in MB. Ignored for `ephemeral`. */
+	retentionMb: z.number().int().nullable().optional(),
+});
+export type RuntimePreviewServiceData = z.infer<typeof runtimePreviewServiceDataSchema>;
+
+/**
+ * Readiness is an exec inside the service container whose exit code is the answer (`pg_isready`,
+ * `redis-cli ping`): the app image cannot be expected to speak the service's protocol, and an HTTP
+ * probe would judge the application rather than the dependency it depends on.
+ */
+export const runtimePreviewServiceReadinessSchema = z.object({
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	timeoutMs: z.number().int().optional(),
+});
+export type RuntimePreviewServiceReadiness = z.infer<typeof runtimePreviewServiceReadinessSchema>;
+
+export const runtimePreviewServiceSchema = z.object({
+	/** Slug that doubles as the in-network hostname and the env-var prefix. */
+	id: z.string().optional(),
+	image: z.string().optional(),
+	/** Empty means the image's own entrypoint. */
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	/** The TCP port the app connects to. Null means "no port" (a file-only service). */
+	port: z.number().int().nullable().optional(),
+	readiness: runtimePreviewServiceReadinessSchema.optional(),
+	env: z.array(runtimePreviewEnvEntrySchema).optional(),
+	data: runtimePreviewServiceDataSchema.nullable().optional(),
+	credentials: z
+		.object({
+			username: z.string().optional(),
+			database: z.string().optional(),
+			/** Env-name prefix for the generated trio; defaults to the uppercased id. */
+			prefix: z.string().nullable().optional(),
+			/**
+			 * Client URL scheme (`postgresql`, `redis`, `mysql`) for the generated `<PREFIX>_URL`
+			 * and, on the first credentialed service, `DATABASE_URL`. Only a scheme: the host is
+			 * always the in-network service name, so no live endpoint can be expressed here.
+			 */
+			urlScheme: z.string().nullable().optional(),
+		})
+		.nullable()
+		.optional(),
+});
+export type RuntimePreviewService = z.infer<typeof runtimePreviewServiceSchema>;
+
+/**
+ * ER-05: one approved setup command. It is exec'd directly (never through a shell), and `runsOn`
+ * decides which container runs it: the app's own image and mounts, or exec'd inside the named
+ * service, where the service's client tools live.
+ */
+export const runtimePreviewSetupStepSchema = z.object({
+	command: z.string().optional(),
+	args: z.array(z.string()).optional(),
+	timeoutMs: z.number().int().optional(),
+	runsOn: z.enum(["app", "service"]).optional(),
+	serviceId: z.string().nullable().optional(),
+});
+export type RuntimePreviewSetupStep = z.infer<typeof runtimePreviewSetupStepSchema>;
+
+/** Ordered setup contract: migrate, then seed, after every service is ready and before the app starts. */
+export const runtimePreviewSetupSchema = z.object({
+	migrate: runtimePreviewSetupStepSchema.nullable().optional(),
+	seed: runtimePreviewSetupStepSchema.nullable().optional(),
+});
+export type RuntimePreviewSetup = z.infer<typeof runtimePreviewSetupSchema>;
+
+/**
  * The stored project profile. Every field is present after normalization;
  * `applicationPort` null means "use the profile default".
  */
@@ -4980,6 +5117,18 @@ export const runtimePreviewProfileSchema = z.object({
 	writablePaths: z.array(z.string()),
 	env: z.array(runtimePreviewEnvEntrySchema),
 	limits: runtimePreviewResourceLimitsSchema,
+	/** ER-05: the prep and service contract. Present after normalization. */
+	dependencies: runtimePreviewDependencyPolicySchema,
+	services: z.array(runtimePreviewServiceSchema),
+	setup: runtimePreviewSetupSchema,
+	/**
+	 * ER-06: the operator's explicit approval that this profile's dev surface is
+	 * share-safe over an internet-facing ingress. Defaults to false: WAN sharing
+	 * is refused for every profile that has not been approved here, because dev
+	 * servers can expose source, maps, file-related endpoints, and diagnostics.
+	 * Project-level only — a task override can never widen it.
+	 */
+	shareSafeForWan: z.boolean(),
 });
 export type RuntimePreviewProfile = z.infer<typeof runtimePreviewProfileSchema>;
 
@@ -4999,6 +5148,14 @@ export const runtimePreviewProfileSaveSchema = z.object({
 	writablePaths: z.array(z.string()).optional(),
 	env: z.array(runtimePreviewEnvEntrySchema).optional(),
 	limits: runtimePreviewResourceLimitsSaveSchema.optional(),
+	// ER-05. `null` clears each back to its documented default (no services, no prep),
+	// the same signal `applicationPort` uses; `undefined` leaves what is stored alone,
+	// so a settings save that names two fields never silently deletes a service.
+	dependencies: runtimePreviewDependencyPolicySchema.nullable().optional(),
+	services: z.array(runtimePreviewServiceSchema).nullable().optional(),
+	setup: runtimePreviewSetupSchema.nullable().optional(),
+	/** ER-06: operator approval for WAN sharing; `false`/omitted keeps the profile private. */
+	shareSafeForWan: z.boolean().optional(),
 });
 export type RuntimePreviewProfileSave = z.infer<typeof runtimePreviewProfileSaveSchema>;
 
@@ -5036,6 +5193,12 @@ export const runtimePreviewEffectiveProfileSchema = z.object({
 	readinessTimeoutMs: z.number().int(),
 	image: z.string(),
 	writablePaths: z.array(z.string()),
+	/** ER-05: what the launch will prepare and start alongside the dev server. */
+	dependencies: runtimePreviewDependencyPolicySchema,
+	services: z.array(runtimePreviewServiceSchema),
+	setup: runtimePreviewSetupSchema,
+	/** ER-06: the approval the share path reads (project-level; overrides never carry it). */
+	shareSafeForWan: z.boolean(),
 	limits: z.object({
 		cpus: z.number(),
 		memoryMb: z.number().int(),
@@ -5068,6 +5231,13 @@ export const runtimePreviewStageSchema = z.enum([
 	"worktree_ready",
 	"mounts_planned",
 	"secrets_resolved",
+	// ER-05: the prep/service stages. Only reached by a profile that declares them.
+	"dependencies_preparing",
+	"dependencies_ready",
+	"services_starting",
+	"services_ready",
+	"migrating",
+	"seeding",
 	"container_starting",
 	"readiness_waiting",
 	"ready",
@@ -5083,6 +5253,41 @@ export const runtimePreviewIssueSchema = z.object({
 });
 export type RuntimePreviewIssue = z.infer<typeof runtimePreviewIssueSchema>;
 
+/**
+ * ER-05: one entry in the launch timeline. `stage` is the same vocabulary as `stage`
+ * so a pane can group entries, and `message` is operator text that has been through
+ * the same redaction as the logs — never a credential, a command line, or an env value.
+ */
+export const runtimePreviewProgressEntrySchema = z.object({
+	stage: runtimePreviewStageSchema,
+	message: z.string(),
+	at: z.number(),
+});
+export type RuntimePreviewProgressEntry = z.infer<typeof runtimePreviewProgressEntrySchema>;
+
+/** ER-05: how one dependency root got its tree. Mirrors the worktree dependency layer's vocabulary. */
+export const runtimePreviewDependencyStatusSchema = z.object({
+	root: z.string(),
+	// The dependency layer's own vocabulary, deliberately not a second enum: a source the layer can
+	// never report would leave the pane rendering a state no launch produces, and a source it adds
+	// without touching this list fails to compile here instead of reporting "skipped".
+	source: z.enum(["cache", "install", "already-present", "skipped", "failed", "off", "unprepared"]),
+	detail: z.string().nullable(),
+	cacheKey: z.string().nullable(),
+});
+export type RuntimePreviewDependencyStatus = z.infer<typeof runtimePreviewDependencyStatusSchema>;
+
+/** ER-05: what one sidecar is doing right now. */
+export const runtimePreviewServiceStatusSchema = z.object({
+	id: z.string(),
+	image: z.string(),
+	state: z.enum(["pending", "starting", "ready", "failed", "released"]),
+	detail: z.string().nullable(),
+	/** True when this service keeps data between launches. */
+	retained: z.boolean(),
+});
+export type RuntimePreviewServiceStatus = z.infer<typeof runtimePreviewServiceStatusSchema>;
+
 export const runtimePreviewFailureSchema = z.object({
 	kind: z.enum([
 		"disabled",
@@ -5095,6 +5300,11 @@ export const runtimePreviewFailureSchema = z.object({
 		"exit",
 		"cancelled",
 		"ownership",
+		// ER-05: the dependency store, a sidecar, and a setup command each fail for
+		// their own reasons, and an operator reading "launch" learns nothing.
+		"dependencies",
+		"service",
+		"setup",
 	]),
 	stage: runtimePreviewStageSchema,
 	message: z.string(),
@@ -5143,6 +5353,18 @@ export const runtimePreviewStatusResponseSchema = z.object({
 	blockers: z.array(z.string()),
 	/** Validation problems in the stored/effective profile (reported, never guessed). */
 	profileIssues: z.array(runtimePreviewIssueSchema),
+	/**
+	 * ER-05: the bounded launch timeline — cache hit/miss, service startup, migration,
+	 * seed, readiness — newest last. It is what tells an operator a warm launch took the
+	 * cache path without an install, and which step a failed launch died in.
+	 */
+	progress: z.array(runtimePreviewProgressEntrySchema),
+	/** ER-05: per-dependency-root outcome (cache / install / already present / skipped). */
+	dependencies: z.array(runtimePreviewDependencyStatusSchema),
+	/** ER-05: per-service state, in the order the launch brings them up. */
+	services: z.array(runtimePreviewServiceStatusSchema),
+	/** ER-05: the task's declared retained-service-data budget in MB (advisory: not measured, not enforced). */
+	retainedQuotaMb: z.number().int().nullable(),
 	/** True when the effective profile changed since the live generation started. */
 	staleProfile: z.boolean(),
 	/**
@@ -5189,6 +5411,23 @@ export const runtimePreviewEffectiveProfileRequestSchema = z.object({
 });
 export type RuntimePreviewEffectiveProfileRequest = z.infer<typeof runtimePreviewEffectiveProfileRequestSchema>;
 
+// ER-05: the explicit data reset. A *mutation*, and a narrow one: it removes only the
+// retained service data this task owns, it refuses while a generation is live (the data a
+// running dev server is using is not "resettable"), and it never touches another task's
+// volumes — which is what makes two copies of one service-backed profile independent.
+export const runtimePreviewResetDataResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Volumes removed by this call. */
+	removed: z.number().int().nonnegative(),
+	/** True when something could not be proven removed, so the caller keeps the evidence. */
+	blocked: z.boolean(),
+	reason: z.string().nullable(),
+	retainedQuotaMb: z.number().int().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewResetDataResponse = z.infer<typeof runtimePreviewResetDataResponseSchema>;
+
 // ER-02: the one-time bootstrap grant for a ready generation. The response's
 // `grant` must be POSTed once to `bootstrapUrl` (the exact preview host); it is
 // never embedded in a link, so it stays out of the address bar and access logs.
@@ -5210,6 +5449,110 @@ export const runtimePreviewGatewayOpenResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewGatewayOpenResponse = z.infer<typeof runtimePreviewGatewayOpenResponseSchema>;
+
+// ── ER-06: network sharing ────────────────────────────────────────────────
+//
+// Sharing is a deployment-owned extension of the ER-02 gateway: an operator
+// (from the board, behind normal access) publishes one ready generation to a
+// configured audience for a bounded lifetime, and revokes it at any time.
+// Nothing here carries a grant token — the join link lives in the response's
+// `url`, and access is bound to the edge identity policy at the gateway.
+
+/** The network an audience represents; WAN audiences need a share-safe profile. */
+export const runtimePreviewShareAudienceNetworkSchema = z.enum(["lan", "tailnet", "wan"]);
+export type RuntimePreviewShareAudienceNetwork = z.infer<typeof runtimePreviewShareAudienceNetworkSchema>;
+
+/** One configured audience, as the operator sees it (never the identity policy itself). */
+export const runtimePreviewShareAudienceSchema = z.object({
+	id: z.string(),
+	label: z.string(),
+	network: runtimePreviewShareAudienceNetworkSchema,
+});
+export type RuntimePreviewShareAudience = z.infer<typeof runtimePreviewShareAudienceSchema>;
+
+/**
+ * What this workspace may share right now. `eligible` false means the policy is
+ * configured but this project is not on its list (or the gateway is off); the
+ * reasons say which, in the runtime's own words.
+ */
+export const runtimePreviewSharePolicyResponseSchema = z.object({
+	ok: z.boolean(),
+	/** True when sharing is configured, this gateway serves it, and this project is eligible. */
+	enabled: z.boolean(),
+	/** Why sharing is unavailable, in one operator-facing sentence (null when enabled). */
+	reason: z.string().nullable(),
+	/** Configured audiences, in configuration order. */
+	audiences: z.array(runtimePreviewShareAudienceSchema),
+	/** The longest lifetime an operator may request (policy maximum). */
+	maxGrantLifetimeMs: z.number().int().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewSharePolicyResponse = z.infer<typeof runtimePreviewSharePolicyResponseSchema>;
+
+export const runtimePreviewShareCreateRequestSchema = z.object({
+	taskId: z.string().min(1),
+	audienceId: z.string().min(1),
+	/** Requested lifetime; refused above the policy maximum. */
+	lifetimeMs: z.number().int().positive(),
+});
+export type RuntimePreviewShareCreateRequest = z.infer<typeof runtimePreviewShareCreateRequestSchema>;
+
+export const runtimePreviewShareCreateResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	/** Stable id for the grants list / revoke lane. */
+	shareId: z.string().nullable(),
+	/**
+	 * The join link to hand out. The token rides in the URL *fragment*, which
+	 * never reaches a server log; the link alone still grants nothing — the edge
+	 * identity policy authorizes the recipient.
+	 */
+	url: z.string().nullable(),
+	expiresAt: z.number().nullable(),
+	/** Why no grant was issued (not eligible, WAN without approval, ...). */
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareCreateResponse = z.infer<typeof runtimePreviewShareCreateResponseSchema>;
+
+/** One outstanding (or recently settled) share grant, as the grants list shows it. */
+export const runtimePreviewShareGrantSchema = z.object({
+	id: z.string(),
+	audienceId: z.string(),
+	audienceLabel: z.string(),
+	generationId: z.string(),
+	createdAt: z.number(),
+	expiresAt: z.number(),
+	/** `revoked` wins over `expired`; the gateway settles these lazily. */
+	state: z.enum(["active", "expired", "revoked"]),
+});
+export type RuntimePreviewShareGrant = z.infer<typeof runtimePreviewShareGrantSchema>;
+
+export const runtimePreviewShareListResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	grants: z.array(runtimePreviewShareGrantSchema),
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareListResponse = z.infer<typeof runtimePreviewShareListResponseSchema>;
+
+export const runtimePreviewShareRevokeRequestSchema = z.object({
+	taskId: z.string().min(1),
+	shareId: z.string().min(1),
+});
+export type RuntimePreviewShareRevokeRequest = z.infer<typeof runtimePreviewShareRevokeRequestSchema>;
+
+export const runtimePreviewShareRevokeResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	shareId: z.string(),
+	/** True when the grant was live and is now revoked (a second revoke is idempotent-false). */
+	revoked: z.boolean(),
+	reason: z.string().nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewShareRevokeResponse = z.infer<typeof runtimePreviewShareRevokeResponseSchema>;
 
 export const runtimePreviewEffectiveProfileResponseSchema = z.object({
 	/**
@@ -5287,3 +5630,219 @@ export const runtimePreviewTaskOverrideGetResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewTaskOverrideGetResponse = z.infer<typeof runtimePreviewTaskOverrideGetResponseSchema>;
+
+// ── ER-07: agent-initiated Playwright checks against a live preview ─────────
+//
+// A running task preview can be checked by an agent through one bounded,
+// task-scoped action. The request names either an approved suite or a bounded
+// list of Playwright interactions; it never carries arbitrary test code, and it
+// is bound to the task's active writer session and preview generation. The
+// result record is the durable evidence a task can point at (and ER-08 can
+// reuse its `verifiedRoute`/`testTarget` fields).
+
+/**
+ * One bounded Playwright interaction inside a check request. The vocabulary is
+ * deliberately small and typed: the worker executes these as data, never as
+ * code supplied by the agent.
+ */
+export const runtimePreviewCheckInteractionSchema = z.discriminatedUnion("action", [
+	/** Navigate the preview to a root-relative route on its own origin. */
+	z.object({
+		action: z.literal("goto"),
+		route: z.string().min(1).max(500),
+	}),
+	/** Assert the rendered page contains the given text. */
+	z.object({
+		action: z.literal("expectText"),
+		text: z.string().min(1).max(200),
+	}),
+	/** Click the first element whose accessible text matches. */
+	z.object({
+		action: z.literal("clickText"),
+		text: z.string().min(1).max(200),
+	}),
+]);
+export type RuntimePreviewCheckInteraction = z.infer<typeof runtimePreviewCheckInteractionSchema>;
+
+/** An agent-declared hint about where the turn's change is visible (ER-08). */
+export const runtimePreviewCheckFollowHintSchema = z.object({
+	/** Same-preview root-relative route the agent declares (validated against project mappings). */
+	route: z.string().min(1).max(500),
+	/** Optional stable component anchor within that route. */
+	component: z.string().min(1).max(100).optional(),
+});
+export type RuntimePreviewCheckFollowHint = z.infer<typeof runtimePreviewCheckFollowHintSchema>;
+
+export const runtimePreviewCheckRequestSchema = z.object({
+	taskId: z.string().min(1).max(200),
+	/** An approved suite id (see the preview-check suite registry); mutually exclusive with `interactions`. */
+	suite: z.string().min(1).max(64).optional(),
+	/** A bounded interaction list; mutually exclusive with `suite`. */
+	interactions: z.array(runtimePreviewCheckInteractionSchema).max(12).optional(),
+	/**
+	 * AA-S1: the launch attempt token from the agent environment, so a superseded
+	 * child or plugin cannot request a check for a task it no longer owns.
+	 */
+	attemptId: z.string().min(1).max(200).optional(),
+	/**
+	 * ER-08: an agent-declared hint about where this turn's change is visible.
+	 * The route is validated against the project's declared route mappings at
+	 * request time and re-validated at follow-resolution time; an unvalidated
+	 * or unmapped hint is a refusal, never a navigation.
+	 */
+	followHint: runtimePreviewCheckFollowHintSchema.optional(),
+});
+export type RuntimePreviewCheckRequest = z.infer<typeof runtimePreviewCheckRequestSchema>;
+
+/** Terminal outcome of one check run. `passed` is the only success status. */
+export const runtimePreviewCheckStatusSchema = z.enum(["passed", "failed", "timed_out", "cancelled", "error"]);
+export type RuntimePreviewCheckStatus = z.infer<typeof runtimePreviewCheckStatusSchema>;
+
+/** One failed step, bounded: the step title plus a short error excerpt. */
+export const runtimePreviewCheckFailedStepSchema = z.object({
+	title: z.string(),
+	error: z.string().nullable(),
+});
+export type RuntimePreviewCheckFailedStep = z.infer<typeof runtimePreviewCheckFailedStepSchema>;
+
+/** A retained check artifact (a screenshot), bounded in count and size. */
+export const runtimePreviewCheckArtifactSchema = z.object({
+	name: z.string(),
+	bytes: z.number().int().nonnegative(),
+});
+export type RuntimePreviewCheckArtifact = z.infer<typeof runtimePreviewCheckArtifactSchema>;
+
+/**
+ * The durable result record for one check run, stored task-scoped and returned
+ * verbatim by the reads. `verifiedRoute` and `testTarget` are the small typed
+ * seam ER-08 reuses: the route a passing check verified and what it targeted.
+ */
+export const runtimePreviewCheckResultSchema = z.object({
+	schemaVersion: z.literal(1),
+	checkId: z.string(),
+	taskId: z.string(),
+	workspaceId: z.string(),
+	/** The preview generation this check was bound to at request time. */
+	generationId: z.string(),
+	suite: z.string().nullable(),
+	interactionCount: z.number().int().nonnegative().nullable(),
+	status: runtimePreviewCheckStatusSchema,
+	startedAt: z.number(),
+	finishedAt: z.number().nullable(),
+	durationMs: z.number().int().nonnegative().nullable(),
+	totals: z.object({
+		total: z.number().int().nonnegative(),
+		passed: z.number().int().nonnegative(),
+		failed: z.number().int().nonnegative(),
+		skipped: z.number().int().nonnegative(),
+	}),
+	failedSteps: z.array(runtimePreviewCheckFailedStepSchema),
+	/** Bounded tail of the worker's output; never contains the gateway grant. */
+	outputExcerpt: z.string(),
+	artifacts: z.array(runtimePreviewCheckArtifactSchema),
+	/** ER-08 seam: the same-preview route a passing check verified (null otherwise). */
+	verifiedRoute: z.string().nullable(),
+	/** ER-08 seam: the suite id or interaction target the check ran (null otherwise). */
+	testTarget: z.string().nullable(),
+	/** ER-08: the agent-declared follow hint this run carried, when it carried one. */
+	followHint: runtimePreviewCheckFollowHintSchema.nullable().optional(),
+	message: z.string().nullable(),
+});
+export type RuntimePreviewCheckResult = z.infer<typeof runtimePreviewCheckResultSchema>;
+
+export const runtimePreviewCheckResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	/** Present for every settled run (including failures); null for a refusal. */
+	result: runtimePreviewCheckResultSchema.nullable(),
+});
+export type RuntimePreviewCheckResponse = z.infer<typeof runtimePreviewCheckResponseSchema>;
+
+export const runtimePreviewCheckGetRequestSchema = z.object({
+	taskId: z.string().min(1).max(200),
+	/** Omit to read the task's most recent settled or running check. */
+	checkId: z.string().min(1).max(200).optional(),
+});
+export type RuntimePreviewCheckGetRequest = z.infer<typeof runtimePreviewCheckGetRequestSchema>;
+
+export const runtimePreviewCheckGetResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	result: runtimePreviewCheckResultSchema.nullable(),
+});
+export type RuntimePreviewCheckGetResponse = z.infer<typeof runtimePreviewCheckGetResponseSchema>;
+
+export const runtimePreviewCheckListResponseSchema = z.object({
+	ok: z.boolean(),
+	message: z.string().nullable(),
+	/** Newest first, bounded. */
+	results: z.array(runtimePreviewCheckResultSchema),
+});
+export type RuntimePreviewCheckListResponse = z.infer<typeof runtimePreviewCheckListResponseSchema>;
+
+// ── ER-08: follow the last completed turn ─────────────────────────────────
+//
+// A completed agent turn can resolve to one *preview follow target*: a
+// validated same-preview relative route (plus an optional stable component
+// anchor) that the Preview pane may bring into view. Targets are resolved
+// server-side from the turn's own evidence — a route a passing Playwright run
+// verified, an agent-declared hint checked against the project's route
+// mappings, or deterministic changed-file mappings — and published bound to
+// the preview generation they belong to. A turn that yields no reliable
+// target publishes `target: null` with a `note` saying why, never a guess.
+
+/**
+ * One resolved follow target. `route` is always a validated same-preview
+ * root-relative route — the pane builds the navigation URL from the live
+ * generation's own gateway origin plus this route, and nothing else.
+ */
+export const runtimePreviewFollowTargetSchema = z.object({
+	route: z.string().min(1).max(500),
+	/** Stable component anchor for in-place focus (opt-in app anchors), or null. */
+	component: z.string().min(1).max(100).nullable(),
+	/** How the target resolved: a passing Playwright run, a validated agent hint, or file mappings. */
+	source: z.enum(["playwright", "hint", "mapping"]),
+	/** The declared mapping entry the target came from (null for a Playwright-verified route). */
+	mappingId: z.string().min(1).max(64).nullable(),
+	/** Bounded changed-path list the mapping resolution considered (empty for playwright/hint). */
+	changedPaths: z.array(z.string()),
+});
+export type RuntimePreviewFollowTarget = z.infer<typeof runtimePreviewFollowTargetSchema>;
+
+/**
+ * The published outcome for one completed turn. `generationId` binds the
+ * publication to the preview generation it was resolved against; a retained
+ * publication re-binds (never re-guesses) when the operator explicitly brings
+ * a new generation up.
+ */
+export const runtimePreviewFollowPublicationSchema = z.object({
+	schemaVersion: z.literal(1),
+	workspaceId: z.string(),
+	taskId: z.string(),
+	/** The preview generation this publication is bound to; null while no generation owns it. */
+	generationId: z.string().nullable(),
+	/** The completed turn's checkpoint number. */
+	turn: z.number().int().positive(),
+	/** The completed turn's checkpoint commit — the dedupe identity together with the generation. */
+	checkpointCommit: z.string(),
+	publishedAt: z.number(),
+	/** The resolved target, or null when the turn yields none (`note` says why). */
+	target: runtimePreviewFollowTargetSchema.nullable(),
+	/** Why there is no target, when there is none. */
+	note: z.string().nullable(),
+	/** True when the turn changed more paths than the bounded list carries. */
+	truncated: z.boolean(),
+});
+export type RuntimePreviewFollowPublication = z.infer<typeof runtimePreviewFollowPublicationSchema>;
+
+/** The Preview pane's read of one task's follow state (poll-able, in-memory, cheap). */
+export const runtimePreviewFollowStatusResponseSchema = z.object({
+	ok: z.boolean(),
+	taskId: z.string(),
+	state: runtimePreviewStateSchema,
+	generationId: z.string().nullable(),
+	/** The latest publication for this task, or null when no completed turn has been followed yet. */
+	publication: runtimePreviewFollowPublicationSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimePreviewFollowStatusResponse = z.infer<typeof runtimePreviewFollowStatusResponseSchema>;

@@ -18,30 +18,56 @@
 // * **Expand is a layout change, not a reload.** The frame keeps its place in the
 //   tree and its own key, so route and form state survive the toggle.
 
-import { AlertTriangle, ExternalLink, Globe, Home, Maximize2, Minimize2, RefreshCw, RotateCw } from "lucide-react";
+import {
+	AlertTriangle,
+	Crosshair,
+	Database,
+	ExternalLink,
+	Globe,
+	Home,
+	Maximize2,
+	Minimize2,
+	Pause,
+	RefreshCw,
+	RotateCw,
+	Share2,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { notifyError } from "@/components/app-toaster";
 import { PreviewEnvironmentEditor } from "@/components/detail-panels/preview-environment-editor";
 import { PreviewFrame, type PreviewFrameAuthorization } from "@/components/detail-panels/preview-frame";
 import { PreviewLogs } from "@/components/detail-panels/preview-logs";
+import { PreviewShareDialog } from "@/components/detail-panels/preview-share-dialog";
 import { PreviewNotice, PreviewSection } from "@/components/shared/preview-environment-primitives";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { type PreviewActionName, usePreviewEnvironment } from "@/hooks/use-preview-environment";
+import { usePreviewFollow } from "@/hooks/use-preview-follow";
+import { usePreviewSharing } from "@/hooks/use-preview-sharing";
 import { buildPreviewFrameName, navigatePreviewFrame, openPreviewInNewTab } from "@/preview/preview-bootstrap";
+import {
+	buildPreviewFollowNavigationUrl,
+	describePreviewFollowNoTarget,
+	PREVIEW_FOLLOW_SETTLE_MS,
+	previewFollowTargetKey,
+} from "@/preview/preview-follow-view-model";
 import {
 	describePreviewHost,
 	describePreviewStage,
 	describePreviewState,
 	isPreviewGenerationLive,
 	isTransientPreviewState,
+	previewDependencyLines,
 	previewFrameUrl,
 	previewMayBeStopped,
+	previewResetDisabledReason,
+	previewServiceLines,
 	previewStartDisabledReason,
 	previewStopLabel,
+	summarizePreviewLaunch,
 	summarizePreviewOverride,
 } from "@/preview/preview-view-model";
 import type { RuntimePreviewGatewayOpenResponse } from "@/runtime/types";
@@ -92,7 +118,17 @@ export function PreviewPanel({
 		restart,
 		openGateway,
 		saveOverride,
+		resetData,
 	} = usePreviewEnvironment({ workspaceId, taskId, visible });
+	// ER-06: the share policy/grants read and the share/revoke mutations. The
+	// dialog only renders the share action when the policy says this workspace
+	// may share, so a deployment without sharing pays for one small read.
+	const sharing = usePreviewSharing({ workspaceId, taskId, visible });
+	// ER-08: the last completed turn's follow publication. An explicit, off-by-
+	// default preference; the read is cheap and the pane never starts, stops, or
+	// switches anything because of it.
+	const follow = usePreviewFollow({ workspaceId, taskId, visible });
+	const [shareDialogOpen, setShareDialogOpen] = useState(false);
 
 	const [authorization, setAuthorization] = useState<PreviewFrameAuthorization | null>(null);
 	const [openResult, setOpenResult] = useState<RuntimePreviewGatewayOpenResponse | null>(null);
@@ -113,6 +149,11 @@ export function PreviewPanel({
 	// an Open that is still in flight, which means owning the counter that says which answer is
 	// current — see the bump below.
 	const openRequestRef = useRef(0);
+	// ER-08: the follow target key this pane has already navigated to. A new
+	// generation retires the frame (and its place in the page), so the key is
+	// forgotten with it: a retained target that re-binds to the new generation
+	// may navigate once again.
+	const lastFollowedKeyRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (generationRef.current === generationId) {
 			return;
@@ -126,6 +167,7 @@ export function PreviewPanel({
 		// spinner goes with it: leaving it set would have the pane report "authorizing this
 		// generation" for a generation that no longer exists, with no control able to retry.
 		setIsOpenPending(false);
+		lastFollowedKeyRef.current = null;
 		// ...and so does its *answer*. Only a newer Open bumped this counter before, so a refusal or a
 		// throw for the retired generation still matched `requestId` in `handleOpen` and wrote itself
 		// back — rendering "Kanban could not authorize this preview … Nothing was started" on a pane
@@ -293,6 +335,72 @@ export function PreviewPanel({
 	const liveAuthorization =
 		authorization !== null && live && authorization.generationId === generationId ? authorization : null;
 
+	// --- ER-08: follow the last completed turn -------------------------------
+
+	const followPublication = follow.followStatus?.ok === true ? follow.followStatus.publication : null;
+	const followTarget = followPublication?.target ?? null;
+	const followTargetKey = previewFollowTargetKey(followPublication);
+	const followNoTargetNote = describePreviewFollowNoTarget(followPublication);
+
+	/**
+	 * Navigate the visible, authorized frame to a follow target — the first cut
+	 * navigates using the iframe URL (a by-name anchor click, exactly like Home):
+	 * the URL is built from the live generation's own gateway origin plus the
+	 * validated route, never from anything read out of the frame. A target that
+	 * cannot be trusted yields no URL and never navigates.
+	 */
+	const navigateToFollowTarget = useCallback(
+		(target: { route: string; component: string | null }, key: string): boolean => {
+			if (liveAuthorization === null) {
+				return false;
+			}
+			const url = buildPreviewFollowNavigationUrl({
+				gatewayUrl: liveAuthorization.url,
+				route: target.route,
+				component: target.component,
+			});
+			if (url === null) {
+				return false;
+			}
+			if (!navigatePreviewFrame({ url, frameName: buildPreviewFrameName(liveAuthorization.generationId) })) {
+				return false;
+			}
+			lastFollowedKeyRef.current = key;
+			return true;
+		},
+		[liveAuthorization],
+	);
+
+	const handleGoToLatestChange = useCallback(() => {
+		if (followTarget === null || followTargetKey === null) {
+			return;
+		}
+		navigateToFollowTarget(followTarget, followTargetKey);
+	}, [followTarget, followTargetKey, navigateToFollowTarget]);
+
+	// Auto-follow navigates the *visible ready* preview only, at most once per
+	// target key, after a bounded settle window so HMR/build settling can finish
+	// first. Follow is explicit and off by default; enabling it navigates the
+	// current target once (the operator asked to be brought there), and Pause is
+	// the toggle turning it back off — the pane keeps its layout state either way.
+	useEffect(() => {
+		if (
+			!follow.followEnabled ||
+			!visible ||
+			liveAuthorization === null ||
+			state !== "ready" ||
+			followTarget === null ||
+			followTargetKey === null ||
+			lastFollowedKeyRef.current === followTargetKey
+		) {
+			return;
+		}
+		const timer = window.setTimeout(() => {
+			navigateToFollowTarget(followTarget, followTargetKey);
+		}, PREVIEW_FOLLOW_SETTLE_MS);
+		return () => window.clearTimeout(timer);
+	}, [follow.followEnabled, visible, liveAuthorization, state, followTarget, followTargetKey, navigateToFollowTarget]);
+
 	// Each control carries *its own* action. A launch stays pending for the whole pull-and-readiness
 	// wait while its cancel runs alongside it, so one shared "something is running" flag would disable
 	// the very button needed to abort the launch that is visibly spinning.
@@ -319,6 +427,33 @@ export function PreviewPanel({
 				(state === "starting" || state === "ready"
 					? "This generation is already running. Use Restart to reconfigure it."
 					: null));
+	// ER-05: the pane shows only what the runtime reported. An empty list means there is nothing to
+	// say (a profile with no dependencies and no services), which is the ordinary ER-04 case and must
+	// not render a section full of dashes.
+	const launchSummary = useMemo(() => summarizePreviewLaunch(status), [status]);
+	const dependencyLines = useMemo(() => previewDependencyLines(status), [status]);
+	const serviceLines = useMemo(() => previewServiceLines(status), [status]);
+	// The timeline is most useful while a launch is going on or has just failed; a ready generation
+	// would otherwise carry the whole launch history under the frame forever.
+	const progressLines = useMemo(() => {
+		if (!status) {
+			return [];
+		}
+		if (status.state === "ready" || status.state === "stopped") {
+			return [];
+		}
+		return status.progress.slice(-6);
+	}, [status]);
+	const resetReason = previewResetDisabledReason(status);
+
+	const handleResetData = useCallback(() => {
+		void resetData().then((outcome) => {
+			if (!outcome.ok && outcome.message) {
+				notifyError(outcome.message);
+			}
+		});
+	}, [resetData]);
+
 	const frameReason = useMemo(() => {
 		if (!status) {
 			return null;
@@ -392,6 +527,21 @@ export function PreviewPanel({
 								</Tooltip>
 							</>
 						) : null}
+						{/* ER-06: only an eligible ready generation gets a share action,
+						    and only when the deployment configured sharing for this project. */}
+						{sharing.policy?.enabled && live ? (
+							<Tooltip content="Share this preview with a configured audience" side="bottom">
+								<Button
+									variant="ghost"
+									size="sm"
+									icon={<Share2 size={14} />}
+									className={cn("h-5", mobile && "min-h-11")}
+									aria-label="Share this preview"
+									onClick={() => setShareDialogOpen(true)}
+									data-preview-share
+								/>
+							</Tooltip>
+						) : null}
 						<Tooltip content="Open in new tab" side="bottom">
 							<Button
 								variant="ghost"
@@ -461,12 +611,52 @@ export function PreviewPanel({
 						size={mobile ? "md" : "sm"}
 						variant="ghost"
 						icon={<RefreshCw size={12} />}
-						onClick={refresh}
+						onClick={() => {
+							refresh();
+							follow.refresh();
+						}}
 						aria-label="Re-check the preview environment"
 						className={mobile ? "min-h-11" : undefined}
 					>
 						Re-check
 					</Button>
+					{/* ER-08: Follow is explicit and off by default. Enabling it brings the
+					    last completed turn's target into view (once per target); Pause turns
+					    following off so the operator can keep browsing manually. */}
+					<Tooltip
+						content={
+							follow.followEnabled
+								? "Pause following: the preview stays where you put it and new turns stop navigating it"
+								: "Follow the last completed agent turn: bring the page it changed into view (off by default)"
+						}
+						side="bottom"
+					>
+						<Button
+							size={mobile ? "md" : "sm"}
+							variant={follow.followEnabled ? "primary" : "ghost"}
+							icon={follow.followEnabled ? <Pause size={12} /> : <Crosshair size={12} />}
+							aria-pressed={follow.followEnabled}
+							onClick={() => follow.setFollowEnabled(!follow.followEnabled)}
+							className={mobile ? "min-h-11" : undefined}
+							data-preview-follow-toggle
+						>
+							{follow.followEnabled ? "Pause following" : "Follow"}
+						</Button>
+					</Tooltip>
+					{!follow.followEnabled && followTarget !== null && liveAuthorization !== null && state === "ready" ? (
+						<Tooltip content="Navigate the preview to the page the last completed turn changed" side="bottom">
+							<Button
+								size={mobile ? "md" : "sm"}
+								variant="ghost"
+								icon={<Crosshair size={12} />}
+								onClick={handleGoToLatestChange}
+								className={mobile ? "min-h-11" : undefined}
+								data-preview-follow-goto
+							>
+								Go to latest change
+							</Button>
+						</Tooltip>
+					) : null}
 				</div>
 
 				<div className="flex min-w-0 flex-col gap-1.5 px-2 pt-1.5">
@@ -519,6 +709,20 @@ export function PreviewPanel({
 							Asking Kanban to authorize this generation…
 						</p>
 					) : null}
+					{/* ER-08: a turn with no reliable target reports *why* instead of being
+					    silently ignored, and a failed follow read is an error, not "no target". */}
+					{follow.error !== null ? (
+						<PreviewNotice
+							tone="warning"
+							text={`The follow state could not be read: ${follow.error}`}
+							testId="preview-follow-error"
+						/>
+					) : null}
+					{followNoTargetNote !== null ? (
+						<p className="m-0 text-[11px] text-text-tertiary" data-preview-follow-note>
+							{followNoTargetNote}
+						</p>
+					) : null}
 					{frameUrl && liveAuthorization ? (
 						<p className="m-0 text-[11px] text-text-tertiary" data-preview-origin>
 							{describePreviewHost(liveAuthorization.url)}
@@ -538,6 +742,89 @@ export function PreviewPanel({
 				<div className="flex max-h-[45%] min-h-0 shrink-0 flex-col overflow-y-auto px-2 pb-2">
 					<PreviewSection id="logs" title="Environment logs" defaultOpen>
 						<PreviewLogs logs={logs} follow={transitional} onRefresh={refresh} mobile={mobile} />
+					</PreviewSection>
+					{/* ER-05: what this launch actually did.
+
+						Whether the app started from a warm cache or paid for an install, which sidecars came
+						up, and how much data is being kept are facts only the runtime knows, and they are the
+						facts the operator needs before deciding to restart, reset, or wait. Nothing here is
+						guessed from elapsed time, and none of it is fetched by any lane but this pane's reads. */}
+					<PreviewSection id="launch-report" title="Launch report" subtitle={launchSummary?.line ?? null}>
+						{launchSummary ? (
+							<p
+								className="m-0 text-[11px] text-text-secondary"
+								data-preview-launch-summary
+								data-preview-launch-state={launchSummary.state}
+							>
+								{launchSummary.state === "warm"
+									? "Warm launch: the dependencies came from the cache, with no install and no download."
+									: launchSummary.state === "cold"
+										? "Cold launch: something was installed or had to be prepared from scratch."
+										: "Dependency preparation: see the per-root lines below for what each root did."}
+							</p>
+						) : null}
+						{dependencyLines.length > 0 ? (
+							<ul
+								className="m-0 flex flex-col gap-0.5 pl-0 text-[11px] text-text-tertiary"
+								data-preview-dependencies
+							>
+								{dependencyLines.map((line) => (
+									<li key={line}>{line}</li>
+								))}
+							</ul>
+						) : null}
+						{serviceLines.length > 0 ? (
+							<ul
+								className="m-0 flex flex-col gap-0.5 pl-0 text-[11px] text-text-tertiary"
+								data-preview-services
+							>
+								{serviceLines.map((line) => (
+									<li key={line}>{line}</li>
+								))}
+							</ul>
+						) : null}
+						{progressLines.length > 0 ? (
+							<ol
+								className="m-0 flex flex-col gap-0.5 pl-4 text-[11px] text-text-tertiary"
+								data-preview-progress
+							>
+								{progressLines.map((entry) => (
+									// `at`+`stage` alone collide: dependency preparation appends one
+									// `dependencies_preparing` entry per root in a synchronous loop, so a
+									// multi-root profile shares a timestamp and stage across rows. The
+									// message is stable across polls (the list is a sliding window), so it
+									// keeps keys unique without the remount churn an index key would cause.
+									<li key={`${entry.at}-${entry.stage}-${entry.message}`}>{entry.message}</li>
+								))}
+							</ol>
+						) : null}
+						{status?.retainedQuotaMb ? (
+							<div className="flex items-center gap-1.5" data-preview-retained>
+								<Database size={11} />
+								<span className="text-[11px] text-text-tertiary">
+									Retained service data: {status.retainedQuotaMb} MB declared budget
+								</span>
+								<Tooltip
+									content={
+										resetReason ??
+										"Delete this task's retained service data. The next Start seeds a fresh copy; other tasks using this profile keep theirs."
+									}
+									side="bottom"
+								>
+									<Button
+										variant="ghost"
+										size="sm"
+										className="h-5 px-1.5 text-[11px]"
+										icon={<RotateCw size={11} />}
+										disabled={resetReason !== null || isPendingAction("reset")}
+										onClick={handleResetData}
+										data-preview-reset-data
+									>
+										Reset data
+									</Button>
+								</Tooltip>
+							</div>
+						) : null}
 					</PreviewSection>
 					<PreviewSection
 						id="environment"
@@ -590,6 +877,7 @@ export function PreviewPanel({
 						) : null}
 					</PreviewSection>
 				</div>
+				<PreviewShareDialog open={shareDialogOpen} onOpenChange={setShareDialogOpen} sharing={sharing} />
 			</div>
 		</TooltipProvider>
 	);

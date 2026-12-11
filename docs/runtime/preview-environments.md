@@ -1,4 +1,4 @@
-# Task preview environments (ER-01, ER-02, ER-03, ER-04)
+# Task preview environments (ER-01–ER-08)
 
 A task preview is a bounded dev server for one task worktree, started only by an
 operator through the runtime API. ER-01 shipped the configuration, the lifecycle, and
@@ -9,16 +9,26 @@ board-side half: the **Preview** tab in the task detail view, its environment co
 and **Settings → Preview** for project defaults (see "The Preview tab"). ER-04 turns
 the first project on: **Kanban previews itself**, from the task's own worktree, with its
 own disposable state root, a seeded demo project, and HMR into the same frame (see
-"Kanban as the first preview app"). **Nothing is
-enabled by default**: no engine is probed, no port is opened, and no gateway listener
-exists until an operator provisions DNS and a certificate (below), and the tab is inert
-until then.
+"Kanban as the first preview app"). ER-05 adds cached
+dependency preparation and disposable dev services. ER-06 adds **network sharing**: an
+authorized operator can publish a running preview through a configured network ingress
+(tailnet/LAN first, internet-facing WAN only with an explicitly approved share-safe
+profile) and revoke access at any time (see "Network sharing"). ER-08 adds **Follow**: with
+it explicitly enabled on a running preview, the page or component affected by the last
+completed agent turn comes into view, and the operator can Pause and keep browsing manually
+(see "Follow the last completed turn"). **Nothing is
+enabled by default**: no engine is probed, no port is opened, no gateway listener
+exists until an operator provisions DNS and a certificate (below), sharing stays off
+until an administrator configures a share policy, Follow stays off until an operator turns
+it on, and the tab is inert until then.
 
 - Contract: `src/core/api-contract.ts` (`runtimePreview*` schemas)
 - Boundary: `src/trpc/preview-api.ts` → `preview.*` procedures in `src/trpc/app-router.ts`
 - Lifecycle: `src/preview/preview-service.ts` (one live preview per task)
 - Runner: `src/preview/preview-container-runner.ts` + `preview-container-argv.ts`
 - Gateway: `src/preview/preview-gateway-*.ts` (settings, registry, grants, sessions, proxy, server)
+- Network sharing (ER-06): `src/preview/preview-share-policy.ts` (admin policy, edge identity),
+  `src/preview/preview-share-grants.ts` (grant store), share lane inside the gateway service
 - Board UI: `web-ui/src/components/detail-panels/preview-panel.tsx` (+ `preview-frame.tsx`,
   `preview-logs.tsx`, `preview-environment-editor.tsx`),
   `web-ui/src/components/shared/preview-profile-settings.tsx`,
@@ -28,6 +38,9 @@ until then.
   `scripts/dev-full.mjs` and `web-ui/vite.config.ts`, demo `src/preview/kanban-demo-seed.ts` (+
   `scripts/preview-demo-seed.ts`), state roots `src/state/runtime-home-paths.ts`, front-end origins
   `src/server/dev-server-origins.ts`
+- Follow (ER-08): coordinator `src/preview/preview-follow.ts`, project route mappings
+  `src/preview/preview-route-mappings.ts` (+ the committed `.cline/kanban/preview-routes.json`),
+  pane rule `web-ui/src/preview/preview-follow-view-model.ts` + `web-ui/src/hooks/use-preview-follow.ts`
 
 ## Enabling it
 
@@ -243,7 +256,10 @@ appear in a response, in argv, or in stored logs (`[redacted]`). Browser-exposed
 inside the bundle: `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `SVELTE_PUBLIC_`,
 `NUXT_PUBLIC_`, `GATSBY_`, `ASTRO_PUBLIC_`, `PUBLIC_`, `PREACT_APP_`, `ANGULAR_ENV`. A profile with a
 `secret_ref` and no configured resolver is refused at **save** time and again at
-launch, never silently launched without it.
+launch, never silently launched without it. A declared **service's** `env` is resolved the same
+way: its `secret_ref` entries are resolved at launch and handed to the sidecar through the same
+private env file, and the resolved values join the same redaction set — a service is never
+silently started without a variable its profile declared.
 
 The launch environment is built by the runner and applied last, so an operator entry
 cannot spoof it: `PATH`, `HOME`, `PWD`, `PORT` (the internal port), `HOST=0.0.0.0`,
@@ -314,7 +330,9 @@ worktree path, phase). Cleanup lanes:
 For the container runner, *released* means the engine objects are gone: each owned
 container is stopped **and removed** (a stopped container still pins its private network,
 which the engine then refuses to remove, and still shows in `podman ps`), and only then is
-the network removed. An engine error is never read as "already gone" — podman exits 125
+the network removed. Removal carries `--volumes` so the *anonymous* volumes an image's
+`VOLUME` directives created for the container do not outlive it; named volumes are untouched
+by the flag and stay the ownership lane's to release from the record. An engine error is never read as "already gone" — podman exits 125
 for any failure of the command itself, so only the engine's own not-found wording counts
 as proof, and everything else is `released: false`.
 
@@ -947,6 +965,582 @@ by `npm run dev:full`, which behaves exactly as before when they are absent. `KA
 `KANBAN_WORKTREES_HOME_DIR` are inert once unset, `KANBAN_DEV_SERVER_ORIGINS` only matters in
 development, and the demo project lives under a state root nothing else reads.
 
+## Dependency reuse and disposable dev services (ER-05)
+
+An ER-04 profile can now declare what a launch *needs* before the app starts: dependency roots to
+warm from a cache, disposable sidecar services on the generation's private network, and ordered
+migration/seed commands. The ER-04 profile (no services, no dependencies) keeps behaving exactly as
+before; every ER-05 field is optional and defaults to "nothing extra".
+
+### The profile contract
+
+Three new profile fields, all validated by the same `inspectPreviewProfile` pass that already guards
+ER-04 profiles:
+
+- **`dependencies`** — `roots` (worktree-relative install scopes; `"."` is the repo root),
+  `toolchains` (the Node majors the runner image provides), and `prepare`
+  (`auto | cache_only | off`). The Kanban profile ships `roots: [".", "web-ui"]`,
+  `toolchains: ["node22"]`, `prepare: "auto"`.
+- **`services`** — up to `PREVIEW_MAX_SERVICES` (4) sidecars. Each has an `id` (the slug doubles as
+  the in-network hostname and the env-var prefix), an `image`, an optional `port` (`null` =
+  file-only), a `readiness` exec (`pg_isready`, `redis-cli ping`, …), optional plain `env`, a
+  `data` policy (`ephemeral` — destroyed with the generation — or `retained`, whose declared MB
+  budget is validated between 64 MB and 20 GB but is **advisory**: the local volume drivers have no
+  per-volume size limit, so it is displayed and validated, not enforced against the host's disk),
+  and optional `credentials` (username/database; the runner generates the password).
+  **There is deliberately no host, URL, or endpoint field**: a service is reachable only by its name
+  inside the generation network, so a profile cannot point a "database" at a live endpoint. The
+  runner registers that name as a `--network-alias` on the service container, which is how Docker
+  and podman resolve it (they resolve user-defined-network names by container name or alias, never
+  by the container's own `--hostname`).
+
+  Two runner-side details make the documented images actually start. The image's **init variables**
+  (`POSTGRES_USER/_PASSWORD/_DB`, `MYSQL_ROOT_PASSWORD` and friends) are derived from the *image*,
+  not from the service id: the id is the env prefix, so a postgres sidecar named `db` owns `DB_*`
+  while the official image reads `POSTGRES_*` — and the env guard refuses those names in a profile's
+  `env`, so the runner is the only place they can come from. And the service container gets
+  `--cap-drop ALL` **plus** exactly the capability set those entrypoints need to chown a data
+  directory and hand themselves over to their own uid (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
+  `SETUID`); with everything dropped they exit at `chown: ... Operation not permitted`, and a
+  readiness probe that never checks the container state would only notice after the full readiness
+  timeout — so a service whose container exits is reported as such, immediately. An empty
+  `command` means "the image's own entrypoint", not "no arguments": declared `args` still reach
+  the container (everything after the image is positional, and the engines hand it to the
+  entrypoint, replacing its CMD) — they are never silently dropped.
+- **`setup`** — `migrate` and `seed`, each an approved command (exec'd directly, never through a
+  shell) that can run on the app container or be exec'd inside a named service. The order is fixed:
+  every service ready → migrate → seed → app. A step that runs as its own container gets the same
+  runner-owned env the app launch gets (`HOME=/home/preview`, `PATH`, `NODE_ENV`, `KANBAN_PREVIEW_*`):
+  the container is read-only with an explicit uid, and an image with no passwd entry for that uid
+  would otherwise resolve `HOME` to the read-only root, failing a migration that writes `~/.npm` or
+  `~/.cache`.
+
+### Dev-only environment overrides
+
+The profile's `env` entries still reach the app, which is how an app declares a dev-only override
+like `API_URL` pointing at its own sidecar. The validator refuses only what would let a profile
+*lie about where its own declared services live*: names reserved by the plan (the generated
+`<PREFIX>_HOST/_PORT/_USER/_PASSWORD/_DATABASE/_URL` trio, `DATABASE_URL`, and the well-known client
+variables of each declared service) are rejected at save time with the offending name. Ordinary
+overrides are never blocked.
+
+### The dependency cache
+
+Preparation runs host-side, before any engine object exists, and reuses the worktree dependency
+layer's detection, fingerprinting, and snapshot store:
+
+- **Cache identity** is the manifests and lockfiles plus the package manager, platform/arch,
+  Node major — and the **runner**: engine, runner id, and the profile's declared toolchains. A tree
+  built for one ABI is never handed to a container built for another; a changed lockfile is a safe
+  miss. A vanished cache entry is also a miss (the launch installs), never a failure.
+- **A symlinked `node_modules` is not an already-present install**: the worktree layer mirrors
+  ignored paths (like `node_modules`) into the task worktree as absolute symlinks into the main
+  checkout, and `stat`-based discovery follows a symlink, so such a link looks present — but inside
+  the read-only container mount the link's host target does not exist, so the dev server would get a
+  dangling MODULE_NOT_FOUND while the pane reported a warm launch. Only a real directory inside the
+  worktree counts as already-present; a symlinked output falls through to the snapshot or install
+  path, which mounts a real tree over the link. Because the install runs in place, a symlinked
+  output is unlinked before the package manager runs (pnpm/yarn/bun follow the link and would
+  rewrite the main checkout); the unlink happens only once the package manager is known to exist, so
+  a **skipped** install leaves the link alone, and a **failed or cancelled** install puts the link
+  back — the task's agent (typecheck, tests) never loses its dependencies to a preview that did not
+  produce a tree.
+- **Task-owned writable storage**: a restored tree lives under the preview state dir
+  (`<state root>/preview/deps/<workspace>/<taskId>/…`) and is mounted read-write over the root it
+  belongs to; the worktree itself stays read-only. Symlinks (`.bin` shims, workspace links) are
+  recreated, never dereferenced. Restores **copy** (reflink where the filesystem offers it) rather
+  than hardlink: the tree is bind-mounted writable into a running dev server, and an in-place
+  rewrite under `node_modules` would edit the shared snapshot every other task with the same key
+  restores — the publish side already copies for exactly this reason. Each task keeps at most
+  `PREVIEW_DEPS_MAX_TREES_PER_TASK` (2) *stale* trees; eviction is least-recently-used first (a
+  tree's own meta records last use, not creation) and never touches another task's tree. The trees
+  the current launch's dependency report named are exempt: the cap bounds stale accumulation, and
+  evicting a tree a running container has bind-mounted would pull `node_modules` out from under the
+  task.
+- **Reuse follows the tree's own meta**: a task-owned tree is reused when its recorded cache key
+  still matches and every output it *declares* still exists — and the mounts carry every declared
+  output. The worktree's current `node_modules` is not the source of truth: a workspace snapshot
+  holds member packages' trees too, and a fresh worktree shows none of them, so a reuse check built
+  from the worktree would report a cache hit that mounts only the root tree.
+- **A failed or cancelled install leaves nothing behind**: the install runs in place in the
+  worktree and `npm ci` removes `node_modules` first, so a cancel, timeout or failure can leave a
+  half-written tree there — which the next launch's discovery would accept as already-present,
+  serving a dev server that dies on missing modules with no self-healing. Every non-success path
+  removes the output directories the attempt left (a *successful* install whose staging failed
+  keeps the worktree's tree: it is complete, and the next launch adopts it). Discovery — before
+  the install, after it, and in the cleanup — excludes the other detected units' install paths: a
+  repo with a root unit *and* a nested unit has both `node_modules` trees in the same worktree,
+  and one unit's install, cleanup, or outputs must never claim or delete the other's.
+- **Publish after readiness**: a snapshot is published only once the environment is ready, so a
+  launch that died in a migration cannot leave a half-built tree as the entry everyone restores.
+- **Never the developer's environment**: installs get a built env (isolated npm/yarn/pnpm cache and
+  an empty userconfig — a private registry `_authToken` can neither be used nor copied into a
+  snapshot), `HUSKY=0`, and no corepack auto-pin. The base env is an **allow-list**, not
+  `process.env`: only what an install needs to run and reach a registry (`PATH`, `HOME`, `TMPDIR`,
+  the locale, proxy/CA settings) is forwarded, because a cloned repo's `.npmrc` can interpolate a
+  token from the environment (`//registry/:_authToken=${NODE_AUTH_TOKEN}`) and the trusted-registry
+  pin covers only the *default* registry, not scoped ones — so passing the whole environment through
+  would hand the repo-chosen registry the developer's credentials. The plan's frozen/ci flags are
+  derived from the unit's actual lockfiles — a manifest without a lockfile installs instead of
+  failing on `npm ci`. A trusted registry can be pinned with `KANBAN_PREVIEW_REGISTRY`; only
+  `https://` URLs without embedded credentials are honored, and a refused value is reported, not
+  silently ignored.
+- **A cancelled launch cancels the install**: preparation holds the task's lifecycle chain, so the
+  install runs under the launch's abort signal and is tree-killed (with the timeout's kill
+  escalation) when it fires — a cold install's 15-minute budget never blocks a Stop, a worktree
+  delete, project removal, or shutdown.
+- **`KANBAN_WORKTREE_DEPS_INSTALL=off` is honored**: with installs off (or `prepare: cache_only`),
+  a cache miss is reported as a miss with the reason and the fix — the launch is not pretending to
+  be warm.
+
+### Services, credentials, and retained data
+
+- The ownership record is written **before** the first service container exists and names the
+  planned volumes and services, so release, restart, task cleanup, project removal, and startup
+  reconciliation all work from it. A failed partial launch releases what came up; an ephemeral
+  volume is destroyed with its generation — including on a Stop of a ready generation, whose live
+  release lane reads the volumes off the started handle.
+- Generated passwords are never persisted (not in the profile, ownership record, status responses, or
+  logs — they join the redaction set), and the app env is composed *after* the operator's entries so a
+  profile cannot shadow where a service points. An **ephemeral** volume dies with its generation, so
+  every launch initializes a fresh database and can safely use a fresh random password. A **retained**
+  volume is reused by name across generations, and the database image skips initialization when the
+  data directory already exists — a fresh random password per generation would leave the app
+  connecting with a credential the stored database never learned (and a readiness probe like
+  `pg_isready` would still pass, hiding it). Retained+credentialed services therefore derive a stable
+  per-volume password (HMAC over the volume name) from a per-workspace **seed**: random key material
+  written `0600` under the preview state dir (`<state root>/preview/service-secrets/…`), next to the
+  ownership token. The seed is not the password — the password itself is still never persisted — but
+  it must outlive the volumes it derives passwords for, so it is removed only after a *proven*
+  retained-data removal (project cleanup), never on a Stop or a task-scoped reset.
+- **Stop keeps nothing** except a `retained` volume, which survives by design — that is the only
+  thing `data.mode: retained` means. Retained data is removed only by the explicit reset
+  (`preview.resetTaskEnvironmentData`, the "Reset data" button, which refuses while a generation is
+  live — or when the task's ownership record cannot be read, because then no generation can be
+  *shown* to own nothing — and is scoped to one task) or by **project removal**, which is the one
+  drain lane that passes `removeRetainedData`. The status reports the retained quota from the
+  in-memory runtime when one exists and derives it from the effective profile otherwise, so the
+  reset control stays reachable across a Kanban restart: a retained volume outlives both a Stop
+  and a restart, but no runtime exists in the new process. A Kanban shutdown runs the same drain without it: restarting Kanban never
+  discards a task's database. Project removal that cannot *prove* the retained data gone (a blocked
+  removal) refuses instead of deleting the project index entry: doing otherwise would orphan named
+  volumes no later lane can attribute. The scan that proves it asks **every engine the host could
+  provide** — a retained volume records no engine, so narrowing to the one this process prefers
+  could miss a volume under the other — and treats an engine that is installed but cannot be driven
+  as unproven absence. An engine that is not installed cannot hold data, so it never blocks a
+  single-engine host or an engine-less one (preview is opt-in, and a null runner is the default,
+  not a blocker).
+- The status response carries the launch report the acceptance asks for: progress entries
+  (`dependencies_preparing → … → ready`), per-dependency cache/restore lines (source,
+  cache key, duration), per-service states, and the retained quota. The pane's warm/cold sentence is
+  derived from every source the runtime reported, never from the cache count alone: **warm** only
+  when at least one root came from the cache and none was installed, skipped, off, failed or
+  unprepared; **cold** only when something was actually installed; **neutral** otherwise — so an
+  all-`already-present` launch is never called cold ("something was installed") and a launch with an
+  unprepared root is never called warm ("no install and no download").
+
+### Adapting a real app (the operator guide)
+
+1. Pick the service image(s) and declare them with an explicit `readiness` command that exists in
+   that image (`pg_isready -q -U postgres` for `postgres:*`, `redis-cli ping` for `redis:*`).
+2. Declare `dependencies.roots` for every lockfile-owning directory and `toolchains` for the Node
+   major the image provides.
+3. Write `setup.migrate`/`setup.seed` as deterministic commands against the app image or the service
+   container (`runsOn: "service"`), using only synthetic data. Seed steps must not need network
+   access beyond what the profile already allows.
+4. Point the app at the sidecar with a dev-only `env` entry (e.g. `API_URL`) or the generated
+   `<PREFIX>_URL`/`DATABASE_URL`; never hard-code a host in the image.
+5. For a database you want to keep across restarts, set `data.mode: retained` with a
+   `retentionMb` you can justify; otherwise leave it `ephemeral`. Document that "Reset data" is the
+   only way to discard retained data short of deleting the project.
+
+### Cache size and eviction
+
+The shared snapshot cache (`<state root>/dep-cache/entries`) is bounded by the worktree dependency
+layer's existing pruning; preview trees add a per-task cap (2) with oldest-first eviction. Publish
+replaces an entry only by renaming the stale one aside, so a concurrent restore always sees either
+the whole old entry or the whole new one. Runner/network prerequisites are unchanged from ER-01:
+a container engine on PATH and the private generation network.
+
+### Rollback
+
+Set `services: []` and `setup: {}` (or delete the `preview` key entirely) and the profile is an
+ER-04 profile again: launches skip dependency preparation and service provisioning, and retained
+volumes can be discarded with the project or with `resetTaskEnvironmentData`. `KANBAN_PREVIEW_REGISTRY`
+is only read during preview installs.
+
+## Network sharing (ER-06)
+
+An authorized operator can publish a running preview through a configured network
+ingress and revoke access. **Tailnet/LAN access is the first supported deployment**; an
+internet-facing (WAN) ingress can be enabled by an administrator, but only for a
+profile whose dev surface the operator has explicitly approved as share-safe. Sharing
+extends the ER-02 gateway — it reuses the per-generation hostname, the generation
+registry, and the session machinery — and shares **only the browser app origin**: raw
+app/service ports stay private to the generation network, and the control plane, board,
+and gateway management routes are never part of the share surface.
+
+### Administrator policy
+
+Sharing is a deployment-owned, fail-closed configuration: it is **off** unless every
+prerequisite resolves, and a misconfigured policy disables sharing with a reason instead
+of half-opening it.
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_SHARE_ENABLED` | opt in; without it there is no share lane at all |
+| `KANBAN_PREVIEW_SHARE_PROJECTS` | comma-separated eligible projects: workspace ids and/or absolute workspace paths (matched exactly) |
+| `KANBAN_PREVIEW_SHARE_AUDIENCES` | JSON array of audiences (see below) |
+| `KANBAN_PREVIEW_SHARE_INGRESS_TOKEN` | shared secret (≥32 chars) only the trusted ingress knows; injected as `x-kanban-share-edge-token` |
+| `KANBAN_PREVIEW_SHARE_MAX_GRANT_MS` | maximum grant lifetime (default 24h, at most 7 days) |
+
+Each audience binds a network class to an **edge identity**:
+
+```json
+[
+  {
+    "id": "tailnet",
+    "label": "Tailnet members",
+    "network": "tailnet",
+    "identityHeader": "x-tailnet-user",
+    "allowedIdentities": ["alice@example.com", "bob@example.com"]
+  },
+  {
+    "id": "wan-staging",
+    "label": "Staging WAN",
+    "network": "wan",
+    "identityHeader": "x-sso-group",
+    "allowedIdentities": ["preview-reviewers"]
+  }
+]
+```
+
+Rules the policy enforces: every audience needs a unique lowercase id, a label, a
+network class (`lan`, `tailnet`, `wan`), a dedicated identity header that cannot collide
+with a gateway/proxy-owned name, and a **non-empty** list of exact allowed identities
+(never `*`). The ingress token is required — it is what makes "accept edge identity only
+through the trusted ingress path" enforceable.
+
+### The trusted ingress and DNS/TLS
+
+The gateway keeps listening on its ER-02 bind address (default loopback); the **trusted
+ingress** is the only path recipients take, and it is responsible for two things on
+every request it forwards:
+
+1. authenticating the recipient (tailnet identity via a sidecar such as `tailscale
+   whois` in front of `tailscale serve`, or an SSO edge such as oauth2-proxy for WAN), and
+2. injecting the audience's `identityHeader` plus `x-kanban-share-edge-token:
+   <KANBAN_PREVIEW_SHARE_INGRESS_TOKEN>`, and **stripping any client-supplied copy** of
+   both before forwarding.
+
+DNS, the wildcard certificate, and the gateway listener are the ER-02 provisioning above;
+sharing adds nothing to them — it only decides who may reach a generation's origin and
+for how long. A client that reaches the gateway directly (bypassing the edge) cannot
+produce the shared secret, so its forged identity and forwarding headers are worthless;
+the gateway refuses those requests, and it strips the edge-proof headers before
+forwarding anything upstream so task code never sees a recipient's identity.
+
+### How a share is created and joined
+
+1. From the Preview pane (board-authenticated), **Share preview** offers only what the
+   policy allows: the configured audiences and a lifetime up to the policy maximum. The
+   mutation is `preview.shareEnvironment`; it refuses an ineligible project, an unknown
+   audience, a dead generation, an over-long lifetime, and — for `wan` audiences — a
+   profile without the explicit approval below.
+2. The gateway mints a **share grant** bound to `(hostname, generation, audience)` and
+   returns a join link of the form `https://<host>/__kanban/share#<token>`. The token
+   rides in the URL **fragment**, which browsers never send to a server, so it stays out
+   of access logs; the link itself grants nothing.
+3. The recipient opens the link from a device authenticated for the audience. The join
+   page (token-free) POSTs the fragment token to `/__kanban/share`; the gateway verifies
+   the grant, the generation, and the audience's edge identity, then issues a
+   **generation-scoped share session** — the same `__Host-` cookie as ER-02, bound to
+   the grant.
+4. **Every** HTTP request and WebSocket upgrade on a share session re-checks that the
+   grant is still active for this exact generation and that the request still carries the
+   audience's trusted-edge identity. An expired grant, a revoked share, a retired
+   generation, or a missing/forged identity is a distinct 401 state, never a silent pass.
+
+### WAN approval
+
+Dev servers can expose source, maps, file-related endpoints, and diagnostics, so a WAN
+audience is only ever opened for a profile the operator has explicitly approved:
+
+- the project profile carries `shareSafeForWan: true` (Settings → Preview → **WAN share
+  approval**, or the `preview` key in `.cline/kanban/config.json`);
+- the approval is **project-level only** — a task override can never widen it;
+- without it, `preview.shareEnvironment` refuses a `wan` audience with a reason, and the
+  gateway re-refuses any WAN grant the tRPC layer did not vouch for.
+
+If a framework cannot restrict its dev surface for WAN, leave that profile private
+(`shareSafeForWan: false`) or provide a separately supported preview build. Exercise WAN
+opt-in on authenticated staging with an approved share-safe profile before enabling that
+audience anywhere else.
+
+### Expiry, revocation, and lifecycle
+
+- Grants **expire** on their lifetime; a sweep (≤30s) also closes the WebSockets of
+  share sessions whose grant expired, so an open tunnel never outlives it.
+- **Revoke** (Preview → Share → Revoke, `preview.revokeEnvironmentShare`) ends the grant,
+  closes its live tunnels immediately, and answers subsequent requests with a distinct
+  "revoked" state.
+- Stop, Restart, task cleanup, project removal, and shutdown retire the generation and
+  revoke its share grants along with its ER-02 grants and sessions; a restart mints a
+  new origin, so a link handed out before it stays invalid. Nothing is persisted — a
+  Kanban restart invalidates every link, which is the intended posture.
+- Share credentials and join URLs are kept out of operator logs: the gateway logs the
+  grant id, hostname, audience, and refusal *reason*, never a token or an identity.
+
+### Rollback
+
+Unset `KANBAN_PREVIEW_SHARE_ENABLED` (or the ingress token/audiences) and restart: the
+share lane stops answering, active share sessions fail their next request, and private
+Preview access through the ER-02 gateway is unchanged. To withdraw one link early, use
+**Revoke** in the pane (or Stop the environment). The `shareSafeForWan` flag is an inert
+extra profile key for older builds.
+
+## Agent Playwright checks (ER-07)
+
+An enabled agent can run a bounded UI check against its task's **already-running**
+preview and get evidence back into the task. The operator's iframe keeps browsing
+independently: a check is a separate, disposable browser run, never a handoff of the
+operator's session.
+
+### Enabling it
+
+| Variable | Effect |
+| --- | --- |
+| `KANBAN_PREVIEW_CHECKS_ENABLED` | `1/true/yes/on` turns the action on. Unset means off: every request is refused before anything is launched, granted, or spawned. |
+| `KANBAN_PREVIEW_CHECK_AGENTS` | Comma-separated agent ids allowed to request checks (e.g. `pi`). Empty (the default) means **no** adapter is opted in, even when checks are enabled. |
+| `KANBAN_PREVIEW_CHECK_TIMEOUT_MS` | Wall-clock limit for one run (default 120000, clamped to 10s–240s). |
+| `KANBAN_PREVIEW_CHECK_MAX_CONCURRENT` | Global concurrent-run cap (default 2, clamped to 1–8). One run at a time per task. |
+| `KANBAN_PREVIEW_CHECK_EXTRA_ORIGINS` | Operator-declared **loopback** fixture origins (comma-separated, at most 4) the worker browser may also reach. A request can never widen the allow-list. |
+
+The action rides the same boundary as the other agent-to-runtime channels: the
+`kanban preview check` CLI subcommand, authenticated with the internal token and
+bound to the task's **active writer session** — the request carries the AA-S1 launch
+attempt token from the agent environment, and a superseded child or an unbound caller
+is refused. A stopped preview answers exactly **Start environment in Preview** and
+nothing is launched, granted, spawned, or recorded. Checks require the ER-02 gateway
+(the only browser path to a preview) and a ready generation.
+
+### What an agent runs
+
+One task-scoped request, either an **approved suite** or a **bounded interaction
+list** — never test code supplied by the agent:
+
+- `kanban preview check --suite kanban-board` — the first approved suite: the ER-04
+  seeded demo board renders its columns and cards, and a seeded task detail opens by
+  deep link. Suites are Kanban-authored specs under `web-ui/preview-checks/`; the
+  registry refuses any unknown id.
+- `kanban preview check --interactions '[{"action":"goto","route":"/demo-project?task=demo4"},{"action":"expectText","text":"Backlog"}]'`
+  — a bounded list (at most 12) of `goto` (root-relative, same-preview), `expectText`,
+  and `clickText`. The runtime validates and bounds every entry before the worker
+  starts, and the spec re-checks the shape as defense in depth.
+
+The printed summary is short by design: status, totals, the first failed steps, and
+the artifact names. The full record lives in task-scoped storage (below).
+
+### Worker isolation and limits
+
+The worker is a spawned process (never a shell) running Kanban's own `web-ui`
+Playwright install — versioned, and cached in the shared `ms-playwright` browser
+cache (`PLAYWRIGHT_BROWSERS_PATH` when set, otherwise the platform default), never a
+per-task install and never the task's source tree. The environment it receives is a
+minimal allow-list (PATH, LANG, LD_LIBRARY_PATH) plus the check's own inputs: no
+operator credentials, no Kanban tokens, no personal browser state.
+
+- **Auth**: the runtime issues a single-use, short-lived gateway grant and redeems it
+  into a `0600` storage-state file; the worker only ever sees that file, never the
+  grant. Every test gets a fresh browser context seeded only by that file — the
+  operator's iframe session is never shared with a check, and a check can never ride
+  it. Trace collection is **off** by default (secret-sensitive); screenshots are
+  failure-only.
+- **Network**: the browser carries a fixed origin allow-list — the assigned preview
+  origin plus any operator-declared loopback fixtures — enforced per test by context
+  routing. Everything else is aborted, so a check cannot browse an unrelated host.
+- **Duration/concurrency**: a wall-clock timer kills the process tree (SIGTERM, then
+  SIGKILL) when the limit is hit, so a hung or crashing test-code process cannot
+  outlive the budget. The global concurrency cap and the per-task single-run rule are
+  enforced before a grant is issued.
+- **Output/artifacts**: worker output is captured with a byte cap and truncated in
+  the record; failure screenshots are copied under count/per-file/total bounds.
+  Every settle path (pass, fail, timeout, cancel, error) writes the durable record,
+  prunes retention, and removes the ephemeral work directory — session file included.
+- **Cancellation**: Stop, Restart, task cleanup, project removal, and shutdown all
+  end a generation through the same lifecycle lane, and that lane cancels the
+  generation's active checks. A cancelled run settles as `cancelled` and a late
+  worker result is discarded, never attached.
+
+### Storage and reads
+
+Records and retained screenshots live under the task's own state root
+(`<task worktrees home>/<taskId>/preview-checks/<checkId>/`), a sibling of the task's
+verification artifacts: deleting the task removes its check history, and one task
+never reads another's evidence. Retention keeps the newest 5 records per task (crash
+leftovers age out too). `preview.getCheck`/`preview.listChecks` are the authorized
+reads; each record carries the `schemaVersion`-checked result plus the small
+`verifiedRoute`/`testTarget` fields ER-08 reuses to navigate a passing check's route.
+
+### What appropriate checks look like
+
+Good checks are bounded, read-only, and about the task's own app: seeded routes
+render, navigation works, a changed component shows its expected text. They are not a
+substitute for the board's own test suites (CI and review automation never invoke a
+check), they never mutate the board or the preview, and they never browse outside the
+preview origin. A check against a preview that is not the app it claims to check fails
+with a useful assertion and bounded artifacts — which is the evidence loop working,
+not a broken check.
+
+### Rollback
+
+Unset `KANBAN_PREVIEW_CHECKS_ENABLED` (or empty `KANBAN_PREVIEW_CHECK_AGENTS`) and
+restart: the action refuses from then on, and any run still active when its generation
+stops is cancelled by the lifecycle lane. Operator previews, the gateway, and the
+iframe are untouched — nothing in this feature is required for them, and the stored
+records are inert task state.
+
+## Follow the last completed turn (ER-08)
+
+With **Follow** enabled on an already-running Preview, Kanban brings the page — or the
+component — affected by the last completed agent turn into view. Follow is explicit and
+**off by default**: nothing navigates, starts, switches tasks, or reopens a tab until the
+operator turns it on for that task, and **Pause** (the toggle turned back off) hands the
+preview back for manual browsing. The feature reuses two existing seams and adds no new
+launch path: the **turn checkpoints** behind Last Turn are the completed-turn signal, and
+ER-07's check records are one of the target sources.
+
+### The completed-turn signal, and which adapters have one
+
+A "completed turn" is a captured **turn checkpoint** — the same `latestTurnCheckpoint` /
+`previousTurnCheckpoint` pair the Last Turn diff reads. Checkpoint commits carry the
+working tree at capture time, so the diff between two checkpoints covers committed *and*
+uncommitted work. The signal fires where a checkpoint lands:
+
+- **native Cline sessions** — the review-checkpoint capture when a session transitions to
+  `awaiting_review`;
+- **hook-driven terminal adapters** (Pi, OpenCode, and any adapter reporting `to_review`)
+  — the hook ingest that captures the turn checkpoint.
+
+Agents whose only end-of-turn observation is **process exit** (`completionSignal:
+"exit-only"`) emit no reliable completed-turn signal, so Follow simply reports nothing for
+them — it never guesses from an exit. Internal/system turns with no user-visible change
+(no changed files) publish no target either, with a note saying so.
+
+### How a project declares route mappings and component anchors
+
+Targets come from a small, validated file the project commits: **`.cline/kanban/preview-routes.json`**.
+It maps repository-relative path prefixes to same-preview routes, so a changed file can be
+resolved to somewhere the preview can actually navigate:
+
+```json
+{
+	"schemaVersion": 1,
+	"routes": [
+		{
+			"id": "kanban-board",
+			"match": ["web-ui/src/components/board-card.tsx", "web-ui/src/components/kanban-board.tsx"],
+			"route": "/demo-project",
+			"component": null
+		},
+		{
+			"id": "kanban-task-detail",
+			"match": ["web-ui/src/components/card-detail-view.tsx", "web-ui/src/components/detail-panels"],
+			"route": "/demo-project?task=demo4",
+			"component": null
+		}
+	]
+}
+```
+
+- **`match`** patterns are repository-relative path prefixes. A path matches when it equals
+  the pattern or starts with `pattern + "/"` (a segment boundary), so `web-ui/src` never
+  silently matches `web-ui/src-other`. Patterns are bounded (count and length) and validated;
+  a malformed file is reported, never half-applied.
+- **`route`** must be a root-relative route on the preview origin — no scheme, no `//`, no
+  backslash, no `..` segments, no control characters. It may carry a query (a **deep link with
+  seeded parameters**, e.g. `?task=demo4`), which is how a component maps to a fixture route
+  or a seeded page.
+- **`component`** is an optional stable anchor for in-place focus. When present, the pane
+  rides it as the opt-in `focus` query parameter (`…?focus=<component>`); whether the app
+  honors it is the app's choice. Kanban's own mapping ships no anchors yet.
+- An absent file is an ordinary state (Follow reports that no mappings apply). A file that
+  cannot be read or parsed is a reported issue, never a guess.
+
+The shipped Kanban mapping covers the board and the selected task detail panel; the demo
+seed's `demo4` card is the deep-link target. A file that matches several entries pointing at
+*different* targets is **ambiguous**: the turn reports the candidates instead of picking one,
+and backend-only or shared-component changes can yield no target at all.
+
+### How a target resolves (and why it is never a guess)
+
+When a completed turn lands, the coordinator resolves **at most one** target, in this order,
+and each stage is a proof or a refusal:
+
+1. **A route a passing Playwright run verified** for that turn (ER-07's `verifiedRoute` seam),
+   re-validated here so a record this build cannot trust never navigates.
+2. **An agent-declared hint** — `kanban preview check --follow-route <route|id>
+   [--follow-component <anchor>]` — re-validated against the project's *current* mappings at
+   resolution time. An unmapped or malformed hint is refused at request time, never navigated
+   to later.
+3. **Deterministic changed-file mappings** from the file above, over the turn's bounded
+   changed-path list (committed and uncommitted).
+
+A turn that yields none of these publishes `target: null` with a `note` explaining why (no
+mappings, ambiguous, backend-only, unreadable diff, no changed files) — the pane shows that
+note instead of silently doing nothing.
+
+**Dedupe, coalescing, and generation binding.** A publication is deduped by workspace, task,
+active generation, and turn checkpoint commit; a burst of turns supersedes the in-flight
+resolution so only the newest publishes. The publication is bound to the preview generation it
+was resolved against. Stopping the preview retains only that metadata; when the operator
+explicitly brings a new generation up, the publication **re-binds** (it is never re-guessed).
+A failed follow read is reported as an error, never rendered as "no target".
+
+### What the pane does
+
+- **Follow** is a per-task toggle (stored in the browser), off by default. While on, the
+  visible ready preview navigates to each new target **once**, after a short bounded settle
+  window so HMR/build settling finishes first. An unchanged target is never re-navigated (no
+  forced full reload).
+- While off, a reliable target offers **Go to latest change**.
+- Navigation is the same by-name iframe mechanism as Home: the URL is built from the live
+  generation's own gateway origin plus the validated route — never read out of the frame, never
+  a scraped DOM, never an arbitrary directive from agent output.
+- Follow never auto-starts an environment, switches tasks, reopens a tab, or revives an older
+  generation. A stale or invalid target never drives navigation.
+
+This first cut navigates by the **iframe URL** (the same by-name mechanism as Home) plus an
+optional `focus` query parameter for a component anchor; an in-place app bridge (postMessage with
+exact source/origin validation and task/turn correlation) is a deliberate later extension, not
+part of this PR. The frame is never scraped and no directive from agent output is ever evaluated.
+
+### Operator smoke test (the ER-08 acceptance path)
+
+On a deployed pilot with a configured runner and gateway:
+
+1. Start a task's preview, complete a real agent turn that touches a **mapped** file (e.g. a
+   board component), and turn **Follow** on. The frame navigates to the seeded page (the board, or
+   the `demo4` task-detail deep link) within about five seconds of readiness/build settling, and
+   the mapped surface is visible. Complete another turn touching the same file and confirm the turn
+   navigates **at most once** (an unchanged target is not re-navigated).
+2. Repeat with a turn whose target comes from a **Playwright-verified** route (run a passing
+   `kanban preview check` first) and with a turn that **commits** its work — both resolve and
+   navigate.
+3. Exercise the refusals: a **shared/backend-only** turn (no target, note shown), an
+   **ambiguous** turn (candidates reported), and an **external URL** hint (refused).
+4. Verify **Follow off** shows Go to latest change, **Pause** stops following, manual navigation
+   sticks, and a **stopped** preview is never auto-started by a completed turn. Restart the
+   environment and confirm a retained target re-binds to the new generation only once it is up.
+
+### Rollback
+
+Turn Follow off for a task (the toggle) and it stops navigating; the read is cheap and
+inert. Delete a project's `preview-routes.json` and mapping targets disappear (Playwright- and
+hint-resolved targets still apply). There is no separate enable switch to flip: with Follow
+off, manual navigation and ER-07 Playwright checks are exactly as before.
+
+
 ## Verification
 
 | Suite | Covers |
@@ -963,10 +1557,25 @@ development, and the demo project lives under a state root nothing else reads.
 | `test/runtime/preview/preview-gateway-settings.test.ts` | gateway disabled-with-reason for every missing/malformed prerequisite, wildcard-cert SAN matching, suffix/host/origin bounds |
 | `test/runtime/preview/preview-gateway-registry.test.ts` | opaque hostnames, exact-Host resolution, retire/cleanup sweeps, and that no caller-supplied upstream shape can register |
 | `test/runtime/preview/preview-gateway-grants.test.ts` | consume-before-validate single use, expiry, wrong-host redemption, access-policy drift, table bounds |
-| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence |
+| `test/runtime/preview/preview-gateway-sessions.test.ts` | generation binding, absolute TTL and idle window, retire/close semantics, cap eviction and reopen-with-cookie convergence, ER-06 share bindings and grant-scoped socket close |
 | `test/runtime/preview/preview-gateway-proxy.test.ts` | header/cookie/origin rewrite policy over a **real TLS listener + real upstreams**, redirect rewriting and foreign-redirect refusal, CSP/frame policy, reserved routes, cross-site mutation refusal, live concurrency bound, real WebSocket tunnels (handshake, frames, HMR paths, retire-close, no-upstream refusal) |
 | `test/runtime/preview/preview-gateway.integration.test.ts` | **end-to-end through the lifecycle**: `preview.openGatewayEnvironment` → one-time grant redemption at the generation's real origin, opaque sibling isolation, no-credential-forwarding, grant replay refusal, retired generations unreachable, Stop revoking an unspent grant, cleanup sweeps, and the container runner honestly reporting no endpoint |
+| `test/runtime/preview/preview-share-policy.test.ts` | ER-06 admin policy: off-by-default, fail-closed prerequisites, audience/identity/ingress-token bounds, eligibility matching, and the edge-auth refusals (missing/forged/duplicated identity, wrong secret, allow-list) |
+| `test/runtime/preview/preview-share-grants.test.ts` | ER-06 grant store: lifetime bound, outstanding cap, token lookup with distinct expired/revoked states, generation/workspace revocation, tokenless listings |
+| `test/runtime/preview/preview-share-api.test.ts` | ER-06 tRPC boundary: reads never share, the WAN gate vouches only from the project profile, scoped/listed grants, and every refusal carrying the runtime's reason |
+| `test/runtime/preview/preview-share.integration.test.ts` | ER-06 **end-to-end through the lifecycle**: publish → edge-authenticated join → navigate, the URL-alone/forged-header/direct-bypass refusals, expired/revoked states, Stop/Restart invalidating the link, sibling isolation, and the WAN/eligibility/lifetime gates |
 | `test/runtime/preview/preview-api.test.ts` (ER-03 cases) | the fifth read (`getTaskOverride`) never mutates the lifecycle, returns the *stored* override rather than the merge, keeps tasks isolated, and reports an unreadable override instead of answering "no override" |
+| `test/runtime/preview/preview-check-policy.test.ts` | ER-07 policy: off-by-default, enable shapes, bounded timeout/concurrency, agent opt-in, suite registry, interaction bounds and same-origin goto rules |
+| `test/runtime/preview/preview-check-store.test.ts` | ER-07 task-scoped storage: UUID-only check ids, record round-trip and unreadable-record refusal, bounded artifact copies with symlink-escape refusal, retention pruning including crash leftovers |
+| `test/runtime/preview/preview-check-runner.test.ts` | ER-07 runner: minimal worker env (no operator credentials cross over), loopback-only fixture origins, defensive report parsing, grant redemption and refusal, passing/failing/timed-out/cancelled settles, per-task single-run, late-result discard, bounded output excerpt |
+| `test/runtime/preview/preview-checks-api.test.ts` | ER-07 tRPC boundary: disabled refusal, the exact stopped-preview message with no side effects, writer-identity binding (stale/missing attempt tokens), agent opt-in, generation+interaction handoff to the runner |
+| `test/runtime/preview/preview-check-cancellation.test.ts` | ER-07 lifecycle cancellation: Stop, Restart, task cleanup, and shutdown drains cancel the bound generation's checks; other generations survive |
+| `test/runtime/commands/preview-check-command.test.ts` | ER-07 CLI: interaction parsing/bounds and the short evidence summary (no worker logs in model context), plus the ER-08 follow hint surfacing in the summary |
+| `test/runtime/preview/preview-route-mappings.test.ts` | ER-08 route mappings: route-shape refusals, absent-vs-malformed files, segment-boundary matching, single/ambiguous/no target resolution, hint matching by route or id, entry bounds |
+| `test/runtime/preview/preview-follow.test.ts` | ER-08 coordinator: resolution order (verified route → validated hint → mappings), no-target notes (no mappings, ambiguous, backend-only, no changes, unreadable diff), dedupe by generation+checkpoint, burst coalescing, generation binding and re-bind on an explicitly brought-up generation |
+| `test/runtime/preview/preview-api.test.ts` (ER-08 cases) | the follow read returns the retained publication, reports absence (not an error) when nothing was followed, and reports a failed read instead of rendering it as "no target" |
+| `test/runtime/preview/preview-checks-api.test.ts` (ER-08 cases) | the agent-declared follow hint is validated against the project mappings before it can ride a check: unmapped/unparsable hints refuse, a validated hint reaches the run |
+| `test/integration/preview-check-worker.integration.test.ts` | ER-07 **real Playwright worker** (gated on `KANBAN_PREVIEW_CHECK_ITEST=1`): existing-server mode against a fixture preview, the origin allow-list holding a cross-origin fetch, and a real assertion failure settling with failed steps and a screenshot artifact |
 | `test/runtime/preview/kanban-preview-profile.test.ts` | the shipped Kanban profile validates, normalizes faithfully, matches the committed project-config JSON byte-for-byte, keeps the runtime port private behind a gateway-visible Vite port, grants no writable path, and hands the launcher arguments it really parses |
 | `test/runtime/preview/preview-launch.test.ts` | the `dev:full`/preview contract: historical defaults preserved, preview inputs exported, the inner launch forced to previews-off and stripped of credential-shaped variables, exact dev-server origins derived from the port actually served, install-unit detection for `--deps prepared`, and three **real** `dev-full.mjs` failure lanes (unprepared dependencies, a held Vite port, one port asked for twice) |
 | `test/runtime/preview/kanban-demo-seed.test.ts` | the disposable demo: a real Git project and commit, the deterministic board in the right columns, seeding only an empty board, and a commit environment that cannot inherit or write the developer's Git config |
@@ -1003,6 +1612,12 @@ phone's full height, Escape, the expand/collapse toggle, and an expand claim rel
 toolbar changes lane), `web-ui/src/components/detail-panels/preview-panel.test.tsx` additionally
 covers the superseded-Open race (Open for A → Stop → resolve A; Open for A → Restart to B → Open for
 B → resolve A, asserting B's frame and grant survive and A's origin never reappears).
+
+ER-08 adds `web-ui/src/preview/preview-follow-view-model.test.ts` (the follow route safety
+rule, the navigation URL builder and its refusals, the once-per-target key, the no-target
+note) and the ER-08 pane cases in `preview-panel.test.tsx`: Follow off by default, Go to
+latest change, auto-follow once per target after the settle window, Pause, the component
+`focus` anchor, and the stale/invalid/unready never-navigates rules.
 
 **One suite is a real browser, and CI does not run it.**
 `web-ui/tests/preview-frame-navigation.spec.ts` is Playwright, run with `npm --prefix web-ui run
@@ -1094,6 +1709,25 @@ real browser on a real gateway can show, so they belong to the operator smoke te
 3. With two tasks previewing at once, confirm each frame keeps its own origin and its own
    generation (the hostnames are opaque and differ per generation), and that Stop on one
    leaves the other's frame alone.
+
+### Network sharing on a real board (ER-06)
+
+With a gateway provisioned and a share policy configured (`KANBAN_PREVIEW_SHARE_ENABLED=1`,
+an eligible project, a tailnet audience, and the trusted ingress injecting the audience
+identity header and the shared edge token):
+
+1. Start a preview on an eligible task, open **Share preview**, pick the audience and a
+   lifetime, and copy the link. On a second device that is a member of the audience, open
+   the link: it navigates, HMR reconnects after an edit, and deep routes work.
+2. On a device **outside** the audience, open the same link: it is refused with the
+   identity/edge reason, and the URL alone never loads the app.
+3. Let the grant expire (short lifetime) and reload on the second device: a distinct
+   "expired" state. Create another grant, then **Revoke** it in the pane: the recipient's
+   next request and any open WebSocket are cut, with a distinct "revoked" state.
+4. Stop (or Restart) the environment: the prior link stays invalid, the join page no
+   longer routes, and the grants list shows the settled state.
+5. For a WAN audience, confirm the refusal until the profile's **WAN share approval** is
+   set, and that an approved staging profile shares only after that.
 
 ## Rollback
 

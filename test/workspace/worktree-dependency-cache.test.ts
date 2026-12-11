@@ -1,5 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdtempSync } from "node:fs";
+import { chmod, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -35,6 +35,27 @@ function makeTempDir(prefix: string): string {
 	return dir.path;
 }
 
+/**
+ * Recursively remove a tree, retrying the transient ENOTEMPTY that Node's recursive delete can hit
+ * when a detached best-effort write — the dependency cache's `lastUsedAt` touch, which is
+ * fire-and-forget — lands inside a directory mid-walk. The retry is async so the event loop can let
+ * that write finish between attempts; a synchronous retry would block it and spin.
+ */
+async function removeTreeRobust(path: string): Promise<void> {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+			return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY" && attempt < 20) {
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				continue;
+			}
+			throw error;
+		}
+	}
+}
+
 afterEach(() => {
 	while (cleanups.length > 0) {
 		cleanups.pop()?.();
@@ -59,7 +80,7 @@ beforeEach(() => {
 	}
 });
 
-afterEach(() => {
+afterEach(async () => {
 	if (homeBackup === undefined) {
 		delete process.env.HOME;
 	} else {
@@ -70,7 +91,7 @@ afterEach(() => {
 	} else {
 		process.env.USERPROFILE = userBackup;
 	}
-	rmSync(home, { recursive: true, force: true });
+	await removeTreeRobust(home);
 });
 
 async function writeCheckout(rootPath: string, files: Record<string, string>): Promise<void> {

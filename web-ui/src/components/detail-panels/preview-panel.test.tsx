@@ -3,8 +3,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewPanel } from "@/components/detail-panels/preview-panel";
+import { PREVIEW_FOLLOW_SETTLE_MS } from "@/preview/preview-follow-view-model";
 import {
 	makePreviewEffective,
+	makePreviewFollowStatus,
 	makePreviewGatewayOpen,
 	makePreviewLogs,
 	makePreviewOverrideGet,
@@ -12,7 +14,7 @@ import {
 	makePreviewProjectGet,
 	makePreviewStatus,
 } from "@/preview/preview-test-fixtures";
-import type { RuntimePreviewStatusResponse } from "@/runtime/types";
+import type { RuntimePreviewFollowPublication, RuntimePreviewStatusResponse } from "@/runtime/types";
 
 const api = vi.hoisted(() => ({
 	getTaskStatus: vi.fn(),
@@ -20,11 +22,16 @@ const api = vi.hoisted(() => ({
 	getTaskProfile: vi.fn(),
 	getTaskOverride: vi.fn(),
 	getProjectProfile: vi.fn(),
+	getTaskFollowStatus: vi.fn(),
 	startTaskEnvironment: vi.fn(),
 	stopTaskEnvironment: vi.fn(),
 	restartTaskEnvironment: vi.fn(),
 	openGatewayEnvironment: vi.fn(),
 	saveTaskOverride: vi.fn(),
+	getSharePolicy: vi.fn(),
+	listEnvironmentShares: vi.fn(),
+	shareEnvironment: vi.fn(),
+	revokeEnvironmentShare: vi.fn(),
 }));
 const notifyError = vi.hoisted(() => vi.fn());
 
@@ -36,11 +43,16 @@ vi.mock("@/runtime/trpc-client", () => ({
 			getTaskProfile: { query: api.getTaskProfile },
 			getTaskOverride: { query: api.getTaskOverride },
 			getProjectProfile: { query: api.getProjectProfile },
+			getTaskFollowStatus: { query: api.getTaskFollowStatus },
 			startTaskEnvironment: { mutate: api.startTaskEnvironment },
 			stopTaskEnvironment: { mutate: api.stopTaskEnvironment },
 			restartTaskEnvironment: { mutate: api.restartTaskEnvironment },
 			openGatewayEnvironment: { mutate: api.openGatewayEnvironment },
 			saveTaskOverride: { mutate: api.saveTaskOverride },
+			getSharePolicy: { query: api.getSharePolicy },
+			listEnvironmentShares: { query: api.listEnvironmentShares },
+			shareEnvironment: { mutate: api.shareEnvironment },
+			revokeEnvironmentShare: { mutate: api.revokeEnvironmentShare },
 		},
 	}),
 }));
@@ -53,6 +65,8 @@ vi.mock("@/components/app-toaster", () => ({
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 let submits: Array<{ action: string; target: string; grant: string | null }> = [];
+/** ER-08: every by-name frame navigation this pane performed (the Follow/Home mechanism). */
+let frameNavigations: Array<{ href: string; target: string }> = [];
 
 function statusResponse(overrides: Partial<RuntimePreviewStatusResponse>): RuntimePreviewStatusResponse {
 	return makePreviewStatus(overrides);
@@ -149,6 +163,8 @@ beforeEach(() => {
 	document.body.appendChild(container);
 	root = createRoot(container);
 	submits = [];
+	frameNavigations = [];
+	window.localStorage.clear();
 	vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function submit(this: HTMLFormElement) {
 		const field = this.querySelector('input[name="grant"]');
 		submits.push({
@@ -162,6 +178,8 @@ beforeEach(() => {
 	api.getTaskProfile.mockResolvedValue(makePreviewEffective());
 	api.getTaskOverride.mockResolvedValue(makePreviewOverrideGet());
 	api.getProjectProfile.mockResolvedValue(makePreviewProjectGet());
+	// ER-08: no completed turn has been followed unless a test says otherwise.
+	api.getTaskFollowStatus.mockResolvedValue(makePreviewFollowStatus());
 	api.startTaskEnvironment.mockResolvedValue({
 		ok: true,
 		taskId: "task-1",
@@ -188,6 +206,30 @@ beforeEach(() => {
 	});
 	api.openGatewayEnvironment.mockResolvedValue(makePreviewGatewayOpen());
 	api.saveTaskOverride.mockResolvedValue(makePreviewOverrideSave());
+	// ER-06: sharing off by default in this suite; the share-action test enables it.
+	api.getSharePolicy.mockResolvedValue({
+		ok: true,
+		enabled: false,
+		reason: "Network sharing is not enabled.",
+		audiences: [],
+		maxGrantLifetimeMs: null,
+	});
+	api.listEnvironmentShares.mockResolvedValue({ ok: true, taskId: "task-1", grants: [], reason: null });
+	api.shareEnvironment.mockResolvedValue({
+		ok: false,
+		taskId: "task-1",
+		shareId: null,
+		url: null,
+		expiresAt: null,
+		reason: "Network sharing is not enabled.",
+	});
+	api.revokeEnvironmentShare.mockResolvedValue({
+		ok: false,
+		taskId: "task-1",
+		shareId: "share-1",
+		revoked: false,
+		reason: "Network sharing is not enabled.",
+	});
 });
 
 afterEach(() => {
@@ -244,6 +286,33 @@ describe("PreviewPanel: opening the pane is inert (ER-03 acceptance)", () => {
 		click(byAttr("data-preview-start"));
 		await flush();
 		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+	});
+
+	it("renders one progress row per entry when they share a timestamp and stage", async () => {
+		// Dependency preparation appends one `dependencies_preparing` entry per root in a
+		// synchronous loop, so a multi-root profile shares a timestamp and stage across rows. Each
+		// row needs a distinct key (the message is part of it) or React can drop or duplicate them
+		// as the sliding window shifts on each poll.
+		setReads(
+			statusResponse({
+				state: "starting",
+				progress: [
+					{ stage: "dependencies_preparing", message: ".: cache — restored (12ms)", at: 1000 },
+					{ stage: "dependencies_preparing", message: "web-ui: cache — restored (9ms)", at: 1000 },
+				],
+			}),
+		);
+		await renderPanel();
+		// The timeline lives in the launch report, a collapsed section: open it to reach the rows.
+		const section = container.querySelector('[data-preview-section="launch-report"]');
+		expect(section).not.toBeNull();
+		click(section?.querySelector("button") ?? null);
+		await flush();
+		const progress = byAttr("data-preview-progress");
+		expect(progress).not.toBeNull();
+		expect(progress?.querySelectorAll("li")).toHaveLength(2);
+		expect(progress?.textContent).toContain(".: cache");
+		expect(progress?.textContent).toContain("web-ui: cache");
 	});
 });
 
@@ -992,5 +1061,261 @@ describe("PreviewPanel: environment controls (ER-03 acceptance)", () => {
 		click(byAttr("data-preview-save-override"));
 		await flush();
 		expect(byAttr("data-preview-save-message")?.textContent).toContain("next Start or Restart");
+	});
+});
+
+describe("PreviewPanel: the share action (ER-06)", () => {
+	const enabledPolicy = {
+		ok: true,
+		enabled: true,
+		reason: null,
+		audiences: [{ id: "tailnet", label: "Tailnet members", network: "tailnet" as const }],
+		maxGrantLifetimeMs: 3_600_000,
+	};
+
+	it("hides Share while the generation is stopped, even when sharing is enabled", async () => {
+		api.getSharePolicy.mockResolvedValue(enabledPolicy);
+		setReads(statusResponse({ state: "stopped" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).toBeNull();
+	});
+
+	it("offers Share for a live generation when sharing is enabled", async () => {
+		api.getSharePolicy.mockResolvedValue(enabledPolicy);
+		setReads(statusResponse({ state: "ready", generationId: "gen-1", gatewayUrl: "https://abc.preview.test" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).not.toBeNull();
+	});
+
+	it("hides the share action entirely when the deployment has sharing off", async () => {
+		setReads(statusResponse({ state: "ready", generationId: "gen-1", gatewayUrl: "https://abc.preview.test" }));
+		await renderPanel();
+		expect(byAttr("data-preview-share")).toBeNull();
+		expect(api.getSharePolicy).toHaveBeenCalled();
+	});
+});
+
+// ── ER-08: follow the last completed turn ─────────────────────────────────
+
+function followPublication(overrides: Partial<RuntimePreviewFollowPublication> = {}): RuntimePreviewFollowPublication {
+	return {
+		schemaVersion: 1,
+		workspaceId: "ws-1",
+		taskId: "task-1",
+		generationId: "gen-1",
+		turn: 2,
+		checkpointCommit: "commit-b",
+		publishedAt: 5_000,
+		target: {
+			route: "/demo-project?task=demo4",
+			component: null,
+			source: "mapping",
+			mappingId: "detail",
+			changedPaths: [],
+		},
+		note: null,
+		truncated: false,
+		...overrides,
+	};
+}
+
+function followStatus(
+	overrides: Partial<Parameters<typeof makePreviewFollowStatus>[0]> = {},
+): ReturnType<typeof makePreviewFollowStatus> {
+	return makePreviewFollowStatus({ state: "ready", generationId: "gen-1", ...overrides });
+}
+
+describe("PreviewPanel: follow the last completed turn (ER-08)", () => {
+	const readyStatus = statusResponse({
+		state: "ready",
+		generationId: "gen-1",
+		stage: "ready",
+		gatewayUrl: "https://gen1.preview.example.ts.net",
+		entryPath: "/",
+	});
+
+	/** Render, authorize the frame for the ready generation, and land every read. */
+	async function renderAuthorized(): Promise<void> {
+		setReads(readyStatus);
+		await renderPanel();
+		click(byAttr("data-preview-open"));
+		await flush();
+	}
+
+	async function advanceSettle(): Promise<void> {
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(PREVIEW_FOLLOW_SETTLE_MS + 50);
+		});
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function click(this: HTMLAnchorElement) {
+			frameNavigations.push({
+				href: this.getAttribute("href") ?? "",
+				target: this.getAttribute("target") ?? "",
+			});
+		});
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("keeps Follow explicit and off by default, and toggling it is the operator's choice", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(followStatus({ publication: followPublication() }));
+		setReads(readyStatus);
+		await renderPanel();
+
+		const toggle = byAttr("data-preview-follow-toggle");
+		expect(toggle).not.toBeNull();
+		expect(toggle?.getAttribute("aria-pressed")).toBe("false");
+		expect(toggle?.textContent).toContain("Follow");
+
+		click(toggle);
+		await flush();
+		const enabled = byAttr("data-preview-follow-toggle");
+		expect(enabled?.getAttribute("aria-pressed")).toBe("true");
+		expect(enabled?.textContent).toContain("Pause following");
+		expect(window.localStorage.getItem("kanban.preview.follow.ws-1.task-1")).toBe("on");
+
+		click(enabled);
+		await flush();
+		expect(byAttr("data-preview-follow-toggle")?.getAttribute("aria-pressed")).toBe("false");
+		expect(window.localStorage.getItem("kanban.preview.follow.ws-1.task-1")).toBeNull();
+	});
+
+	it("offers Go to latest change when Follow is off and a reliable target exists, and navigates once on click", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(followStatus({ publication: followPublication() }));
+		await renderAuthorized();
+
+		const goto = byAttr("data-preview-follow-goto");
+		expect(goto).not.toBeNull();
+		click(goto);
+		await flush();
+		expect(frameNavigations).toEqual([
+			{ href: "https://gen1.preview.example.ts.net/demo-project?task=demo4", target: "kanban-preview-gen-1" },
+		]);
+	});
+
+	it("auto-follows a new target once per target after the settle window, and never re-navigates an unchanged one", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(followStatus({ publication: followPublication() }));
+		await renderAuthorized();
+
+		// Follow off: no automatic navigation happens.
+		await advanceSettle();
+		expect(frameNavigations).toEqual([]);
+
+		click(byAttr("data-preview-follow-toggle"));
+		await flush();
+		// The bounded settle window comes first; nothing navigates before it.
+		expect(frameNavigations).toEqual([]);
+		await advanceSettle();
+		expect(frameNavigations).toHaveLength(1);
+
+		// The same target re-read (a poll, a Re-check) never forces a reload.
+		click(container.querySelector('button[aria-label="Re-check the preview environment"]'));
+		await flush();
+		await advanceSettle();
+		expect(frameNavigations).toHaveLength(1);
+
+		// A new completed turn is a new target: it navigates exactly once.
+		api.getTaskFollowStatus.mockResolvedValue(
+			followStatus({
+				publication: followPublication({
+					turn: 3,
+					checkpointCommit: "commit-c",
+					target: {
+						route: "/demo-project",
+						component: null,
+						source: "mapping",
+						mappingId: "board",
+						changedPaths: [],
+					},
+				}),
+			}),
+		);
+		click(container.querySelector('button[aria-label="Re-check the preview environment"]'));
+		await flush();
+		await advanceSettle();
+		expect(frameNavigations).toHaveLength(2);
+		expect(frameNavigations[1]?.href).toBe("https://gen1.preview.example.ts.net/demo-project");
+	});
+
+	it("carries a component anchor as the opt-in focus parameter", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(
+			followStatus({
+				publication: followPublication({
+					target: {
+						route: "/demo-project?task=demo4",
+						component: "task-detail",
+						source: "hint",
+						mappingId: "detail",
+						changedPaths: [],
+					},
+				}),
+			}),
+		);
+		await renderAuthorized();
+		click(byAttr("data-preview-follow-goto"));
+		await flush();
+		expect(frameNavigations).toEqual([
+			{
+				href: "https://gen1.preview.example.ts.net/demo-project?task=demo4&focus=task-detail",
+				target: "kanban-preview-gen-1",
+			},
+		]);
+	});
+
+	it("never navigates when the preview is not a visible ready authorized frame", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(followStatus({ publication: followPublication() }));
+		// Status absent: nothing is running, and Follow never starts anything.
+		setReads(statusResponse({ state: "absent" }));
+		await renderPanel();
+		click(byAttr("data-preview-follow-toggle"));
+		await flush();
+		await advanceSettle();
+		expect(frameNavigations).toEqual([]);
+		expect(byAttr("data-preview-follow-goto")).toBeNull();
+		// No start was attempted, and the pane did not authorize itself.
+		expect(api.startTaskEnvironment).not.toHaveBeenCalled();
+		expect(api.openGatewayEnvironment).not.toHaveBeenCalled();
+	});
+
+	it("refuses a stale or invalid target instead of navigating", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(
+			followStatus({
+				publication: followPublication({
+					target: {
+						route: "https://evil.example/steal",
+						component: null,
+						source: "mapping",
+						mappingId: "board",
+						changedPaths: [],
+					},
+				}),
+			}),
+		);
+		await renderAuthorized();
+		// The goto control is offered only for a target the pane can trust; an
+		// invalid route yields no navigation however it is triggered.
+		click(byAttr("data-preview-follow-goto"));
+		await flush();
+		expect(frameNavigations).toEqual([]);
+	});
+
+	it("reports why a completed turn has no target instead of silently ignoring it", async () => {
+		api.getTaskFollowStatus.mockResolvedValue(
+			followStatus({
+				publication: followPublication({
+					target: null,
+					note: "None of the files this turn changed map to a preview route (the change may be backend-only or shared).",
+				}),
+			}),
+		);
+		await renderAuthorized();
+		expect(byAttr("data-preview-follow-note")?.textContent).toContain("None of the files this turn changed map");
+		expect(byAttr("data-preview-follow-goto")).toBeNull();
 	});
 });

@@ -24,8 +24,14 @@ import type {
 	PreviewLaunchRequest,
 	PreviewOrphanOutcome,
 	PreviewProbeResult,
+	PreviewProvisionEvents,
 	PreviewReleaseResult,
+	PreviewRetainedDataResult,
 	PreviewRunner,
+	PreviewServiceHandle,
+	PreviewServiceRequest,
+	PreviewSetupStepRequest,
+	PreviewSetupStepResult,
 	PreviewStartedHandle,
 } from "../../src/preview/preview-runner";
 
@@ -64,6 +70,48 @@ export interface FakePreviewOptions {
 	 * interleaving observable without a real engine or a sleep.
 	 */
 	onReconcile?: (records: readonly PreviewOwnershipRecord[]) => void | Promise<void>;
+	/**
+	 * ER-05: fail service provisioning (an engine that cannot pull the database image, a port the
+	 * network refuses). The lifecycle must release what came up before the failure, which is what the
+	 * plan means by "a failed partial launch releases provisional resources".
+	 */
+	provisionError?: string | null;
+	/** Park provisioning until the caller aborts, the way a first database pull does. */
+	provisionBlocksUntilAborted?: boolean;
+	onProvisionBlocked?: () => void;
+	/** Exit code per setup step name; anything not listed succeeds. */
+	setupExitCodes?: Record<string, number>;
+	/** Text a setup step prints, so a test can assert the app log carries it. */
+	setupOutput?: string;
+	/** Treat this setup step as having timed out (the runner's own verdict, not an exit code). */
+	setupTimedOut?: string;
+	/** Park this setup step until the caller aborts, the way a long migration does. */
+	setupBlocksUntilAborted?: string;
+	onSetupBlocked?: () => void;
+	/**
+	 * Throw the runner's plain cancellation Error when a setup step is aborted, the way the real
+	 * `runSetupStep` does (its abort guard, or `ensureNetwork` when the signal fires mid-create).
+	 * Off by default, which returns an aborted result; on, the lifecycle must still record a
+	 * cancellation rather than a failed launch.
+	 */
+	setupThrowsOnAbort?: boolean;
+	/**
+	 * Append the step's own env (including any generated credential) to its output — the shape a
+	 * migration script takes when it echoes its connection URL in an error. The failure message
+	 * carries that output to the status response, so the lifecycle must redact it.
+	 */
+	setupEchoesEnv?: boolean;
+	/** Refuse retained-data removal, which must keep the reset honest rather than report success. */
+	retainedRemovalFails?: boolean;
+}
+
+/** The fixture's stand-in for a named volume: content that outlives the generation. */
+interface FakeVolume {
+	name: string;
+	retained: boolean;
+	workspaceId: string;
+	taskId: string;
+	data: string;
 }
 
 interface FakeGeneration {
@@ -86,6 +134,11 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 	private readonly generations = new Map<string, FakeGeneration>();
 	private readonly launches: PreviewLaunchRequest[] = [];
 	private readonly releases: PreviewStartedHandle[] = [];
+	private readonly provisionings: PreviewServiceRequest[][] = [];
+	private readonly setupSteps: PreviewSetupStepRequest[] = [];
+	private readonly retainedRemovals: Array<{ workspaceId: string; taskId: string | null }> = [];
+	private readonly volumes = new Map<string, FakeVolume>();
+	private readonly removedVolumes: string[] = [];
 	options: FakePreviewOptions = {};
 
 	constructor(options: FakePreviewOptions = {}) {
@@ -290,6 +343,16 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 		if (this.options.releaseFails) {
 			return { released: false, reason: "the fixture engine refused to release the preview" };
 		}
+		// ER-05: an ephemeral volume goes with the generation, and a retained one does not — the
+		// distinction Stop has to get right, and the reason a reset is a separate lane.
+		for (const volume of handle.volumes ?? []) {
+			if (volume.retained) {
+				continue;
+			}
+			if (this.volumes.delete(volume.name)) {
+				this.removedVolumes.push(volume.name);
+			}
+		}
 		const generation = this.generations.get(handle.generationId);
 		if (!generation) {
 			return { released: true, reason: null };
@@ -304,6 +367,11 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 		// objects the ownership record names, and nothing else.
 		const outcomes: PreviewOrphanOutcome[] = [];
 		for (const record of records) {
+			for (const volume of record.volumes ?? []) {
+				if (!volume.retained && this.volumes.delete(volume.name)) {
+					this.removedVolumes.push(volume.name);
+				}
+			}
 			this.releases.push({
 				generationId: record.generationId,
 				ownershipToken: record.ownershipToken,
@@ -315,6 +383,7 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 				image: record.image,
 				internalPort: record.internalPort,
 				startedAt: record.startedAt,
+				volumes: (record.volumes ?? []).map((volume) => ({ name: volume.name, retained: volume.retained })),
 			});
 			outcomes.push({
 				ownershipId: record.ownershipId,
@@ -325,6 +394,160 @@ export class LoopbackFixturePreviewRunner implements PreviewRunner {
 		// The window in which a concurrent Start would claim the ownership record.
 		await this.options.onReconcile?.(records);
 		return outcomes;
+	}
+
+	// --- ER-05: services, setup commands, and retained data -------------------
+
+	/** Every service the lifecycle asked for, flattened across generations. */
+	get provisionedServices(): PreviewServiceRequest[] {
+		return this.provisionings.flat();
+	}
+
+	get ranSetupSteps(): PreviewSetupStepRequest[] {
+		return [...this.setupSteps];
+	}
+
+	get removedVolumeNames(): string[] {
+		return [...this.removedVolumes];
+	}
+
+	get retainedRemovalScopes(): Array<{ workspaceId: string; taskId: string | null }> {
+		return [...this.retainedRemovals];
+	}
+
+	/** Named volumes the fixture still holds, which is how "Stop keeps nothing" is observed. */
+	get liveVolumeNames(): string[] {
+		return Array.from(this.volumes.keys()).sort();
+	}
+
+	/** Prove that two generations of one profile really have different storage. */
+	mutateServiceData(volumeName: string, data: string): void {
+		const volume = this.volumes.get(volumeName);
+		if (!volume) {
+			throw new Error(`no fixture volume ${volumeName}`);
+		}
+		volume.data = data;
+	}
+
+	readServiceData(volumeName: string): string | null {
+		return this.volumes.get(volumeName)?.data ?? null;
+	}
+
+	async provisionServices(
+		input: {
+			scope: { workspaceId: string; workspacePath: string; taskId: string };
+			generationId: string;
+			ownershipToken: string;
+			networkName: string;
+			services: readonly PreviewServiceRequest[];
+			limits: { cpus: number; memoryMb: number; pids: number };
+		},
+		events: PreviewProvisionEvents,
+	): Promise<PreviewServiceHandle[]> {
+		this.provisionings.push([...input.services]);
+		if (this.options.provisionError) {
+			throw new Error(this.options.provisionError);
+		}
+		if (this.options.provisionBlocksUntilAborted) {
+			this.options.onProvisionBlocked?.();
+			await new Promise<void>((resolve) => {
+				if (events.signal.aborted) {
+					resolve();
+					return;
+				}
+				events.signal.addEventListener("abort", () => resolve(), { once: true });
+			});
+			throw new Error("service provisioning was cancelled by Kanban");
+		}
+		const handles: PreviewServiceHandle[] = [];
+		for (const service of input.services) {
+			if (service.volumeName) {
+				// A named volume that already exists keeps its contents — that is what a retained
+				// database means — and a fresh one starts empty for an ephemeral service.
+				const existing = this.volumes.get(service.volumeName);
+				if (!existing) {
+					this.volumes.set(service.volumeName, {
+						name: service.volumeName,
+						retained: service.retainedVolume,
+						workspaceId: input.scope.workspaceId,
+						taskId: input.scope.taskId,
+						data: "seeded",
+					});
+				}
+			}
+			events.onLog(`[startup] ${service.id} listening on ${service.host}:${service.port}`);
+			handles.push({
+				id: service.id,
+				containerName: service.containerName,
+				image: service.image,
+				host: service.host,
+				port: service.port,
+				volumeName: service.volumeName,
+				retainedVolume: service.retainedVolume,
+			});
+		}
+		return handles;
+	}
+
+	async runSetupStep(
+		request: PreviewSetupStepRequest,
+		events: PreviewProvisionEvents,
+	): Promise<PreviewSetupStepResult> {
+		this.setupSteps.push(request);
+		const output =
+			(this.options.setupOutput ?? `${request.name}: ran ${request.command} ${request.args.join(" ")}`) +
+			(this.options.setupEchoesEnv === true
+				? `\nconnect failed: ${request.env.DATABASE_URL ?? request.env.DB_PASSWORD ?? ""}`
+				: "");
+		for (const line of output.split("\n")) {
+			events.onLog(line);
+		}
+		if (events.signal.aborted) {
+			if (this.options.setupThrowsOnAbort === true) {
+				throw new Error("The preview launch was cancelled while the engine was preparing the container.");
+			}
+			return { ok: false, exitCode: null, timedOut: false, output: `${output}\naborted` };
+		}
+		if (this.options.setupBlocksUntilAborted === request.name) {
+			this.options.onSetupBlocked?.();
+			await new Promise<void>((resolve) => {
+				if (events.signal.aborted) {
+					resolve();
+					return;
+				}
+				events.signal.addEventListener("abort", () => resolve(), { once: true });
+			});
+			if (this.options.setupThrowsOnAbort === true) {
+				throw new Error("The preview launch was cancelled while the engine was preparing the container.");
+			}
+			return { ok: false, exitCode: null, timedOut: false, output: `${output}\naborted` };
+		}
+		const exitCode = this.options.setupExitCodes?.[request.name] ?? 0;
+		const timedOut = this.options.setupTimedOut === request.name;
+		return { ok: exitCode === 0 && !timedOut, exitCode, timedOut, output };
+	}
+
+	async removeRetainedServiceData(scope: {
+		workspaceId: string;
+		taskId?: string;
+	}): Promise<PreviewRetainedDataResult> {
+		this.retainedRemovals.push({ workspaceId: scope.workspaceId, taskId: scope.taskId ?? null });
+		if (this.options.retainedRemovalFails) {
+			return { removed: 0, blocked: true, reason: "the fixture engine would not release retained volumes" };
+		}
+		let removed = 0;
+		for (const [name, volume] of Array.from(this.volumes.entries())) {
+			if (!volume.retained || volume.workspaceId !== scope.workspaceId) {
+				continue;
+			}
+			if (scope.taskId !== undefined && volume.taskId !== scope.taskId) {
+				continue;
+			}
+			this.volumes.delete(name);
+			this.removedVolumes.push(name);
+			removed += 1;
+		}
+		return { removed, blocked: false, reason: null };
 	}
 
 	async dispose(): Promise<void> {

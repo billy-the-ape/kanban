@@ -43,6 +43,22 @@
       "cpus": 2,
       "memoryMb": 3072,
       "pids": 512
-    }
+    },
+    "dependencies": {
+      "roots": [
+        ".",
+        "web-ui"
+      ],
+      "toolchains": [
+        "node22"
+      ],
+      "prepare": "auto"
+    },
+    "services": [],
+    "setup": {
+      "migrate": null,
+      "seed": null
+    },
+    "shareSafeForWan": false
   }
 }

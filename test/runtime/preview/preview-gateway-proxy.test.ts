@@ -94,6 +94,21 @@ describe("header policy (request direction)", () => {
 		expect(headers["content-type"]).toBe("application/json");
 	});
 
+	it("strips ER-06 edge-proof headers so task code never sees the recipient's identity", () => {
+		const headers = buildForwardedRequestHeaders({
+			...base,
+			headers: {
+				"x-tailnet-user": "alice@example.com",
+				"x-kanban-share-edge-token": "the-shared-edge-secret",
+				"content-type": "application/json",
+			},
+			extraStrippedHeaders: ["x-tailnet-user", "x-kanban-share-edge-token"],
+		});
+		expect(headers["x-tailnet-user"]).toBeUndefined();
+		expect(headers["x-kanban-share-edge-token"]).toBeUndefined();
+		expect(headers["content-type"]).toBe("application/json");
+	});
+
 	it("rewrites Host to the upstream authority (what Vite validates) and never appends proxy hints", () => {
 		const headers = buildForwardedRequestHeaders({ ...base, headers: { host: "abc123.preview.example.ts.net" } });
 		expect(headers.host).toBe("127.0.0.1:5199");

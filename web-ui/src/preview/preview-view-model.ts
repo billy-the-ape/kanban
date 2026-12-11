@@ -9,6 +9,7 @@
 // descriptions as the pane instead of restating the profile shape.
 
 import type {
+	RuntimePreviewDependencyStatus,
 	RuntimePreviewEffectiveProfile,
 	RuntimePreviewIssue,
 	RuntimePreviewProfile,
@@ -87,6 +88,16 @@ const STAGE_LABELS: Record<string, string> = {
 	worktree_ready: "Prepared the task worktree",
 	mounts_planned: "Planned the mounts",
 	secrets_resolved: "Resolved the development secrets",
+	// ER-05 stages. Each one is a phase the operator can wait on for tens of seconds, so each gets a
+	// sentence of its own: "Started the environment" while a migration is running would describe a
+	// step that has not happened yet, and a launch that looks stuck is only honest when the pane says
+	// which step it is stuck on.
+	dependencies_preparing: "Preparing dependencies",
+	dependencies_ready: "Dependencies ready",
+	services_starting: "Starting the dev services",
+	services_ready: "Services ready",
+	migrating: "Running migrations",
+	seeding: "Seeding test data",
 	container_starting: "Started the environment",
 	readiness_waiting: "Waiting for the app to answer",
 	ready: "Serving the app",
@@ -366,4 +377,129 @@ export function previewProfileFieldNote(profile: RuntimePreviewProfile | null): 
 		return "The project profile exists but is disabled, so no task can start an environment until it is turned on here or overridden per task.";
 	}
 	return "The project profile applies to every task that does not override it, and a live environment only picks it up on an explicit Restart.";
+}
+
+// --- ER-05: dependencies, services, and retained data ----------------------
+
+/**
+ * What each dependency outcome means, in the operator's terms.
+ *
+ * The distinction the plan asks the pane to make is between *warm* and *cold*, and only the runtime
+ * knows which happened: a launch that restored a snapshot and a launch that ran an install look
+ * identical from the outside for the first minute of either.
+ */
+const DEPENDENCY_SOURCE_LABELS: Record<RuntimePreviewDependencyStatus["source"], string> = {
+	cache: "restored from the cache",
+	install: "installed",
+	"already-present": "already installed in the worktree",
+	skipped: "skipped",
+	failed: "failed",
+	off: "preparation off",
+	unprepared: "not prepared",
+};
+
+export function describePreviewDependencySource(source: RuntimePreviewDependencyStatus["source"]): string {
+	return DEPENDENCY_SOURCE_LABELS[source];
+}
+
+/** One line per prepared root: `web-ui — restored from the cache (0.9s)`, or `web-ui — already installed in the worktree` when the runtime reports no detail. */
+export function previewDependencyLines(status: RuntimePreviewStatusResponse | null): string[] {
+	return (status?.dependencies ?? []).map((unit) => {
+		// The source label is unconditional: `already-present` units always carry a null detail, so
+		// gating the label on it would render those rows as the bare root name — indistinguishable
+		// from "not prepared" — instead of saying what the runtime actually reported.
+		const detail = unit.detail ? ` (${unit.detail})` : "";
+		return `${unit.root} — ${describePreviewDependencySource(unit.source)}${detail}`;
+	});
+}
+
+/** One line per sidecar: `postgres — ready (kanban-preview-vol-… , retained)`. */
+export function previewServiceLines(status: RuntimePreviewStatusResponse | null): string[] {
+	return (status?.services ?? []).map((service) => {
+		const detail = service.detail ? ` (${service.detail})` : "";
+		return `${service.id} — ${service.state}${detail}`;
+	});
+}
+
+export type PreviewLaunchState = "warm" | "cold" | "neutral";
+
+export interface PreviewLaunchSummary {
+	/**
+	 * "warm" only when at least one root came from the cache and none was installed, skipped, off,
+	 * failed or unprepared; "cold" only when something was actually installed; otherwise "neutral".
+	 */
+	state: PreviewLaunchState;
+	/** The cache/service sentence in one line, or null when there is nothing to report. */
+	line: string | null;
+}
+
+/**
+ * The warm/cold sentence the plan's acceptance criteria are judged by.
+ *
+ * "Warm" is a claim about the *cache*, so it is built only from what the runtime reported about the
+ * cache: a root that was already present in the worktree, or that had to be installed, is not a cache
+ * hit, and calling it one would let the pane assert something the launch never did.
+ */
+export function summarizePreviewLaunch(status: RuntimePreviewStatusResponse | null): PreviewLaunchSummary | null {
+	const units = status?.dependencies ?? [];
+	if (units.length === 0) {
+		return null;
+	}
+	const count = (source: RuntimePreviewDependencyStatus["source"]): number =>
+		units.filter((unit) => unit.source === source).length;
+	const restored = count("cache");
+	const installed = count("install");
+	const alreadyPresent = count("already-present");
+	const notPrepared = count("skipped") + count("off") + count("failed") + count("unprepared");
+
+	// The label must not state what the launch never did. Calling an all-`already-present` launch
+	// "cold" ("something was installed") is false, and calling a `[cache, skipped]` launch "warm …
+	// with no install and no download" hides that a root was not prepared. So: cold only when
+	// something was actually installed; warm only when at least one root came from the cache and
+	// nothing was installed, skipped, off, failed or unprepared; neutral otherwise.
+	let state: PreviewLaunchState;
+	if (installed > 0) {
+		state = "cold";
+	} else if (restored > 0 && notPrepared === 0) {
+		state = "warm";
+	} else {
+		state = "neutral";
+	}
+
+	const parts = [`${restored}/${units.length} root(s) from the cache`];
+	if (installed > 0) {
+		parts.push(`${installed} installed`);
+	}
+	if (alreadyPresent > 0) {
+		parts.push(`${alreadyPresent} already present`);
+	}
+	if (notPrepared > 0) {
+		parts.push(`${notPrepared} not prepared`);
+	}
+	return { state, line: parts.join(", ") };
+}
+
+/** Retained data is only worth a control when there is some, and only resettable while stopped. */
+export function previewMayResetData(status: RuntimePreviewStatusResponse | null | undefined): boolean {
+	if (!status) {
+		return false;
+	}
+	if (status.retainedQuotaMb === null || status.retainedQuotaMb <= 0) {
+		return false;
+	}
+	return status.state === "stopped" || status.state === "failed" || status.state === "absent";
+}
+
+/** Why the reset control is unavailable, in the runtime's terms rather than a guess. */
+export function previewResetDisabledReason(status: RuntimePreviewStatusResponse | null | undefined): string | null {
+	if (!status) {
+		return "No preview status yet.";
+	}
+	if (status.retainedQuotaMb === null || status.retainedQuotaMb <= 0) {
+		return "This environment declares no retained service data, so stopping it already discards everything.";
+	}
+	if (!previewMayResetData(status)) {
+		return "Stop the environment first: an app connected to a database that vanishes underneath it reads as a broken app, not as a reset.";
+	}
+	return null;
 }

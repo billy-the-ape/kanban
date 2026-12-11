@@ -92,6 +92,15 @@ export interface PreviewStartedHandle {
 	internalPort: number;
 	startedAt: number;
 	/**
+	 * ER-05: the volumes this generation created. `release` removes the non-retained ones and leaves
+	 * retained data exactly where a Stop is documented to leave it, so the list has to travel with the
+	 * handle — after a crash it is reconstructed from the ownership record, and it is the only way to
+	 * know which of a task's volumes a restart may still delete.
+	 */
+	volumes?: PreviewVolumeRef[];
+	/** ER-05: the sidecars this generation brought up, for reporting and cleanup. */
+	services?: PreviewServiceHandle[];
+	/**
 	 * ER-02: the endpoint a gateway can proxy to for this generation, recorded by
 	 * the runner — never supplied by a caller. Loopback only, and null/absent when
 	 * the runner keeps the dev server inside a network the host cannot reach
@@ -125,6 +134,97 @@ export interface PreviewProbeResult {
 	ok: boolean;
 	status: number | null;
 	error: string | null;
+}
+
+// --- ER-05: the sidecar and setup-command seam -------------------------------
+
+/**
+ * One declared service, as the plan decided to run it.
+ *
+ * `host` is the container name the app must resolve *inside the generation network* — never an
+ * address, and never a name the profile chose. `volumeName`/`volumeMountPath` are null when the
+ * service holds no data; `retainedVolume` says whether the volume outlives the generation (Stop
+ * keeps it; an explicit reset does not).
+ */
+export interface PreviewServiceRequest {
+	id: string;
+	image: string;
+	command: string;
+	args: string[];
+	port: number | null;
+	containerName: string;
+	host: string;
+	volumeName: string | null;
+	volumeMountPath: string | null;
+	retainedVolume: boolean;
+	env: Record<string, string>;
+	readinessCommand: string;
+	readinessArgs: string[];
+	readinessTimeoutMs: number;
+}
+
+export interface PreviewServiceHandle {
+	id: string;
+	containerName: string;
+	image: string;
+	host: string;
+	port: number | null;
+	volumeName: string | null;
+	retainedVolume: boolean;
+}
+
+/** A volume this generation created. Retained ones are the caller's to keep. */
+export interface PreviewVolumeRef {
+	name: string;
+	retained: boolean;
+}
+
+/**
+ * One approved setup command (a migration, a seed).
+ *
+ * It runs either in a one-shot container built from the app's image and mounts, or exec'd inside an
+ * already-running service container where the service's own client tools live. Both are
+ * fire-and-forget (`run --rm` / `exec`): nothing about a setup command survives the launch that ran
+ * it, beyond the container the generation already owns.
+ */
+export interface PreviewSetupStepRequest {
+	name: string;
+	containerName: string;
+	generationId: string;
+	image: string;
+	command: string;
+	args: string[];
+	workdir: string;
+	mounts: ReadonlyArray<{ source: string; target: string; access: "read" | "write" }>;
+	networkName: string;
+	ownershipToken: string;
+	scope: PreviewScope;
+	env: Record<string, string>;
+	limits: PreviewResourceLimits;
+	timeoutMs: number;
+	/** Set to run the step inside a service container instead of its own. */
+	execInContainer: string | null;
+}
+
+export interface PreviewSetupStepResult {
+	ok: boolean;
+	exitCode: number | null;
+	/** Bounded command output; the caller redacts it before it reaches a log. */
+	output: string;
+	timedOut: boolean;
+}
+
+/** Only the current generation's signal can end a provision or a step. */
+export interface PreviewProvisionEvents {
+	signal: AbortSignal;
+	onLog: (line: string) => void;
+}
+
+export interface PreviewRetainedDataResult {
+	removed: number;
+	/** True when the engine could not prove the data was gone, so the caller keeps the record. */
+	blocked: boolean;
+	reason: string | null;
 }
 
 export interface PreviewReleaseResult {
@@ -163,6 +263,31 @@ export interface PreviewRunner {
 	release(handle: PreviewStartedHandle): Promise<PreviewReleaseResult>;
 	/** Adopt nothing, clean up everything: an orphan is never relaunched. */
 	reconcileOrphans(records: readonly PreviewOwnershipRecord[]): Promise<PreviewOrphanOutcome[]>;
+	/**
+	 * ER-05: bring the declared services up on the generation's network, in the order given, and
+	 * resolve only once each has answered its own readiness command. A runner without sidecar support
+	 * leaves these absent — which is how "this runner cannot do services" becomes a refusal at Start
+	 * instead of a launch that silently starts an app against a database that never came up.
+	 */
+	provisionServices?(
+		input: {
+			scope: PreviewScope;
+			generationId: string;
+			ownershipToken: string;
+			networkName: string;
+			services: readonly PreviewServiceRequest[];
+			limits: PreviewResourceLimits;
+		},
+		events: PreviewProvisionEvents,
+	): Promise<PreviewServiceHandle[]>;
+	/** ER-05: run one approved setup command to completion, reporting its exit code and output. */
+	runSetupStep?(request: PreviewSetupStepRequest, events: PreviewProvisionEvents): Promise<PreviewSetupStepResult>;
+	/**
+	 * ER-05: remove retained service data. Scoped by workspace and (optionally) task, because project
+	 * cleanup has to reach data whose generation ended long ago. Absence is only proven by an engine
+	 * that answered, so an unreachable engine comes back `blocked`, never as "nothing retained".
+	 */
+	removeRetainedServiceData?(scope: { workspaceId: string; taskId?: string }): Promise<PreviewRetainedDataResult>;
 }
 
 /** Labels the runner writes on every engine object it creates. */
@@ -172,6 +297,13 @@ export const PREVIEW_LABEL_TASK_ID = `${PREVIEW_LABEL_NAMESPACE}.task-id`;
 export const PREVIEW_LABEL_GENERATION_ID = `${PREVIEW_LABEL_NAMESPACE}.generation-id`;
 export const PREVIEW_LABEL_TOKEN = `${PREVIEW_LABEL_NAMESPACE}.token`;
 export const PREVIEW_LABEL_MANAGED_BY = `${PREVIEW_LABEL_NAMESPACE}.managed-by`;
+/**
+ * Marks a volume as data this feature intends to *retain* between launches (ER-05). Written on the
+ * retained volumes only, so the bulk cleanup lanes (project removal, an explicit reset) can list
+ * exactly what a Stop was not allowed to delete — and so an operator inspecting `volume ls` can tell
+ * a preview database that survives from one that should already be gone.
+ */
+export const PREVIEW_LABEL_DATA_RETAINED = `${PREVIEW_LABEL_NAMESPACE}.data-retained`;
 /**
  * Which engine created the object. Absence proofs never rely on it (a listing taken from the
  * other engine cannot see it), but it lets an operator tell, from `ps`/`network ls`, which engine
@@ -183,6 +315,8 @@ export const PREVIEW_MANAGED_BY_VALUE = "kanban" as const;
 export const PREVIEW_NETWORK_PREFIX = "kanban-preview-" as const;
 /** Prefix for the containers this feature names, so a name clash is detectable. */
 export const PREVIEW_CONTAINER_PREFIX = "kanban-preview-" as const;
+/** Prefix for the volumes this feature names, so a foreign volume is never removed by accident. */
+export const PREVIEW_VOLUME_PREFIX = "kanban-preview-vol-" as const;
 
 /**
  * The runner-owned environment. It is the only environment a preview process

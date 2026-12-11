@@ -41,6 +41,18 @@ export interface CreateHooksApiDependencies {
 		output: string | null;
 		error: string | null;
 	}) => Promise<void>;
+	/**
+	 * ER-08: fired after a hook-driven completed turn's checkpoint has been
+	 * applied, so preview Follow can resolve the turn's change target.
+	 * Fire-and-forget by contract: it must never delay or fail the hook ingest.
+	 */
+	onTurnCheckpointCaptured?: (input: {
+		workspaceId: string;
+		workspacePath: string;
+		taskId: string;
+		previousCheckpoint: RuntimeTaskTurnCheckpoint | null;
+		latestCheckpoint: RuntimeTaskTurnCheckpoint;
+	}) => void;
 }
 
 function canTransitionTaskForHookEvent(summary: RuntimeTaskSessionSummary, event: RuntimeHookEvent): boolean {
@@ -194,6 +206,15 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 							turn: nextTurn,
 						});
 						manager.applyTurnCheckpoint(taskId, checkpoint);
+						// ER-08: the completed-turn signal for hook-driven agents
+						// (Pi, OpenCode, and any adapter reporting to_review).
+						deps.onTurnCheckpointCaptured?.({
+							workspaceId,
+							workspacePath,
+							taskId,
+							previousCheckpoint: transitionedSummary.latestTurnCheckpoint ?? null,
+							latestCheckpoint: checkpoint,
+						});
 						if (staleRef) {
 							void checkpointRefDelete({
 								cwd: checkpointCwd,

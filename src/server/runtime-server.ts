@@ -50,8 +50,9 @@ import { PrRecordStore } from "../pr-tracking/pr-record-store";
 import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking/pr-task-subscriptions";
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
 import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
+import { schedulePreviewTurnCheckpoint } from "../preview/preview-follow";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
-import { setPreviewGatewayBridge } from "../preview/preview-gateway-contract";
+import { setPreviewGatewayBridge, setPreviewShareBridge } from "../preview/preview-gateway-contract";
 import { type RunningPreviewGateway, startPreviewGateway } from "../preview/preview-gateway-service";
 import { loadPreviewGatewayTls, resolvePreviewGatewaySettings } from "../preview/preview-gateway-settings";
 import {
@@ -60,6 +61,7 @@ import {
 	setPreviewWarnSink,
 	stopPreviewsForTask,
 } from "../preview/preview-registry";
+import { resolvePreviewSharePolicy } from "../preview/preview-share-policy";
 import {
 	extractBearerToken,
 	extractSessionTokenFromCookie,
@@ -83,6 +85,7 @@ import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRout
 import { createHooksApi } from "../trpc/hooks-api";
 import { createPrTrackingApi } from "../trpc/pr-tracking-api";
 import { createPreviewApi, createPreviewApiDependencies } from "../trpc/preview-api";
+import { createPreviewChecksApi, type PreviewCheckWriterIdentity } from "../trpc/preview-checks-api";
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
@@ -97,7 +100,7 @@ import {
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { runStartupTaskWorkspaceMaintenance } from "./startup-maintenance";
 import { handleTaskDiagnosticsDownload, TASK_DIAGNOSTICS_DOWNLOAD_PATHNAME } from "./task-diagnostics-download";
-import { isTaskWriterActive } from "./task-writer-activity";
+import { getTaskWriterActivity, isTaskWriterActive } from "./task-writer-activity";
 import type { WorkspaceRegistry, WorkspaceRegistryScope } from "./workspace-registry";
 
 interface DisposeTrackedWorkspaceResult {
@@ -179,6 +182,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				// recording) without a reload; only fired when the card changed.
 				broadcastWorkspaceStateUpdated: (workspacePath) =>
 					void broadcastRuntimeWorkspaceStateUpdatedWithReconcile(scope.workspaceId, workspacePath),
+				// ER-08: the completed-turn signal for native Cline sessions — the
+				// applied turn checkpoint is what preview Follow resolves.
+				onTurnCheckpointCaptured: (input) =>
+					schedulePreviewTurnCheckpoint({
+						scope: { workspaceId: scope.workspaceId, workspacePath: scope.workspacePath },
+						taskId: input.taskId,
+						previousCheckpoint: input.previousCheckpoint,
+						latestCheckpoint: input.latestCheckpoint,
+					}),
 				// COMMENT-0: publication capture for implementation sessions.
 				// Only this (task) service installs the observer; review
 				// session services never do, which is what keeps reviewer
@@ -444,11 +456,41 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// second registry could start a second generation for the same task.
 	setPreviewWarnSink((message) => deps.warn(message));
 	const previewApi = createPreviewApi(createPreviewApiDependencies((message) => deps.warn(`[preview] ${message}`)));
+	// ER-07: agent-initiated Playwright checks. The writer identity comes from
+	// the same two session owners the rest of the runtime uses (terminal manager
+	// and native Cline session service), so a check can only be requested by the
+	// task's live writer session — never by a stale child or an unbound caller.
+	const resolvePreviewCheckTaskWriter = async (
+		scope: RuntimeTrpcWorkspaceScope,
+		taskId: string,
+	): Promise<PreviewCheckWriterIdentity | null> => {
+		const terminalManager = await getScopedTerminalManager(scope);
+		const clineTaskSessionService = await getScopedClineTaskSessionService(scope);
+		const activity = getTaskWriterActivity(taskId, { clineTaskSessionService, terminalManager });
+		const summary = activity.terminalSummary ?? activity.clineSummary ?? null;
+		if (summary === null) {
+			return null;
+		}
+		return {
+			agentId: summary.agentId ?? null,
+			launchAttemptId: summary.launchAttemptId ?? summary.launchProvenance?.attemptId ?? null,
+			active: activity.writerActive,
+		};
+	};
+	const previewChecksApi = createPreviewChecksApi({
+		getPreviewService: (scope) => getTaskPreviewService(scope),
+		resolveTaskWriter: resolvePreviewCheckTaskWriter,
+		warn: (message) => deps.warn(`[preview-checks] ${message}`),
+	});
 	// ER-02: which access lane a request arrived through. A bootstrap grant is
 	// bound to this value, and the gateway re-resolves it at redeem time, so a
 	// grant minted on the local access bypass cannot be redeemed after the runtime
 	// starts enforcing passcodes (and vice versa) — the stale lane fails closed.
 	const gatewaySettings = resolvePreviewGatewaySettings();
+	// ER-06: the administrator's network-sharing policy, resolved from the
+	// environment exactly like the gateway settings. Off by default; a
+	// misconfigured policy disables sharing with a reason instead of half-opening.
+	const sharePolicy = resolvePreviewSharePolicy();
 	const currentAccessPolicy = (): PreviewGatewayAccessPolicy =>
 		isRemoteModePasscodeActive() ? "board-session" : "local-bypass";
 	function isRemoteModePasscodeActive(): boolean {
@@ -1047,12 +1089,23 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				serverCwd: process.cwd(),
 			}),
 			previewApi,
+			previewChecksApi,
 			previewAccessPolicy: resolvePreviewAccessPolicy(req),
 			hooksApi: createHooksApi({
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 				ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
 				broadcastRuntimeWorkspaceStateUpdated: broadcastRuntimeWorkspaceStateUpdatedWithReconcile,
 				broadcastTaskReadyForReview: deps.runtimeStateHub.broadcastTaskReadyForReview,
+				// ER-08: hook-driven adapters (Pi, OpenCode, …) report turn
+				// completion through the to_review hook; the applied checkpoint is
+				// the preview Follow signal.
+				onTurnCheckpointCaptured: (input) =>
+					schedulePreviewTurnCheckpoint({
+						scope: { workspaceId: input.workspaceId, workspacePath: input.workspacePath },
+						taskId: input.taskId,
+						previousCheckpoint: input.previousCheckpoint,
+						latestCheckpoint: input.latestCheckpoint,
+					}),
 				recordTerminalPublicationToolEvent: (event) =>
 					prCommentAutomationService.recordPrPublicationToolEvent(event),
 			}),
@@ -1249,15 +1302,24 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					}).isGenerationLive(target.taskId, target.generationId),
 				resolveCurrentPolicy: currentAccessPolicy,
 				boardOrigin,
+				sharePolicy,
 				warn: (message) => deps.warn(`[preview-gateway] ${message}`),
 			});
 			if (started) {
 				previewGateway = started;
 				setPreviewGatewayBridge(started.bridge);
+				setPreviewShareBridge(started.bridge);
 				previewWildcardOrigin = started.wildcardOrigin;
 				deps.warn(
 					`[preview] gateway listening for ${started.wildcardOrigin} (private ingress must forward TLS for these hosts to this machine).`,
 				);
+				if (sharePolicy.enabled) {
+					deps.warn(
+						`[preview] network sharing enabled for ${sharePolicy.projects.length} project(s) and ${sharePolicy.audiences.length} audience(s); the trusted ingress must inject the audience identity headers and the shared edge token.`,
+					);
+				} else if (sharePolicy.disabledReason) {
+					deps.warn(`[preview] ${sharePolicy.disabledReason}`);
+				}
 			}
 		}
 	}
@@ -1355,6 +1417,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			// the process ends. The bridge must be cleared first so no lifecycle hook
 			// reached by later shutdown steps queues work on a closed gateway.
 			setPreviewGatewayBridge(null);
+			setPreviewShareBridge(null);
 			if (previewGateway) {
 				await previewGateway.close();
 				previewGateway = null;

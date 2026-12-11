@@ -10,6 +10,7 @@ import { readProjectRuntimePreviewProfile } from "../config/runtime-config";
 import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { cleanupStalePreviewEnvFiles, createPreviewContainerRunner } from "./preview-container-runner";
+import { removePreviewDependencyTaskTree } from "./preview-dependencies";
 import { getPreviewGatewayBridge } from "./preview-gateway-contract";
 import { readPreviewTaskOverride, removePreviewTaskOverride } from "./preview-override-store";
 import {
@@ -212,12 +213,42 @@ export async function stopPreviewsForTask(scope: PreviewServiceScope, taskId: st
  */
 export async function forgetPreviewTask(scope: PreviewServiceScope, taskId: string): Promise<void> {
 	await removePreviewTaskOverride(scope.workspaceId, taskId);
+	// The task's prepared dependency trees are its own copies of dependency snapshots; once the
+	// task is gone they have no owner, so they go with it (the shared cache keeps its entries).
+	await removePreviewDependencyTaskTree(scope.workspaceId, taskId);
 }
 
-/** Project removal / workspace disposal: drain every preview this workspace owns. */
-export async function stopPreviewsForWorkspace(scope: PreviewServiceScope): Promise<PreviewWorkspaceDrainResult> {
+/** Project removal / workspace disposal: drain every preview this workspace owns.
+ *
+ * `removeRetainedData` defaults to false: retained service data survives Stop *by design*, and a
+ * Kanban restart (the shutdown drain) is not a decision to discard a task's database. Only the
+ * project-removal lane — the one place the operator has said the project is going away — passes
+ * true.
+ */
+export async function stopPreviewsForWorkspace(
+	scope: PreviewServiceScope,
+	options: { removeRetainedData?: boolean } = {},
+): Promise<PreviewWorkspaceDrainResult> {
 	const service = getTaskPreviewService(scope);
 	const result = await service.stopAll();
+	// ER-05: retained service data belongs to the project that declared it, and removing the project
+	// has to reach data whose generation ended long ago, or every deleted project leaves a named
+	// volume with a database in it forever — attributable to nothing, and invisible to every later
+	// cleanup lane. A drain that proved nothing keeps the data too: same rule as the worktrees.
+	if (options.removeRetainedData === true && !result.ownershipUnknown) {
+		try {
+			const retained = await service.removeWorkspaceRetainedData();
+			result.retainedData = retained
+				? { removed: retained.removed, blocked: retained.blocked, reason: retained.reason }
+				: null;
+		} catch (error) {
+			result.retainedData = {
+				removed: 0,
+				blocked: true,
+				reason: error instanceof Error ? error.message : String(error),
+			};
+		}
+	}
 	// ER-02: belt and braces — every proven release retires its own hostname, and
 	// workspace disposal additionally sweeps anything this workspace still holds
 	// on the gateway (a hostname whose release could not be proven stays, with
