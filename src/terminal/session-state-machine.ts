@@ -84,6 +84,18 @@ export function reduceSessionTransition(
 			if (exitOnly) {
 				// An exit is not proof that a turn completed. In particular, a user
 				// quitting Vibe's TUI with status 0 must not put the card in Review.
+				// However, if a hook already moved the session to awaiting_review
+				// (a turn completed), the process exit must not undo that transition.
+				if (summary.state === "awaiting_review") {
+					return {
+						changed: true,
+						patch: {
+							exitCode: event.exitCode,
+							pid: null,
+						},
+						clearAttentionBuffer: false,
+					};
+				}
 				return {
 					changed: true,
 					patch: {

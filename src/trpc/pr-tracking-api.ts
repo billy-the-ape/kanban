@@ -463,8 +463,8 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		const card = found.card;
 		const settingsRevision = card.settingsRevision ?? 0;
 		const resolved = resolveCardAutomationPrKey(card);
-		// Per-task agent support: comment follow-up serves native Cline and
-		// Pi tasks; merge completion is provider-independent. An UNSET card
+		// Per-task agent support: comment follow-up serves native Cline, Pi,
+		// OpenCode, and Vibe tasks; merge completion is provider-independent. An UNSET card
 		// agentId means "use the workspace's selected agent", not Cline —
 		// resolve the effective agent the same way task start does.
 		let effectiveAgentId: RuntimeAgentId | null = null;
@@ -483,7 +483,7 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		// Both PR tracking consumers are always installed, so the shared
 		// lifecycle gate keys off the task's own PR automation settings —
 		// except the comments half, which only owns tasks the comment
-		// automation can actually serve (native Cline, Pi, or OpenCode).
+		// automation can actually serve (native Cline, Pi, OpenCode, or Vibe).
 		const installed: PrInstalledConsumers = {
 			comments: commentsServableTask,
 			mergeCompletion: true,
@@ -532,7 +532,7 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		if (card.autoAddressComments === true && !commentsServableTask) {
 			blockers.push({
 				kind: "comments_unsupported",
-				message: "Comment follow-up automation requires a native Cline, Pi, or OpenCode task.",
+				message: "Comment follow-up automation requires a native Cline, Pi, OpenCode, or Vibe task.",
 			});
 		}
 		const eligible = active && resolved.key !== null && gate.legacyCompletionGated;
