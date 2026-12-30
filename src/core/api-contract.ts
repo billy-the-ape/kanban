@@ -84,6 +84,8 @@ export const runtimeAgentIdSchema = z.enum([
 	"kiro",
 	// AA-P1: Pi (`pi` CLI from @earendil-works/pi-coding-agent).
 	"pi",
+	// Mistral Vibe's `vibe` CLI (mistral-vibe package).
+	"vibe",
 	"cline",
 ]);
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
@@ -1009,10 +1011,11 @@ export const runtimeTaskSessionSummarySchema = z.object({
 	/** AA-S1: provenance snapshot of the settings this session was launched with. */
 	launchProvenance: runtimeTaskLaunchProvenanceSchema.nullable().optional(),
 	/**
-	 * AA-O1a: the agent's own session id, reported by an integration that can
-	 * observe it (OpenCode's plugin). A later launch resumes exactly this
-	 * conversation instead of whichever session the CLI touched last. Optional
-	 * so summaries persisted before AA-O1 keep loading.
+	 * The exact external session a later launch should resume. OpenCode reports
+	 * it through its plugin; Vibe's adapter mints and records a UUID itself.
+	 * A later launch names this conversation instead of whichever session the
+	 * CLI touched last. Optional so summaries persisted before these integrations
+	 * keep loading.
 	 */
 	externalSessionId: z.string().nullable().optional(),
 });

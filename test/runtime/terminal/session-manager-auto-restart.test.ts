@@ -50,6 +50,22 @@ describe("TerminalSessionManager auto-restart", () => {
 		}));
 	});
 
+	it("refuses detached restoration for a non-Pi agent", async () => {
+		const manager = new TerminalSessionManager();
+		await expect(
+			manager.startTaskSession({
+				taskId: "task-1",
+				agentId: "vibe",
+				binary: "vibe",
+				args: [],
+				cwd: "/tmp/task-1",
+				prompt: "",
+				restoreDetachedSession: true,
+			}),
+		).rejects.toThrow("only supported for Pi");
+		expect(prepareAgentLaunchMock).not.toHaveBeenCalled();
+	});
+
 	it("restores a saved Pi conversation in Review without starting a turn or losing checkpoints", async () => {
 		const session = createMockPtySession(222, {});
 		ptySessionSpawnMock.mockReturnValue(session);
@@ -244,6 +260,40 @@ describe("TerminalSessionManager auto-restart", () => {
 		await Promise.resolve();
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
 		expect(manager.hasActiveProcess("task-1")).toBe(false);
+	});
+
+	it("records Vibe's exact session id without replaying its initial prompt after exit", async () => {
+		const sessionId = "123e4567-e89b-42d3-a456-426614174000";
+		prepareAgentLaunchMock.mockResolvedValue({
+			binary: "vibe",
+			args: ["--session-id", sessionId],
+			env: {},
+			externalSessionId: sessionId,
+		});
+		const spawnedSessions: Array<ReturnType<typeof createMockPtySession>> = [];
+		ptySessionSpawnMock.mockImplementation((request: MockSpawnRequest) => {
+			const session = createMockPtySession(111, request);
+			spawnedSessions.push(session);
+			return session;
+		});
+		const manager = new TerminalSessionManager();
+		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+
+		const started = await manager.startTaskSession({
+			taskId: "task-1",
+			agentId: "vibe",
+			binary: "vibe",
+			args: [],
+			cwd: "/tmp/task-1",
+			prompt: "Fix the bug",
+		});
+		expect(started.externalSessionId).toBe(sessionId);
+		expect(manager.getLaunchArgs("task-1")).toEqual(["--session-id", sessionId]);
+
+		spawnedSessions[0]?.triggerExit(1);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
 	});
 
 	it("restarts an attached agent session after it exits", async () => {

@@ -13,12 +13,12 @@ import type {
  * a flag, update the row here too, because callers gate on this table instead
  * of branching on agent ids.
  *
- * `explicitSessionResume` is deliberately false for every CLI-launched agent:
- * they resume "the most recent session" (`--continue`, `resume --last`,
- * `--resume`), which is not the exact session Kanban started for the task.
- * `automatedDelivery` requires both an input channel and an end-of-turn signal
- * Kanban can observe, so an agent without a hook integration stays false and
- * the operator performs delivery themselves.
+ * `explicitSessionResume` is true only when the adapter names the exact session
+ * it owns. Other CLI adapters resume "the most recent session" (`--continue`,
+ * `resume --last`, `--resume`), which is not the exact session Kanban started
+ * for the task. `automatedDelivery` requires both an input channel and an
+ * end-of-turn signal Kanban can observe, so an agent without a hook integration
+ * stays false and the operator performs delivery themselves.
  */
 const RUNTIME_AGENT_CAPABILITIES: Record<RuntimeAgentId, RuntimeAgentCapabilities> = {
 	claude: {
@@ -108,6 +108,23 @@ const RUNTIME_AGENT_CAPABILITIES: Record<RuntimeAgentId, RuntimeAgentCapabilitie
 		completionSignal: "hook",
 		automatedDelivery: true,
 	},
+	vibe: {
+		terminalPresentation: true,
+		// Vibe 3.2.9 accepts `--session-id UUID` for a new session and
+		// `--resume UUID` for the same conversation. Kanban records that UUID.
+		explicitSessionResume: true,
+		// The interactive TUI has no attachment argument Kanban can use here;
+		// refuse attachments instead of dropping them from the prompt.
+		images: false,
+		// Vibe has no read-only plan switch. A normal Act launch is not a plan.
+		planMode: "none",
+		// `--approval-policy auto-approve` is a real CLI option in 3.2.9.
+		approvalMode: "cli-flag",
+		// No task-scoped Vibe hook bridge is installed by this adapter. Process
+		// exit is only an exit observation, not a verified turn completion.
+		completionSignal: "exit-only",
+		automatedDelivery: false,
+	},
 };
 
 /**
@@ -158,6 +175,11 @@ const RUNTIME_AGENT_MODEL_CONFIGURATION: Record<RuntimeAgentId, RuntimeAgentMode
 		source: "agent-native",
 		configLocations: ["~/.pi/agent/settings.json", "~/.pi/agent/models.json"],
 		note: "Pi owns its provider and model in ~/.pi/agent (auth.json holds its credentials, which Kanban never reads) and runs tool calls without an approval prompt. Kanban only forwards Pi's own defaultProvider/defaultModel and never falls back to a hosted provider.",
+	},
+	vibe: {
+		source: "agent-native",
+		configLocations: ["~/.vibe/config.toml", "~/.vibe/config.d/*.toml", "<project>/.vibe/config.toml"],
+		note: "Vibe owns its provider, model and approval policy in its own configuration. Kanban does not read Vibe's auth tokens or choose a hosted provider; explicit Vibe CLI options remain authoritative.",
 	},
 };
 

@@ -1164,6 +1164,21 @@ describe("reconcileTaskDispatch", () => {
 		expect(record?.attempt).toBe(2);
 	});
 
+	it("does not replay a Vibe prompt during restart reconciliation", async () => {
+		await writeTaskDispatchRecord(dispatchRecordFor("b", { agentId: "vibe" }));
+		const { deps, startedTasks } = createTestDeps({
+			board: inProgressBoard(),
+			sessions: [hydratedSession("b", "idle")],
+		});
+		const response = await reconcileTaskDispatch(deps);
+
+		expect(response).toEqual({ relaunchedTaskIds: [], skippedTaskIds: ["b"] });
+		expect(startedTasks).toHaveLength(0);
+		const record = await readTaskDispatchRecord("b");
+		expect(record?.status).toBe("blocked");
+		expect(record?.error).toContain("no verified end-of-turn signal");
+	});
+
 	it("rebuilds the prompt when the recorded one is empty", async () => {
 		await writeTaskDispatchRecord(dispatchRecordFor("b", { prompt: "" }));
 		const { deps, startedTasks } = createTestDeps({ board: inProgressBoard() });

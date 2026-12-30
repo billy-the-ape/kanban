@@ -12,6 +12,7 @@
 import { join } from "node:path";
 import { baseTaskIdForReviewSessionId } from "../cline-sdk/cline-review-session-service";
 import type { RuntimeConfigState } from "../config/runtime-config";
+import { getRuntimeAgentCapabilities } from "../core/agent-capabilities";
 import type {
 	GitHubPrMergeCompletion,
 	RuntimeBoardCard,
@@ -27,6 +28,7 @@ import type {
 	RuntimeTaskDispatchTaskView,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { runtimeAgentIdSchema } from "../core/api-contract";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { isLiveTaskSessionState } from "../core/task-display-state";
 import { checkTaskLaunchRequirements } from "../core/task-launch-requirements";
@@ -1021,6 +1023,22 @@ export async function reconcileTaskDispatch(deps: TaskDispatchDeps): Promise<Run
 			}
 			const receipt = await deps.readReceipt(card.id).catch(() => null);
 			if (receipt && (receipt.status === "delivered" || receipt.status === "no_op")) {
+				continue;
+			}
+			const recordedAgent = runtimeAgentIdSchema.safeParse(record.agentId);
+			const dispatchAgentId = recordedAgent.success ? recordedAgent.data : (card.agentId ?? config.selectedAgentId);
+			if (getRuntimeAgentCapabilities(dispatchAgentId).completionSignal === "exit-only") {
+				// Reconciliation starts a fresh prompt. Without a verified end-of-turn
+				// signal it could replay side effects after a lost Vibe process, so
+				// leave the exact-session recovery to the operator instead.
+				const error = `Automatic restart reconciliation is disabled for ${dispatchAgentId}: no verified end-of-turn signal is available. Restore the exact session or start a new task manually.`;
+				await writeTaskDispatchRecord({
+					...record,
+					status: "blocked",
+					error,
+					updatedAt: Date.now(),
+				}).catch(() => null);
+				skippedTaskIds.push(card.id);
 				continue;
 			}
 			const attempt = record.attempt + 1;

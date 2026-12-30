@@ -58,6 +58,17 @@ describe("resolveTaskSettingNotices (AA-UNSUPPORTED)", () => {
 		expect(saved.attachmentsNotice).toContain("Saved attachments cannot be sent");
 	});
 
+	it("explains Vibe's unavailable plan and attachment options", () => {
+		const notices = resolveTaskSettingNotices({
+			agentId: "vibe" as unknown as RuntimeAgentId,
+			hasAttachments: true,
+		});
+
+		expect(notices.planModeDisabled).toBe(true);
+		expect(notices.planModeNotice).toContain("Mistral Vibe");
+		expect(notices.attachmentsNotice).toContain("Mistral Vibe");
+	});
+
 	it("disables nothing while no agent has been chosen", () => {
 		// The missing selection is the agent picker's problem to report; the option
 		// rows must not light up in response to it.

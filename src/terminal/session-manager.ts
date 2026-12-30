@@ -392,6 +392,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	async startTaskSession(request: StartTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
+		if (request.restoreDetachedSession && request.agentId !== "pi") {
+			throw new Error("Detached session restoration is only supported for Pi.");
+		}
 		const entry = this.ensureEntry(request.taskId);
 		// From here on the entry describes a process this runtime owns, so its
 		// summary no longer stands in for a previous runtime's conversation.
@@ -494,7 +497,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// (for example, Codex uses a wrapper script to watch session logs for hook transitions).
 		const commandBinary = launch.binary ?? request.binary;
 		const commandArgs = [...launch.args];
-		if (request.agentId === "opencode") entry.launchArgs = commandArgs;
+		if (request.agentId === "opencode" || request.agentId === "vibe") entry.launchArgs = commandArgs;
 		const hasCodexLaunchSignature = [commandBinary, ...commandArgs].some((part) =>
 			part.toLowerCase().includes("codex"),
 		);
@@ -742,11 +745,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			launchAttemptId,
 			// A fresh launch is a new conversation, so the session id reported for the
 			// previous one stops describing this card until the integration reports the
-			// new id; a resume keeps the id it resumed with.
+			// new id; a resume keeps the id it resumed with. Vibe's adapter mints the
+			// id itself, while OpenCode's plugin reports it through hooks.
 			externalSessionId:
-				request.resumeFromTrash || request.restoreDetachedSession
+				launch.externalSessionId ??
+				(request.resumeFromTrash || request.restoreDetachedSession
 					? (summaryBeforeRestore.externalSessionId ?? null)
-					: null,
+					: null),
 			launchProvenance,
 		});
 		this.emitSummary(entry.summary);
@@ -1400,7 +1405,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// Pi's initial task request contains the original coding prompt. A PTY
 		// crash must never automatically replay that prompt (and its external
 		// side effects). The guarded exact-session restore handles reconnection.
-		if (entry.summary.agentId === "pi") {
+		if (entry.summary.agentId === "pi" || entry.summary.agentId === "vibe") {
+			// Vibe, like Pi, must not replay the initial coding prompt after a PTY
+			// crash. Its exact-session trash restore is an explicit operator action.
 			return false;
 		}
 		if (entry.listeners.size === 0 || entry.restartRequest?.kind !== "task") {

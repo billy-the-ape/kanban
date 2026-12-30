@@ -1,3 +1,4 @@
+import { getRuntimeAgentCapabilities } from "../core/agent-capabilities";
 import type { RuntimeTaskSessionReviewReason, RuntimeTaskSessionSummary } from "../core/api-contract";
 
 /**
@@ -76,6 +77,23 @@ export function reduceSessionTransition(
 			let reason: RuntimeTaskSessionReviewReason = event.exitCode === 0 ? "exit" : "error";
 			if (event.interrupted) {
 				reason = "interrupted";
+			}
+			const exitOnly =
+				typeof summary.agentId === "string" &&
+				getRuntimeAgentCapabilities(summary.agentId).completionSignal === "exit-only";
+			if (exitOnly) {
+				// An exit is not proof that a turn completed. In particular, a user
+				// quitting Vibe's TUI with status 0 must not put the card in Review.
+				return {
+					changed: true,
+					patch: {
+						state: event.interrupted ? "interrupted" : event.exitCode === 0 ? "idle" : "failed",
+						reviewReason: reason,
+						exitCode: event.exitCode,
+						pid: null,
+					},
+					clearAttentionBuffer: false,
+				};
 			}
 			return {
 				changed: true,

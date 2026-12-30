@@ -83,7 +83,7 @@ export const TASK_START_ONBOARDING_SLIDES: OnboardingSlide[] = [
 	},
 ];
 
-const ONBOARDING_AGENT_IDS: readonly RuntimeAgentId[] = ["cline", "claude", "codex", "droid", "kiro", "pi"];
+const ONBOARDING_AGENT_IDS: readonly RuntimeAgentId[] = ["cline", "claude", "codex", "droid", "kiro", "pi", "vibe"];
 const FALLBACK_ONBOARDING_SLIDE: OnboardingSlide = {
 	kind: "agent-selection",
 	title: "",
@@ -307,6 +307,9 @@ function resolveInstallInstructions(agentId: RuntimeAgentId): string {
 	}
 	if (agentId === "pi") {
 		return "Minimal open-source coding agent CLI. It runs the provider you configure in its own ~/.pi/agent directory.";
+	}
+	if (agentId === "vibe") {
+		return "Mistral's open-source terminal coding agent. Install mistral-vibe with Python 3.12+ and configure its provider in ~/.vibe.";
 	}
 	return "Install from the official docs.";
 }
