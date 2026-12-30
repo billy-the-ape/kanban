@@ -406,6 +406,16 @@ export async function streamTaskDiagnosticsExportV3(
 			await writer.writeString(session.nativeTranscript.fileName);
 			await writer.write(',"content":');
 			await streamArtifactText(writer, session.nativeTranscript.filePath, readArtifact);
+			if (session.nativeTranscript.format === "vibe-unified" && session.nativeTranscript.additionalFiles) {
+				await writer.write(',"additionalContent":[');
+				for (let i = 0; i < session.nativeTranscript.additionalFiles.length; i += 1) {
+					if (i > 0) {
+						await writer.write(",");
+					}
+					await streamArtifactText(writer, session.nativeTranscript.additionalFiles[i], readArtifact);
+				}
+				await writer.write("]");
+			}
 			await writer.write("}");
 		}
 		await writer.write("}");

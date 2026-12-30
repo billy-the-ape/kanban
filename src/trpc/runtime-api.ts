@@ -134,6 +134,7 @@ import type { TerminalSessionManager } from "../terminal/session-manager";
 import { logTaskLaunchFailure } from "../terminal/task-launch-failure-log";
 import { assessUnstartedTaskRecovery, type UnstartedTaskRecoveryAssessment } from "../terminal/task-unstarted-recovery";
 import { readTaskTranscriptPage } from "../transcript/task-transcript";
+import { resolveVibeTaskSession } from "../transcript/vibe-session-resolver";
 import { createVerificationRunner } from "../verification/verification-service";
 import { prepareTaskWorktreeDependencies } from "../workspace/dependencies/prepare-task-worktree-dependencies";
 import { evaluateDependentsUnlock, getGitDeliveryService, readTaskDeliveryReceipt } from "../workspace/git-delivery";
@@ -2237,6 +2238,29 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							})
 						).sessionFile
 					: null;
+			// Vibe owns a durable task-scoped session directory. Resolve the exact
+			// session UUID the card is bound to, never a global "latest" session.
+			const vibeScope = { workspaceId: workspaceScope.workspaceId, taskId };
+			const vibeExternalSessionId = snapshot.session.summary?.externalSessionId ?? null;
+			const vibeSession =
+				snapshot.session.source === "terminal" &&
+				snapshot.session.summary?.agentId === "vibe" &&
+				vibeExternalSessionId
+					? await resolveVibeTaskSession(vibeScope, vibeExternalSessionId)
+							.then((result) =>
+								result.ok && result.session
+									? {
+											sessionId: result.session.sessionId,
+											layout: result.session.layout,
+											rootDir: result.session.rootDir,
+											generationDir: result.session.generationDir,
+											journalFiles: result.session.journalFiles,
+											messagesFile: result.session.messagesFile,
+										}
+									: null,
+							)
+							.catch(() => null)
+					: null;
 			return await buildTaskDiagnosticsExportV3({
 				taskId,
 				diagnostics,
@@ -2254,6 +2278,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				sessionSource: snapshot.session.source,
 				sessionSummary: snapshot.session.summary,
 				piSessionFile,
+				vibeSession,
 				capturedAt: Date.now(),
 				exportedAt: new Date().toISOString(),
 			});
