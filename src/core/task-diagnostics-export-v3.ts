@@ -105,8 +105,19 @@ export interface TaskDiagnosticsExportSession {
 	/** The session summary for terminal agent sessions. */
 	summary: RuntimeTaskSessionSummary | null;
 	segments: TaskDiagnosticsExportSegment[];
-	/** Internal streaming source: the host path is never serialized into the export. */
-	nativeTranscript?: { format: "pi-jsonl"; fileName: string; filePath: string };
+	/**
+	 * Internal streaming source: the host path is never serialized into the export.
+	 * Pi uses a single JSONL file; Vibe uses a resolved session with journal files.
+	 */
+	nativeTranscript?:
+		| { format: "pi-jsonl"; fileName: string; filePath: string }
+		| {
+				format: "vibe-unified" | "vibe-legacy";
+				fileName: string;
+				filePath: string;
+				/** Additional journal files for unified layout. */
+				additionalFiles?: string[];
+		  };
 }
 
 export interface TaskDiagnosticsExportV3Plan {
@@ -136,6 +147,15 @@ export interface BuildTaskDiagnosticsExportV3Input {
 	sessionSummary: RuntimeTaskSessionSummary | null;
 	/** Verified task-scoped Pi JSONL file (header id matches the requested task). */
 	piSessionFile?: string | null;
+	/** Verified task-scoped Vibe session (exact UUID matches the requested task). */
+	vibeSession?: {
+		sessionId: string;
+		layout: "unified" | "legacy";
+		rootDir: string;
+		generationDir?: string;
+		journalFiles?: string[];
+		messagesFile?: string;
+	} | null;
 	capturedAt: number;
 	exportedAt: string;
 	/**
@@ -384,20 +404,38 @@ export async function buildTaskDiagnosticsExportV3(
 
 	// Preserve the existing summary-only behavior for other terminal agents.
 	// Pi additionally exports its native, unmodified task-scoped JSONL history.
+	// Vibe additionally exports its native unified/legacy session history.
 	const terminal = isTerminalAgentSession(input.sessionSource);
 	if (terminal) {
 		const isPi = input.sessionSummary?.agentId === "pi";
+		const isVibe = input.sessionSummary?.agentId === "vibe";
 		const piSessionFile = isPi ? (input.piSessionFile ?? null) : null;
+		const vibeSession = isVibe ? (input.vibeSession ?? null) : null;
+		// A native transcript is emitted only when it names a real file. A
+		// resolved session with no journal/messages file (e.g. a just-started
+		// unified session) is reported unavailable: streaming its root
+		// directory would fail mid-document and truncate the export.
+		const vibeTranscriptFile =
+			vibeSession === null
+				? null
+				: vibeSession.layout === "unified"
+					? (vibeSession.journalFiles?.[0] ?? null)
+					: (vibeSession.messagesFile ?? null);
 		const missingReason = isPi
 			? "Pi session JSONL was not found for this task"
-			: "terminal agent session; no structured transcript recorded";
+			: isVibe
+				? vibeSession === null
+					? "Vibe session was not found for this task"
+					: "Vibe session has no journal or messages file to export"
+				: "terminal agent session; no structured transcript recorded";
+		const hasNativeTranscript = piSessionFile !== null || vibeTranscriptFile !== null;
 		sessions.push({
 			kind: "task",
 			taskId: input.taskId,
 			listingTruncated: false,
 			transcript: {
-				status: piSessionFile ? "complete" : "unavailable",
-				reason: piSessionFile ? null : missingReason,
+				status: hasNativeTranscript ? "complete" : "unavailable",
+				reason: hasNativeTranscript ? null : missingReason,
 			},
 			summary: input.sessionSummary,
 			segments: [],
@@ -410,8 +448,25 @@ export async function buildTaskDiagnosticsExportV3(
 						},
 					}
 				: {}),
+			...(vibeSession !== null && vibeTranscriptFile !== null
+				? {
+						nativeTranscript:
+							vibeSession.layout === "unified"
+								? {
+										format: "vibe-unified" as const,
+										fileName: basename(vibeTranscriptFile),
+										filePath: vibeTranscriptFile,
+										additionalFiles: vibeSession.journalFiles?.slice(1) ?? [],
+									}
+								: {
+										format: "vibe-legacy" as const,
+										fileName: basename(vibeTranscriptFile),
+										filePath: vibeTranscriptFile,
+									},
+					}
+				: {}),
 		});
-		if (!piSessionFile) {
+		if (!hasNativeTranscript) {
 			reasons.push(missingReason);
 		}
 	}

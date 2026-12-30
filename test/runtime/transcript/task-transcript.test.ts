@@ -10,6 +10,7 @@ import {
 	TRANSCRIPT_TOOL_OUTPUT_LIMIT,
 } from "../../../src/core/api-contract";
 import { derivePiSessionId, getPiTaskSessionDir } from "../../../src/terminal/pi-session-options";
+import { getVibeTaskSessionDir } from "../../../src/terminal/vibe-session-options";
 import {
 	readTaskTranscriptPage,
 	resolveTranscriptPageLimit,
@@ -179,6 +180,29 @@ const toolRecord = (_command: string, output: string) =>
 			isError: false,
 			content: [{ type: "text", text: output }],
 		},
+	});
+
+async function writeVibeUnionSession(
+	scope: { workspaceId: string; taskId: string },
+	sessionId: string,
+	journalLines: string[],
+): Promise<void> {
+	const sessionDir = getVibeTaskSessionDir(scope);
+	const unifiedDir = join(sessionDir, "unified", sessionId);
+	const generationDir = join(unifiedDir, "generations", "0000000000000000");
+	const journalDir = join(unifiedDir, "journal");
+	await mkdir(generationDir, { recursive: true });
+	await mkdir(journalDir, { recursive: true });
+	await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "0000000000000000" }));
+	await writeFile(join(journalDir, "0000000000000001.jsonl"), journalLines.join("\n"), "utf8");
+}
+
+const vibeUserRecord = (text: string) =>
+	JSON.stringify({
+		sequence: 1,
+		type: "command_reserved",
+		payload: { params: { message: [{ text }] } },
+		createdAt: 1700000000000,
 	});
 
 describe("readTaskTranscriptPage", () => {
@@ -351,5 +375,49 @@ describe("readTaskTranscriptPage", () => {
 		expect(page.unsupported).toBe("history");
 		expect(page.message).toContain("Session not found");
 		expect(page.entries).toEqual([]);
+	});
+
+	it("does not report older Vibe activity for a partially written final journal line", async () => {
+		const scope = { workspaceId: "ws-vibe", taskId: "task-vibe" };
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		await writeVibeUnionSession(scope, sessionId, [
+			vibeUserRecord("Hello"),
+			'{"sequence":2,"type":"projection_delta","payload":', // truncated
+		]);
+
+		const page = await readTaskTranscriptPage({
+			workspaceId: "ws-vibe",
+			taskId: "task-vibe",
+			agentId: "vibe",
+			externalSessionId: sessionId,
+		});
+
+		expect(page.unsupported).toBeNull();
+		expect(page.entries).toHaveLength(1);
+		// A live journal's partial final line is a warning, not older work.
+		expect(page.hasOlder).toBe(false);
+		expect(page.message).toContain("could not be read");
+		expect(page.message).toContain("Unparseable");
+	});
+
+	it("surfaces unknown Vibe record warnings on the supported path", async () => {
+		const scope = { workspaceId: "ws-vibe2", taskId: "task-vibe2" };
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		await writeVibeUnionSession(scope, sessionId, [
+			vibeUserRecord("Hello"),
+			JSON.stringify({ sequence: 2, type: "some_future_record_type", payload: {} }),
+		]);
+
+		const page = await readTaskTranscriptPage({
+			workspaceId: "ws-vibe2",
+			taskId: "task-vibe2",
+			agentId: "vibe",
+			externalSessionId: sessionId,
+		});
+
+		expect(page.unsupported).toBeNull();
+		expect(page.entries).toHaveLength(1);
+		expect(page.hasOlder).toBe(false);
+		expect(page.message).toContain("some_future_record_type");
 	});
 });

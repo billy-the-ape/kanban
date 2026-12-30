@@ -385,6 +385,103 @@ describe("buildTaskDiagnosticsExportV3", () => {
 		expect(plan.completeness.status).toBe("unavailable");
 	});
 
+	it("exports a Vibe unified session with its journal files", async () => {
+		const summary = createSummary({ agentId: "vibe" });
+		const rootDir = "/home/operator/.cline/vibe/work/task-1/unified/5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const firstJournal = `${rootDir}/journal/0000000000000001.jsonl`;
+		const secondJournal = `${rootDir}/journal/0000000000000002.jsonl`;
+		const plan = await buildTaskDiagnosticsExportV3(
+			baseInput({
+				sessionSource: "terminal",
+				sessionSummary: summary,
+				vibeSession: {
+					sessionId: "5df4e408-b38c-4449-839a-eee13d3afe4b",
+					layout: "unified",
+					rootDir,
+					generationDir: `${rootDir}/generations/0000000000000000`,
+					journalFiles: [firstJournal, secondJournal],
+				},
+			}),
+		);
+		expect(plan.sessions[0]?.transcript).toEqual({ status: "complete", reason: null });
+		expect(plan.sessions[0]?.nativeTranscript).toEqual({
+			format: "vibe-unified",
+			fileName: "0000000000000001.jsonl",
+			filePath: firstJournal,
+			additionalFiles: [secondJournal],
+		});
+		expect(plan.completeness).toEqual({ status: "complete", reasons: [], warnings: [] });
+	});
+
+	it("reports a Vibe unified session without journal files as unavailable, never a directory path", async () => {
+		const summary = createSummary({ agentId: "vibe" });
+		const rootDir = "/home/operator/.cline/vibe/work/task-1/unified/5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const plan = await buildTaskDiagnosticsExportV3(
+			baseInput({
+				sessionSource: "terminal",
+				sessionSummary: summary,
+				vibeSession: {
+					sessionId: "5df4e408-b38c-4449-839a-eee13d3afe4b",
+					layout: "unified",
+					rootDir,
+					generationDir: `${rootDir}/generations/0000000000000000`,
+					journalFiles: [],
+				},
+			}),
+		);
+		expect(plan.sessions[0]?.transcript).toEqual({
+			status: "unavailable",
+			reason: "Vibe session has no journal or messages file to export",
+		});
+		expect(plan.sessions[0]?.nativeTranscript).toBeUndefined();
+		expect(plan.completeness.status).toBe("unavailable");
+	});
+
+	it("reports a Vibe legacy session without messages.jsonl as unavailable", async () => {
+		const summary = createSummary({ agentId: "vibe" });
+		const plan = await buildTaskDiagnosticsExportV3(
+			baseInput({
+				sessionSource: "terminal",
+				sessionSummary: summary,
+				vibeSession: {
+					sessionId: "5df4e408-b38c-4449-839a-eee13d3afe4b",
+					layout: "legacy",
+					rootDir: "/home/operator/.cline/vibe/work/task-1/session_abc123",
+				},
+			}),
+		);
+		expect(plan.sessions[0]?.transcript).toEqual({
+			status: "unavailable",
+			reason: "Vibe session has no journal or messages file to export",
+		});
+		expect(plan.sessions[0]?.nativeTranscript).toBeUndefined();
+		expect(plan.completeness.status).toBe("unavailable");
+	});
+
+	it("exports a Vibe legacy session with its messages.jsonl", async () => {
+		const summary = createSummary({ agentId: "vibe" });
+		const messagesFile = "/home/operator/.cline/vibe/work/task-1/session_abc123/messages.jsonl";
+		const plan = await buildTaskDiagnosticsExportV3(
+			baseInput({
+				sessionSource: "terminal",
+				sessionSummary: summary,
+				vibeSession: {
+					sessionId: "5df4e408-b38c-4449-839a-eee13d3afe4b",
+					layout: "legacy",
+					rootDir: "/home/operator/.cline/vibe/work/task-1/session_abc123",
+					messagesFile,
+				},
+			}),
+		);
+		expect(plan.sessions[0]?.transcript).toEqual({ status: "complete", reason: null });
+		expect(plan.sessions[0]?.nativeTranscript).toEqual({
+			format: "vibe-legacy",
+			fileName: "messages.jsonl",
+			filePath: messagesFile,
+		});
+		expect(plan.completeness.status).toBe("complete");
+	});
+
 	it("carries snapshot-class read failures as explicit completeness gaps (Decision 5)", async () => {
 		const plan = await buildTaskDiagnosticsExportV3(
 			baseInput({

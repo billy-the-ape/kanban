@@ -15,6 +15,8 @@ import { derivePiSessionId, getPiTaskSessionDir, readPiSessionRecord } from "../
 import { applyTranscriptBounds, isTranscriptEntryVisible } from "./entry-bounds";
 import { parseOpenCodeExport } from "./opencode-transcript";
 import { readPiTranscript } from "./pi-transcript";
+import { resolveVibeTaskSession } from "./vibe-session-resolver";
+import { readVibeTranscript } from "./vibe-transcript";
 
 /**
  * AA-ACTIVITY: the one place that decides what a task's Activity page is.
@@ -290,6 +292,67 @@ async function readOpenCodeSource(input: {
 	};
 }
 
+async function readVibeSource(input: {
+	workspaceId: string;
+	taskId: string;
+	externalSessionId: string | null;
+	deps: TaskTranscriptDeps;
+}): Promise<TaskTranscriptSource> {
+	const sessionId = input.externalSessionId?.trim() ?? "";
+	if (sessionId.length === 0) {
+		return {
+			agentId: "vibe",
+			sessionId: null,
+			entries: [],
+			droppedRecords: false,
+			unsupported: "session",
+			message: `This task has not reported its Vibe session id to Kanban, so its history is only in the terminal. ${TERMINAL_HINT}`,
+		};
+	}
+
+	const scope = { workspaceId: input.workspaceId, taskId: input.taskId };
+	const resolved = await resolveVibeTaskSession(scope, sessionId).catch(() => null);
+	if (!resolved || !resolved.ok || !resolved.session) {
+		return {
+			agentId: "vibe",
+			sessionId: sessionId || null,
+			entries: [],
+			droppedRecords: false,
+			unsupported: "session",
+			message: `Kanban could not resolve this task's Vibe session (${resolved?.reason ?? "unknown error"}). ${TERMINAL_HINT}`,
+		};
+	}
+
+	const page = await readVibeTranscript(resolved.session).catch(() => null);
+	if (!page) {
+		return {
+			agentId: "vibe",
+			sessionId: resolved.session.sessionId,
+			entries: [],
+			droppedRecords: false,
+			unsupported: "history",
+			message: `Kanban could not read this task's Vibe history. ${TERMINAL_HINT}`,
+		};
+	}
+
+	return {
+		agentId: "vibe",
+		sessionId: page.sessionId ?? resolved.session.sessionId,
+		entries: page.entries,
+		// Only records outside the readable window count as dropped. An
+		// unparseable line (e.g. a live journal's partially written final
+		// line) is a warning, not evidence of older activity.
+		droppedRecords: page.droppedRecords,
+		unsupported: page.entries.length === 0 ? "session" : null,
+		message:
+			page.entries.length === 0
+				? `This task's Vibe session has no readable activity yet. ${TERMINAL_HINT}`
+				: page.warnings.length > 0
+					? `Some Vibe records could not be read: ${page.warnings.join("; ")}`
+					: null,
+	};
+}
+
 export interface ReadTaskTranscriptPageInput extends RuntimeTaskTranscriptRequest {
 	workspaceId: string;
 	taskId: string;
@@ -331,7 +394,14 @@ export async function readTaskTranscriptPage(
 	const source =
 		input.agentId === "pi"
 			? await readPiSource({ workspaceId: input.workspaceId, taskId: input.taskId, deps })
-			: await readOpenCodeSource({ taskId: input.taskId, externalSessionId: input.externalSessionId, deps });
+			: input.agentId === "vibe"
+				? await readVibeSource({
+						workspaceId: input.workspaceId,
+						taskId: input.taskId,
+						externalSessionId: input.externalSessionId,
+						deps,
+					})
+				: await readOpenCodeSource({ taskId: input.taskId, externalSessionId: input.externalSessionId, deps });
 	if (source.unsupported !== null) {
 		return {
 			agentId: source.agentId,
@@ -364,6 +434,10 @@ export async function readTaskTranscriptPage(
 		hasNewer: page.hasNewer,
 		cursorUnresolved: page.cursorUnresolved,
 		unsupported: null,
-		message: source.droppedRecords ? `Older activity than this is not read into a page. ${TERMINAL_HINT}` : null,
+		// On the supported path the source's message carries read warnings
+		// (e.g. unparseable Vibe records); the panel shows it below the entries.
+		message: source.droppedRecords
+			? `Older activity than this is not read into a page. ${TERMINAL_HINT}`
+			: source.message,
 	};
 }

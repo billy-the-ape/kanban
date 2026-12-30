@@ -12,7 +12,7 @@ import type { RuntimeAgentId } from "./api-contract";
  */
 
 /** Agents whose persisted conversation Kanban reads (see `src/transcript/`). */
-export const TRANSCRIPT_AGENT_IDS: readonly RuntimeAgentId[] = ["pi", "opencode"];
+export const TRANSCRIPT_AGENT_IDS: readonly RuntimeAgentId[] = ["pi", "opencode", "vibe"];
 
 export function isTaskTranscriptAgent(agentId: RuntimeAgentId | null | undefined): boolean {
 	return agentId !== null && agentId !== undefined && TRANSCRIPT_AGENT_IDS.includes(agentId);
@@ -22,6 +22,7 @@ export function isTaskTranscriptAgent(agentId: RuntimeAgentId | null | undefined
 const TRANSCRIPT_AGENT_LABELS: Partial<Record<RuntimeAgentId, string>> = {
 	pi: "Pi",
 	opencode: "OpenCode",
+	vibe: "Vibe",
 };
 
 export function getTaskTranscriptAgentLabel(agentId: RuntimeAgentId | null | undefined): string {
