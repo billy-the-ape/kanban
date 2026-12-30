@@ -49,7 +49,9 @@ export const RUNTIME_AGENT_CATALOG: RuntimeAgentCatalogEntry[] = [
 		id: "vibe",
 		label: "Mistral Vibe",
 		binary: "vibe",
-		baseArgs: [],
+		// Trust only the task worktree for this invocation; do not persist a
+		// global folder-trust decision.
+		baseArgs: ["--trust"],
 		// Vibe 3.2.9 exposes the approval policy explicitly. Kanban asks for
 		// auto-approve only when the operator enabled its autonomous switch.
 		autonomousArgs: ["--approval-policy", "auto-approve"],

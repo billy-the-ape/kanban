@@ -136,8 +136,8 @@ describe("buildRuntimeConfigResponse", () => {
 		expect(pi?.capabilities.approvalMode).toBe("none");
 
 		const vibe = response.agents.find((agent) => agent.id === "vibe");
-		expect(vibe?.defaultArgs).toEqual([]);
-		expect(vibe?.command).toBe("vibe");
+		expect(vibe?.defaultArgs).toEqual(["--trust"]);
+		expect(vibe?.command).toBe("vibe --trust");
 		expect(vibe?.capabilities.explicitSessionResume).toBe(true);
 		expect(vibe?.capabilities.planMode).toBe("none");
 		expect(vibe?.capabilities.images).toBe(false);

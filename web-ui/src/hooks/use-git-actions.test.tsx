@@ -318,6 +318,45 @@ describe("useGitActions", () => {
 		expect(showAppToastMock).not.toHaveBeenCalled();
 	});
 
+	it.each(["commit", "pr"] as const)("routes auto %s prompts to a Mistral Vibe terminal", async (action) => {
+		const sendTaskSessionInput = vi.fn(async () => ({ ok: true }));
+		const sendTaskChatMessage = vi.fn(async () => ({ ok: true }));
+		let snapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					taskAgentId="vibe"
+					selectedAgentId="cline"
+					sendTaskSessionInput={sendTaskSessionInput}
+					sendTaskChatMessage={sendTaskChatMessage}
+					onSnapshot={(next) => {
+						snapshot = next;
+					}}
+				/>,
+			);
+			await Promise.resolve();
+		});
+		if (snapshot === null) {
+			throw new Error("Expected a hook snapshot.");
+		}
+
+		let triggered: boolean | undefined;
+		await act(async () => {
+			triggered = await snapshot?.runAutoReviewGitAction("task-1", action);
+			await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+		});
+
+		expect(triggered).toBe(true);
+		expect(sendTaskChatMessage).not.toHaveBeenCalled();
+		expect(sendTaskSessionInput).toHaveBeenCalledWith("task-1", action, {
+			appendNewline: false,
+			mode: "paste",
+		});
+		expect(sendTaskSessionInput).toHaveBeenCalledWith("task-1", "\r", { appendNewline: false });
+		expect(showAppToastMock).not.toHaveBeenCalled();
+	});
+
 	it("prefers the persisted task agent over both card and workspace selections", async () => {
 		const sendTaskSessionInput = vi.fn(async () => ({ ok: true }));
 		const sendTaskChatMessage = vi.fn(async () => ({ ok: true }));
