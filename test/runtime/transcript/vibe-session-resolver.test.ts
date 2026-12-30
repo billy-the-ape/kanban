@@ -199,4 +199,87 @@ describe("resolveVibeTaskSession", () => {
 		expect(result.session?.generationDir).toBe(generationDir);
 		expect(result.session?.journalFiles).toEqual([join(journalDir, "0000000000000001.jsonl")]);
 	});
+
+	it("lists journal segments in numeric order regardless of the manifest", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+		const generationDir = join(unifiedDir, "generations", "0000000000000000");
+		const journalDir = join(unifiedDir, "journal");
+
+		await mkdir(generationDir, { recursive: true });
+		await mkdir(journalDir, { recursive: true });
+		await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "0000000000000000" }));
+		for (const name of ["10.jsonl", "9.jsonl", "2.jsonl"]) {
+			await writeFile(join(journalDir, name), "");
+		}
+		// The manifest names a later segment; it must not skew the order.
+		await writeFile(
+			join(generationDir, "manifest.json"),
+			JSON.stringify({ recovery_journal_segment: { path: "journal/10.jsonl", first_sequence: 10 } }),
+		);
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.journalFiles).toEqual([
+			join(journalDir, "2.jsonl"),
+			join(journalDir, "9.jsonl"),
+			join(journalDir, "10.jsonl"),
+		]);
+	});
+
+	it("picks the highest-numbered generation numerically when CURRENT is absent", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+
+		await mkdir(join(unifiedDir, "generations", "9"), { recursive: true });
+		await mkdir(join(unifiedDir, "generations", "10"), { recursive: true });
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.generationDir).toBe(join(unifiedDir, "generations", "10"));
+	});
+
+	it("rejects a legacy messages.jsonl that symlinks outside the session folder", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const legacyDir = join(sessionDir, "session_abc123");
+
+		await mkdir(legacyDir, { recursive: true });
+		await writeFile(join(legacyDir, "meta.json"), JSON.stringify({ session_id: sessionId }));
+		const outsideFile = join(tempHome, "outside.jsonl");
+		await writeFile(outsideFile, "");
+		await symlink(outsideFile, join(legacyDir, "messages.jsonl"));
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(false);
+		expect(result.reason).toContain("was not found");
+	});
+
+	it("does not scan a journal directory that symlinks outside the session", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+		const generationDir = join(unifiedDir, "generations", "0000000000000000");
+
+		await mkdir(generationDir, { recursive: true });
+		await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "0000000000000000" }));
+		const outsideDir = join(tempHome, "outside-journal");
+		await mkdir(outsideDir, { recursive: true });
+		await writeFile(join(outsideDir, "1.jsonl"), "");
+		await symlink(outsideDir, join(unifiedDir, "journal"));
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.journalFiles).toEqual([]);
+	});
 });

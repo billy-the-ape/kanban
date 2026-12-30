@@ -105,29 +105,48 @@ async function pathExists(path: string): Promise<boolean> {
 	}
 }
 
+/** True when `path` realpaths to a location inside `rootDir`'s realpath. */
+async function realpathInside(rootDir: string, path: string): Promise<boolean> {
+	const [realRoot, realPath] = await Promise.all([realpath(rootDir), realpath(path)]);
+	const rel = relative(realRoot, realPath);
+	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 /**
  * True when `path` is an existing `.jsonl` file whose realpath stays inside
- * `rootDir`. Paths supplied by agent-writable JSON (manifest segments) are
- * never trusted without this containment check; realpath also blocks escapes
- * through symlinks inside the journal directory.
+ * `rootDir`. Session files are agent-writable, so they are never trusted
+ * without this containment check; realpath also blocks escapes through
+ * symlinks.
  */
 async function pathIsJsonlFileInside(rootDir: string, path: string): Promise<boolean> {
 	if (!path.endsWith(".jsonl")) {
 		return false;
 	}
 	try {
-		const [realRoot, realFile] = await Promise.all([realpath(rootDir), realpath(path)]);
-		const rel = relative(realRoot, realFile);
-		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+		if (!(await realpathInside(rootDir, path))) {
 			return false;
 		}
-		return (await stat(realFile)).isFile();
+		return (await stat(path)).isFile();
 	} catch (error) {
 		if (isMissingError(error)) {
 			return false;
 		}
 		throw new Error(`Could not inspect Vibe session file ${path}: ${errorMessage(error)}`);
 	}
+}
+
+/**
+ * Numeric-aware ordering for segment names: digit strings of any length
+ * compare by value (via BigInt, so padded and unpadded ids both order
+ * correctly); anything else compares lexicographically.
+ */
+function compareSegmentNames(a: string, b: string): number {
+	if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+		const bigA = BigInt(a);
+		const bigB = BigInt(b);
+		return bigA < bigB ? -1 : bigA > bigB ? 1 : 0;
+	}
+	return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -172,7 +191,7 @@ async function resolveUnifiedSession(rootDir: string, sessionId: string): Promis
 				const dirs = entries
 					.filter((e) => e.isDirectory() && /^\d+$/.test(e.name))
 					.map((e) => e.name)
-					.sort();
+					.sort(compareSegmentNames);
 				if (dirs.length > 0) {
 					generationDir = join(generationsRoot, dirs[dirs.length - 1]);
 				}
@@ -186,43 +205,24 @@ async function resolveUnifiedSession(rootDir: string, sessionId: string): Promis
 		return null;
 	}
 
-	// Read the manifest to find journal segments.
-	const manifestPath = join(generationDir, "manifest.json");
-	if (await pathIsFile(manifestPath)) {
-		const manifest = await readJsonFile(manifestPath);
-		if (manifest) {
-			const recoveryJournal = manifest.recovery_journal_segment as
-				| { path?: string; first_sequence?: number }
-				| undefined;
-			if (recoveryJournal && typeof recoveryJournal.path === "string") {
-				// The journal path is relative to the session root (unified/<uuid>/).
-				// The manifest is agent-writable, so the path is honored only when
-				// it resolves to a .jsonl file inside the session's journal/
-				// directory; anything else is dropped.
-				const journalPath = join(unifiedRoot, recoveryJournal.path);
-				if (await pathIsJsonlFileInside(join(unifiedRoot, "journal"), journalPath)) {
-					journalFiles = [journalPath];
-				}
-			}
-		}
-	}
-
-	// Also scan journal/ for any additional segments.
+	// Journal segments are append-only files named by sequence. List them in
+	// numeric order so the transcript stays chronological, and only when
+	// journal/ itself realpaths inside the session root: a symlinked journal/
+	// would otherwise list another directory's files. The agent-writable
+	// manifest is not consulted, so its segment order cannot skew the list.
 	const journalRoot = join(unifiedRoot, "journal");
 	if (await pathExists(journalRoot)) {
 		try {
-			const entries = await readdir(journalRoot, { withFileTypes: true });
-			const journals = entries
-				.filter((e) => e.isFile() && e.name.endsWith(".jsonl"))
-				.map((e) => join(journalRoot, e.name))
-				.sort();
-			for (const j of journals) {
-				if (!journalFiles.includes(j)) {
-					journalFiles.push(j);
-				}
+			if (await realpathInside(unifiedRoot, journalRoot)) {
+				const entries = await readdir(journalRoot, { withFileTypes: true });
+				const journals = entries
+					.filter((e) => e.isFile() && e.name.endsWith(".jsonl"))
+					.map((e) => e.name)
+					.sort((a, b) => compareSegmentNames(a.slice(0, -".jsonl".length), b.slice(0, -".jsonl".length)));
+				journalFiles = journals.map((name) => join(journalRoot, name));
 			}
 		} catch {
-			// Unreadable journal dir — the manifest segment may still work.
+			// Unreadable journal dir — no segments are readable.
 		}
 	}
 
@@ -266,7 +266,10 @@ async function resolveLegacySession(rootDir: string, sessionId: string): Promise
 		const storedId = meta.session_id;
 		if (typeof storedId === "string" && normalizeVibeSessionId(storedId) === sessionId) {
 			const messagesPath = join(folder, "messages.jsonl");
-			if (await pathIsFile(messagesPath)) {
+			// messages.jsonl is agent-writable: honor it only when it
+			// realpaths to a file inside the session folder, so a symlink to
+			// a host file is neither parsed nor exported.
+			if (await pathIsJsonlFileInside(folder, messagesPath)) {
 				return {
 					sessionId,
 					layout: "legacy",

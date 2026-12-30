@@ -339,7 +339,10 @@ async function readVibeSource(input: {
 		agentId: "vibe",
 		sessionId: page.sessionId ?? resolved.session.sessionId,
 		entries: page.entries,
-		droppedRecords: page.droppedRecords || page.omittedRecords > 0,
+		// Only records outside the readable window count as dropped. An
+		// unparseable line (e.g. a live journal's partially written final
+		// line) is a warning, not evidence of older activity.
+		droppedRecords: page.droppedRecords,
 		unsupported: page.entries.length === 0 ? "session" : null,
 		message:
 			page.entries.length === 0
@@ -431,6 +434,10 @@ export async function readTaskTranscriptPage(
 		hasNewer: page.hasNewer,
 		cursorUnresolved: page.cursorUnresolved,
 		unsupported: null,
-		message: source.droppedRecords ? `Older activity than this is not read into a page. ${TERMINAL_HINT}` : null,
+		// On the supported path the source's message carries read warnings
+		// (e.g. unparseable Vibe records); the panel shows it below the entries.
+		message: source.droppedRecords
+			? `Older activity than this is not read into a page. ${TERMINAL_HINT}`
+			: source.message,
 	};
 }
