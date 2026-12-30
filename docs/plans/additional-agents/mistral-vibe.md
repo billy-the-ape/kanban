@@ -18,6 +18,10 @@ The tagged 3.2.9 source and README establish:
 - `--approval-policy ask|accept-edits|smart-approve|auto-approve` and
   `--auto-approve`/`--yolo` are approval controls, subject to Vibe's own policy
   restrictions;
+- `--trust` trusts the working directory for one invocation without persisting
+  a folder-trust decision;
+- `--add-dir` adds a trusted project root, allowing a task-scoped `.vibe/hooks.toml`
+  overlay without editing the worktree or the user's Vibe configuration;
 - session logging accepts `VIBE_SESSION_LOGGING__ENABLED`,
   `VIBE_SESSION_LOGGING__SAVE_DIR` and
   `VIBE_SESSION_LOGGING__SESSION_PREFIX`. Unified records live below
@@ -32,21 +36,30 @@ The adapter probes `vibe --version` without a shell. Releases older than the
 3.2.9 contract are refused with upgrade guidance; an unreadable version remains
 launchable so an unexpected version line does not hide the actual CLI error.
 The adapter creates a task-scoped durable save directory under Kanban's runtime
-home and sets the session logging environment values only for that process. A
-fresh launch mints a UUID and records it as `externalSessionId`; trash restore
-requires that UUID and proves a saved record before passing `--resume UUID`.
-It never falls back to `--continue` or an interactive session picker. Vibe's
-own providers, model, authentication and hook configuration are preserved.
+home and sets the session logging environment values only for that process. Every
+launch includes `--trust`, so a new task worktree does not repeatedly ask for
+folder trust. A fresh launch mints a UUID and records it as `externalSessionId`;
+trash restore requires that UUID and proves a saved record before passing
+`--resume UUID`. It never falls back to `--continue` or an interactive session
+picker. Vibe's own providers, model, authentication and hook configuration are
+preserved.
 
-The initial implementation intentionally has **no task-scoped Vibe hook bridge**.
-Therefore `completionSignal` is `exit-only` and `automatedDelivery` is false. A
-clean TUI exit becomes `idle`, and a nonzero exit becomes `failed`; neither is
-presented as review-ready. Plan mode and image attachments are refused because
-the interactive launch has no verified equivalents. Transcript parsing,
+For each launch attempt, Kanban generates an attempt-scoped `.vibe/hooks.toml`
+and passes its directory with `--add-dir`. The hooks report main-agent turn start
+and Vibe's `turn_completed` notification through the existing `hooks notify`
+boundary. This lets the
+existing review scheduler deliver auto-commit and auto-PR prompts after a turn,
+using the same paste-then-submit terminal path as other terminal agents. The
+overlay does not modify the task checkout or the user's Vibe configuration.
+
+The lifecycle capability remains deliberately conservative: `completionSignal`
+is `exit-only` and `automatedDelivery` is false. A clean TUI exit becomes `idle`,
+and a nonzero exit becomes `failed`; neither is presented as review-ready by
+process exit alone. Plan mode and image attachments are refused because the
+interactive launch has no verified equivalents. Transcript parsing,
 PR-comment servability and Pi's detached-session restore lane are not claimed for
 Vibe. The queue also refuses restart reconciliation for Vibe rather than
-replaying the original prompt after a lost process, because Vibe does not provide
-a verified end-of-turn signal.
+replaying the original prompt after a lost process.
 
 ## Verification and rollout
 

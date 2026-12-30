@@ -1,10 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
+import {
+	KANBAN_HOOK_ATTEMPT_ID_ENV,
+	KANBAN_HOOK_TASK_ID_ENV,
+	KANBAN_HOOK_WORKSPACE_ID_ENV,
+} from "../../../src/terminal/hook-runtime-context";
+import { getVibeHookConfigPath } from "../../../src/terminal/vibe-hook-config";
 import { prepareVibeLaunch } from "../../../src/terminal/vibe-session-adapter";
 import {
 	getVibeTaskSessionDir,
@@ -25,6 +31,9 @@ const ENV_KEYS = [
 	VIBE_SESSION_LOGGING_ENABLED_ENV,
 	VIBE_SESSION_LOGGING_SAVE_DIR_ENV,
 	VIBE_SESSION_LOGGING_PREFIX_ENV,
+	KANBAN_HOOK_TASK_ID_ENV,
+	KANBAN_HOOK_WORKSPACE_ID_ENV,
+	KANBAN_HOOK_ATTEMPT_ID_ENV,
 ] as const;
 let originalEnv = new Map<string, string | undefined>();
 let tempHome: string | null = null;
@@ -88,9 +97,22 @@ describe("Mistral Vibe launch adapter", () => {
 
 		expect(isValidVibeSessionId(launch.externalSessionId ?? "")).toBe(true);
 		const sessionId = launch.externalSessionId ?? "";
+		expect(launch.args).toContain("--trust");
 		expect(launch.args).toContain("--session-id");
 		expect(launch.args[launch.args.indexOf("--session-id") + 1]).toBe(sessionId);
 		expect(launch.args).not.toContain("--resume");
+		const addDirIndex = launch.args.indexOf("--add-dir");
+		expect(addDirIndex).toBeGreaterThanOrEqual(0);
+		const hookConfig = readFileSync(getVibeHookConfigPath(launch.args[addDirIndex + 1] ?? ""), "utf8");
+		expect(hookConfig).toContain('type = "pre_agent"');
+		expect(hookConfig).toContain('type = "notification"');
+		expect(hookConfig).toContain('match = "turn_completed"');
+		expect(hookConfig).toContain("to_in_progress");
+		expect(hookConfig).toContain("to_review");
+		expect(hookConfig).toContain(sessionId);
+		expect(launch.env[KANBAN_HOOK_TASK_ID_ENV]).toBe("task-1");
+		expect(launch.env[KANBAN_HOOK_WORKSPACE_ID_ENV]).toBe("workspace-1");
+		expect(launch.env[KANBAN_HOOK_ATTEMPT_ID_ENV]).toBeUndefined();
 		expect(launch.args.at(-2)).toBe("--");
 		expect(launch.args.at(-1)).toBe(prompt);
 		expect(launch.env[VIBE_SESSION_LOGGING_ENABLED_ENV]).toBe("true");
@@ -132,7 +154,11 @@ describe("Mistral Vibe launch adapter", () => {
 		const explicit = await prepareVibeLaunch(
 			input({ autonomousModeEnabled: true, args: ["--approval-policy", "ask"] }),
 		);
-		expect(explicit.args).toEqual(["--approval-policy", "ask", "--session-id", explicit.externalSessionId]);
+		expect(explicit.args).toContain("--trust");
+		expect(explicit.args).toContain("--approval-policy");
+		expect(explicit.args[explicit.args.indexOf("--approval-policy") + 1]).toBe("ask");
+		expect(explicit.args).not.toContain("auto-approve");
+		expect(explicit.args).toContain("--session-id");
 	});
 
 	it("refuses plan mode, attachments and caller-selected latest-session flags", async () => {

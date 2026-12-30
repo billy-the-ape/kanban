@@ -120,8 +120,10 @@ const RUNTIME_AGENT_CAPABILITIES: Record<RuntimeAgentId, RuntimeAgentCapabilitie
 		planMode: "none",
 		// `--approval-policy auto-approve` is a real CLI option in 3.2.9.
 		approvalMode: "cli-flag",
-		// No task-scoped Vibe hook bridge is installed by this adapter. Process
-		// exit is only an exit observation, not a verified turn completion.
+		// The adapter's pre_agent and turn_completed notification hooks let normal
+		// turns re-arm review prompts, but process exit and failed/approval-blocked
+		// turns are not a reliable completion signal. Restart reconciliation and
+		// delivery stay off.
 		completionSignal: "exit-only",
 		automatedDelivery: false,
 	},

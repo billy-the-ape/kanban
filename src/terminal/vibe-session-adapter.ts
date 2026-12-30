@@ -1,13 +1,22 @@
 // Mistral Vibe terminal launch adapter.
 //
 // This is deliberately a terminal-only integration for Vibe 3.2.9: it pins a
-// durable UUID session, preserves Vibe's own provider/configuration, and does
-// not claim a hook-based completion or automated delivery signal. Vibe has no
-// read-only plan switch, and Kanban's interactive launch has no attachment
-// argument, so those requests are refused rather than silently changed.
+// durable UUID session, preserves Vibe's own provider/configuration, and adds a
+// narrow main-agent turn hook for review prompts without claiming reliable
+// completion or automated delivery. Vibe has no read-only plan switch, and
+// Kanban's interactive launch has no attachment argument, so those requests are
+// refused rather than silently changed.
 import { formatUnsupportedAgentLaunchError, getUnsupportedAgentLaunchOperations } from "../core/agent-capabilities";
-import { hasCliOption, withPrompt } from "./agent-launch-helpers";
+import {
+	createScopedHookResources,
+	ensureTextFile,
+	hasCliOption,
+	resolveHookContext,
+	withPrompt,
+} from "./agent-launch-helpers";
 import type { AgentAdapterLaunchInput, AgentSessionAdapter, PreparedAgentLaunch } from "./agent-session-adapters";
+import { createHookRuntimeEnv } from "./hook-runtime-context";
+import { buildVibeHookConfigContent, getVibeHookConfigPath } from "./vibe-hook-config";
 import {
 	createVibeSessionId,
 	describeVibeCompatibility,
@@ -92,6 +101,11 @@ export async function prepareVibeLaunch(input: AgentAdapterLaunchInput): Promise
 	}
 
 	const args = [...input.args];
+	if (!hasCliOption(args, "--trust")) {
+		// Trust only this invocation. Unlike a persisted trust decision, this
+		// works for every fresh task worktree without writing Vibe's trust store.
+		args.push("--trust");
+	}
 	if (input.resumeFromTrash) {
 		args.push("--resume", sessionId);
 	} else {
@@ -101,6 +115,15 @@ export async function prepareVibeLaunch(input: AgentAdapterLaunchInput): Promise
 		// This names the policy directly instead of relying on a legacy alias.
 		// Vibe still applies its own admin/agent permission restrictions.
 		args.push("--approval-policy", "auto-approve");
+	}
+
+	const hooks = resolveHookContext(input);
+	const resources = hooks ? createScopedHookResources("vibe", hooks) : null;
+	if (resources) {
+		await ensureTextFile(getVibeHookConfigPath(resources.directory), buildVibeHookConfigContent({ sessionId }));
+		// Vibe discovers project hooks from trusted roots. The generated root is
+		// attempt-scoped, so stale launches cannot overwrite one another's hooks.
+		args.push("--add-dir", resources.directory);
 	}
 
 	// `--` keeps a prompt beginning with a dash positional rather than letting
@@ -113,6 +136,7 @@ export async function prepareVibeLaunch(input: AgentAdapterLaunchInput): Promise
 		...withPromptLaunch,
 		env: {
 			...withPromptLaunch.env,
+			...(hooks ? createHookRuntimeEnv(hooks) : {}),
 			// Environment-layer values are additive: they select durable session
 			// storage without replacing VIBE_HOME, providers, auth or hooks.toml.
 			[VIBE_SESSION_LOGGING_ENABLED_ENV]: "true",
@@ -123,6 +147,7 @@ export async function prepareVibeLaunch(input: AgentAdapterLaunchInput): Promise
 			[VIBE_CWD_ENV]: input.cwd,
 		},
 		externalSessionId: sessionId,
+		...(resources ? { cleanup: resources.cleanup } : {}),
 	};
 }
 
