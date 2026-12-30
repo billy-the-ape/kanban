@@ -867,6 +867,92 @@ describe.sequential("workspace-state integration", () => {
 		});
 	});
 
+	it("accepts sessions with custom fork agent IDs pi and vibe", async () => {
+		await withTemporaryHome(async () => {
+			const { path: sandboxRoot, cleanup } = createTempDir("kanban-custom-agents-");
+			try {
+				const workspacePath = join(sandboxRoot, "project-custom-agents");
+				mkdirSync(workspacePath, { recursive: true });
+				initGitRepository(workspacePath);
+
+				const context = await loadWorkspaceContext(workspacePath);
+				mkdirSync(context.statePath, { recursive: true });
+				writeFileSync(
+					join(context.statePath, "board.json"),
+					JSON.stringify(createBoard("Valid board"), null, 2),
+					"utf8",
+				);
+				writeFileSync(
+					join(context.statePath, "sessions.json"),
+					JSON.stringify(
+						{
+							"task-1": {
+								...createSessionSummary("task-1"),
+								agentId: "pi",
+							},
+							"task-2": {
+								...createSessionSummary("task-2"),
+								agentId: "vibe",
+							},
+							"task-3": {
+								...createSessionSummary("task-3"),
+								agentId: null,
+							},
+						},
+						null,
+						2,
+					),
+					"utf8",
+				);
+
+				const state = await loadWorkspaceState(workspacePath);
+				expect(state.sessions["task-1"]?.agentId).toBe("pi");
+				expect(state.sessions["task-2"]?.agentId).toBe("vibe");
+				expect(state.sessions["task-3"]?.agentId).toBeNull();
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	it("rejects sessions with unknown agent IDs", async () => {
+		await withTemporaryHome(async () => {
+			const { path: sandboxRoot, cleanup } = createTempDir("kanban-unknown-agent-");
+			try {
+				const workspacePath = join(sandboxRoot, "project-unknown-agent");
+				mkdirSync(workspacePath, { recursive: true });
+				initGitRepository(workspacePath);
+
+				const context = await loadWorkspaceContext(workspacePath);
+				mkdirSync(context.statePath, { recursive: true });
+				writeFileSync(
+					join(context.statePath, "board.json"),
+					JSON.stringify(createBoard("Valid board"), null, 2),
+					"utf8",
+				);
+				writeFileSync(
+					join(context.statePath, "sessions.json"),
+					JSON.stringify(
+						{
+							"task-1": {
+								...createSessionSummary("task-1"),
+								agentId: "unknown-agent",
+							},
+						},
+						null,
+						2,
+					),
+					"utf8",
+				);
+
+				await expect(loadWorkspaceState(workspacePath)).rejects.toThrow("sessions.json");
+				await expect(loadWorkspaceState(workspacePath)).rejects.toThrow("agentId");
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
 	it("fails loudly when persisted workspace index data is malformed", async () => {
 		await withTemporaryHome(async () => {
 			mkdirSync(getWorkspacesRootPath(), { recursive: true });

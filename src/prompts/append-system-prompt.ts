@@ -34,6 +34,8 @@ const APPEND_PROMPT_AGENT_IDS: readonly RuntimeAgentId[] = [
 	"opencode",
 	// AA-P1
 	"pi",
+	// Mistral Vibe's `vibe` CLI (mistral-vibe package).
+	"vibe",
 ];
 
 function isRuntimeAgentId(value: string): value is RuntimeAgentId {

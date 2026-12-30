@@ -73,7 +73,7 @@ export function resolvePreviewCheckAgents(env: NodeJS.ProcessEnv = process.env):
 	if (!raw || !raw.trim()) {
 		return [];
 	}
-	const valid: RuntimeAgentId[] = ["claude", "codex", "cline", "opencode", "droid", "kiro", "gemini", "pi"];
+	const valid: RuntimeAgentId[] = ["claude", "codex", "cline", "opencode", "droid", "kiro", "gemini", "pi", "vibe"];
 	const agents: RuntimeAgentId[] = [];
 	for (const part of raw.split(",")) {
 		const candidate = part.trim();
