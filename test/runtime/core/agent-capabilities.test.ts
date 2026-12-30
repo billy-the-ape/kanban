@@ -34,11 +34,11 @@ describe("agent capabilities (AA-S1)", () => {
 	it("only claims an exact session resume when the launch itself names the session", () => {
 		for (const agentId of CATALOG_AGENT_IDS) {
 			// Cline is started with a session id, AA-O1a's OpenCode launch names the
-			// session its own bridge reported (`--session <id>`), and AA-P1's Pi
-			// launch names the session Kanban created (`--session-dir` plus
-			// `--session-id`). Every other CLI resumes “the most recent session”,
-			// which is not the session Kanban started for this card.
-			if (agentId === "cline" || agentId === "opencode" || agentId === "pi") {
+			// session its own bridge reported (`--session <id>`), AA-P1's Pi launch
+			// names the session Kanban created, and Vibe names its recorded UUID.
+			// Every other CLI resumes “the most recent session”, which is not the
+			// session Kanban started for this card.
+			if (agentId === "cline" || agentId === "opencode" || agentId === "pi" || agentId === "vibe") {
 				continue;
 			}
 			expect(getRuntimeAgentCapabilities(agentId).explicitSessionResume).toBe(false);
@@ -46,6 +46,7 @@ describe("agent capabilities (AA-S1)", () => {
 		expect(getRuntimeAgentCapabilities("cline").explicitSessionResume).toBe(true);
 		expect(getRuntimeAgentCapabilities("opencode").explicitSessionResume).toBe(true);
 		expect(getRuntimeAgentCapabilities("pi").explicitSessionResume).toBe(true);
+		expect(getRuntimeAgentCapabilities("vibe").explicitSessionResume).toBe(true);
 	});
 
 	it("only presents Cline's provider settings as Kanban-owned model configuration", () => {
@@ -117,6 +118,17 @@ describe("agent capabilities (AA-S1)", () => {
 		const message = formatMissingAgentInstallError(agentId satisfies RuntimeAgentId);
 		expect(message).toContain("droid");
 		expect(message).toContain(RUNTIME_AGENT_CATALOG.find((entry) => entry.id === "droid")?.installUrl ?? "");
+	});
+
+	it("refuses Vibe plan and attachment requests instead of faking them", () => {
+		expect(getRuntimeAgentCapabilities("vibe").planMode).toBe("none");
+		expect(getRuntimeAgentCapabilities("vibe").images).toBe(false);
+		expect(getRuntimeAgentCapabilities("vibe").approvalMode).toBe("cli-flag");
+		expect(getRuntimeAgentCapabilities("vibe").completionSignal).toBe("exit-only");
+		expect(getRuntimeAgentCapabilities("vibe").automatedDelivery).toBe(false);
+		expect(getUnsupportedAgentLaunchOperations("vibe", { startInPlanMode: true })).toEqual(["plan-mode"]);
+		expect(getUnsupportedAgentLaunchOperations("vibe", { imagesRequested: true })).toEqual(["image-attachment"]);
+		expect(getUnsupportedAgentLaunchOperations("vibe", { autonomousModeRequested: true })).toEqual([]);
 	});
 
 	it("refuses Pi's missing switches instead of faking them", () => {

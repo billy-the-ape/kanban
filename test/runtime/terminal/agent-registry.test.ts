@@ -110,6 +110,7 @@ describe("buildRuntimeConfigResponse", () => {
 			"codex",
 			"cline",
 			"opencode",
+			"vibe",
 			"droid",
 			"kiro",
 			"pi",
@@ -133,6 +134,14 @@ describe("buildRuntimeConfigResponse", () => {
 		expect(pi?.modelConfiguration.source).toBe("agent-native");
 		expect(pi?.capabilities.planMode).toBe("none");
 		expect(pi?.capabilities.approvalMode).toBe("none");
+
+		const vibe = response.agents.find((agent) => agent.id === "vibe");
+		expect(vibe?.defaultArgs).toEqual([]);
+		expect(vibe?.command).toBe("vibe");
+		expect(vibe?.capabilities.explicitSessionResume).toBe(true);
+		expect(vibe?.capabilities.planMode).toBe("none");
+		expect(vibe?.capabilities.images).toBe(false);
+		expect(vibe?.capabilities.automatedDelivery).toBe(false);
 	});
 
 	it("omits autonomous flags from curated agent commands when disabled", () => {
@@ -159,6 +168,7 @@ describe("buildRuntimeConfigResponse", () => {
 			"codex",
 			"cline",
 			"opencode",
+			"vibe",
 			"droid",
 			"kiro",
 			"pi",

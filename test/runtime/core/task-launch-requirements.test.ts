@@ -37,7 +37,7 @@ describe("task launch requirements (AA-UNSUPPORTED)", () => {
 	});
 
 	it("reports nothing when the task asks for no option", () => {
-		for (const agentId of ["pi", "cline", "claude", "codex", "opencode", "droid", "kiro"] as const) {
+		for (const agentId of ["pi", "vibe", "cline", "claude", "codex", "opencode", "droid", "kiro"] as const) {
 			expect(getUnsupportedTaskLaunchOperations(agentId, {})).toEqual([]);
 			expect(checkTaskLaunchRequirements(agentId, {}).ok).toBe(true);
 		}
@@ -72,6 +72,9 @@ describe("task launch requirements (AA-UNSUPPORTED)", () => {
 		// Pi has no approval prompt, so there is nothing for the toggle to bypass.
 		expect(agentSupportsAutonomousMode("pi")).toBe(false);
 		expect(agentSupportsAutonomousMode("claude")).toBe(true);
+		expect(agentSupportsPlanMode("vibe")).toBe(false);
+		expect(agentSupportsImages("vibe")).toBe(false);
+		expect(agentSupportsAutonomousMode("vibe")).toBe(true);
 	});
 
 	it("does not disable a setting while no agent is selected", () => {

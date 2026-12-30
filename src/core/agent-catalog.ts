@@ -46,6 +46,16 @@ export const RUNTIME_AGENT_CATALOG: RuntimeAgentCatalogEntry[] = [
 		installUrl: "https://opencode.ai/docs/",
 	},
 	{
+		id: "vibe",
+		label: "Mistral Vibe",
+		binary: "vibe",
+		baseArgs: [],
+		// Vibe 3.2.9 exposes the approval policy explicitly. Kanban asks for
+		// auto-approve only when the operator enabled its autonomous switch.
+		autonomousArgs: ["--approval-policy", "auto-approve"],
+		installUrl: "https://github.com/mistralai/mistral-vibe",
+	},
+	{
 		id: "droid",
 		label: "Factory Droid",
 		binary: "droid",
@@ -93,6 +103,8 @@ export const RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS: readonly RuntimeAgentId[] = [
 	"opencode",
 	// AA-P1: launched with an exact Pi session plus a task-scoped extension.
 	"pi",
+	// Vibe 3.2.9: the adapter names a durable UUID session explicitly.
+	"vibe",
 	// "gemini",
 ];
 

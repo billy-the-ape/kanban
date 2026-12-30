@@ -148,7 +148,16 @@ export type RuntimeSettingsSection = "shortcuts";
 
 // Mirrors `RUNTIME_AGENT_CATALOG` order so the settings tabs match the task-start
 // picker; an agent missing here still appears, just after these.
-const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = ["cline", "claude", "codex", "opencode", "droid", "kiro", "pi"];
+const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = [
+	"cline",
+	"claude",
+	"codex",
+	"opencode",
+	"vibe",
+	"droid",
+	"kiro",
+	"pi",
+];
 
 type SettingsNavId = "general" | "cline" | "git-prompts" | "notifications" | "appearance" | "project" | "preview";
 

@@ -41,6 +41,7 @@ import { stripAnsi } from "./output-utils";
 import { piAdapter } from "./pi-session-adapter";
 import type { SessionTransitionEvent } from "./session-state-machine";
 import { prepareTaskPromptWithImages } from "./task-image-prompt";
+import { vibeAdapter } from "./vibe-session-adapter";
 
 export interface AgentAdapterLaunchInput {
 	taskId: string;
@@ -90,6 +91,8 @@ export interface PreparedAgentLaunch {
 	 * summary instead of being dropped in silence.
 	 */
 	warningMessage?: string;
+	/** Exact external conversation this launch owns, when the adapter can name it. */
+	externalSessionId?: string;
 }
 
 interface HookCommandMetadata {
@@ -997,6 +1000,7 @@ const ADAPTERS: Record<RuntimeAgentId, AgentSessionAdapter> = {
 	droid: droidAdapter,
 	kiro: kiroAdapter,
 	pi: piAdapter,
+	vibe: vibeAdapter,
 	cline: clineAdapter,
 };
 
