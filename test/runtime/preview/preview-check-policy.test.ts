@@ -50,6 +50,7 @@ describe("preview check policy", () => {
 			"pi",
 			"claude",
 		]);
+		expect(resolvePreviewCheckAgents({ [PREVIEW_CHECK_POLICY_ENV.agents]: "vibe, pi" })).toEqual(["vibe", "pi"]);
 	});
 });
 
