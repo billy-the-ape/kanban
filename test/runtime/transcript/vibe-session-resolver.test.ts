@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -114,5 +114,89 @@ describe("resolveVibeTaskSession", () => {
 
 		expect(result.ok).toBe(false);
 		expect(result.reason).toContain("was not found");
+	});
+
+	it("drops a manifest journal path that escapes the session journal directory", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+		const generationDir = join(unifiedDir, "generations", "0000000000000000");
+		const journalDir = join(unifiedDir, "journal");
+
+		await mkdir(generationDir, { recursive: true });
+		await mkdir(journalDir, { recursive: true });
+		await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "0000000000000000" }));
+		// join(unifiedDir, "../../outside.jsonl") resolves to this file: the
+		// manifest is agent-writable, so the path must not be honored.
+		const outsideFile = join(sessionDir, "outside.jsonl");
+		await writeFile(outsideFile, "");
+		await writeFile(
+			join(generationDir, "manifest.json"),
+			JSON.stringify({
+				recovery_journal_segment: { path: "../../outside.jsonl", first_sequence: 1 },
+			}),
+		);
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.journalFiles).toEqual([]);
+	});
+
+	it("drops a manifest journal path that escapes through a symlink", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+		const generationDir = join(unifiedDir, "generations", "0000000000000000");
+		const journalDir = join(unifiedDir, "journal");
+
+		await mkdir(generationDir, { recursive: true });
+		await mkdir(journalDir, { recursive: true });
+		await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "0000000000000000" }));
+		const outsideFile = join(sessionDir, "outside.jsonl");
+		await writeFile(outsideFile, "");
+		await symlink(outsideFile, join(journalDir, "linked.jsonl"));
+		await writeFile(
+			join(generationDir, "manifest.json"),
+			JSON.stringify({
+				recovery_journal_segment: { path: "journal/linked.jsonl", first_sequence: 1 },
+			}),
+		);
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.journalFiles).toEqual([]);
+	});
+
+	it("ignores a non-numeric CURRENT generation and falls back to scanning", async () => {
+		const sessionId = "5df4e408-b38c-4449-839a-eee13d3afe4b";
+		const scope = { workspaceId: "workspace-1", taskId: "task-1" };
+		const sessionDir = getVibeTaskSessionDir(scope);
+		const unifiedDir = join(sessionDir, "unified", sessionId);
+		const generationDir = join(unifiedDir, "generations", "0000000000000000");
+		const journalDir = join(unifiedDir, "journal");
+
+		await mkdir(generationDir, { recursive: true });
+		await mkdir(journalDir, { recursive: true });
+		// generations/../../evil-gen resolves to unified/evil-gen: a crafted
+		// CURRENT value must not select it as the generation directory.
+		await mkdir(join(unifiedDir, "..", "evil-gen"), { recursive: true });
+		await writeFile(join(unifiedDir, "CURRENT"), JSON.stringify({ generation: "../../evil-gen" }));
+		await writeFile(
+			join(generationDir, "manifest.json"),
+			JSON.stringify({
+				recovery_journal_segment: { path: "journal/0000000000000001.jsonl", first_sequence: 1 },
+			}),
+		);
+		await writeFile(join(journalDir, "0000000000000001.jsonl"), "");
+
+		const result = await resolveVibeTaskSession(scope, sessionId);
+
+		expect(result.ok).toBe(true);
+		expect(result.session?.generationDir).toBe(generationDir);
+		expect(result.session?.journalFiles).toEqual([join(journalDir, "0000000000000001.jsonl")]);
 	});
 });

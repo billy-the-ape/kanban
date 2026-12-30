@@ -72,6 +72,61 @@ describe("parseVibeJsonlLines (unified)", () => {
 		});
 	});
 
+	it("parses every op of a multi-op projection_delta record", () => {
+		const lines = [
+			JSON.stringify({
+				sequence: 6,
+				type: "projection_delta",
+				payload: {
+					delta: [
+						{
+							op: "append_entry",
+							entry: {
+								id: "msg-1",
+								type: "message",
+								role: "assistant",
+								content: "I will read the file.",
+								createdAt: 1700000001500,
+							},
+						},
+						{
+							op: "append_entry",
+							entry: {
+								id: "effect-1",
+								type: "effect",
+								toolName: "read",
+								toolCallId: "call-1",
+								createdAt: 1700000001600,
+								input: { path: "src/test.ts" },
+								state: { status: "running", outputText: "" },
+							},
+						},
+						{
+							op: "append_entry",
+							entry: {
+								id: "effect-2",
+								type: "effect",
+								toolName: "read",
+								toolCallId: "call-2",
+								createdAt: 1700000001700,
+								input: { path: "src/other.ts" },
+								state: { status: "completed", outputText: "done" },
+							},
+						},
+					],
+				},
+			}),
+		];
+
+		const page = parseVibeJsonlLines(lines, { layout: "unified" });
+
+		expect(page.entries).toHaveLength(3);
+		expect(page.entries[0]).toMatchObject({ kind: "assistant", text: "I will read the file." });
+		expect(page.entries[1]).toMatchObject({ kind: "tool", toolCallId: "call-1", toolStatus: "running" });
+		expect(page.entries[2]).toMatchObject({ kind: "tool", toolCallId: "call-2", toolStatus: "completed" });
+		expect(page.omittedRecords).toBe(0);
+	});
+
 	it("closes a pending tool call when action_result arrives", () => {
 		const lines = [
 			JSON.stringify({

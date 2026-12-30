@@ -257,7 +257,7 @@ function parseUnifiedJournalRecord(
 							entries.push(baseEntry(entryId, role === "user" ? "user" : "assistant", ts, text));
 						}
 					}
-					return;
+					continue;
 				}
 
 				if (entryType === "effect") {
@@ -289,7 +289,6 @@ function parseUnifiedJournalRecord(
 					if (toolCallId) {
 						pendingTools.set(toolCallId, entry2);
 					}
-					return;
 				}
 			}
 			return;

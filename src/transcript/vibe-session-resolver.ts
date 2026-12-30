@@ -14,8 +14,8 @@
 //
 // The resolver only reads; it never resumes, spawns, or mutates Vibe files.
 import type { Dirent } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import {
 	getVibeTaskSessionDir,
@@ -106,6 +106,31 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 /**
+ * True when `path` is an existing `.jsonl` file whose realpath stays inside
+ * `rootDir`. Paths supplied by agent-writable JSON (manifest segments) are
+ * never trusted without this containment check; realpath also blocks escapes
+ * through symlinks inside the journal directory.
+ */
+async function pathIsJsonlFileInside(rootDir: string, path: string): Promise<boolean> {
+	if (!path.endsWith(".jsonl")) {
+		return false;
+	}
+	try {
+		const [realRoot, realFile] = await Promise.all([realpath(rootDir), realpath(path)]);
+		const rel = relative(realRoot, realFile);
+		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+			return false;
+		}
+		return (await stat(realFile)).isFile();
+	} catch (error) {
+		if (isMissingError(error)) {
+			return false;
+		}
+		throw new Error(`Could not inspect Vibe session file ${path}: ${errorMessage(error)}`);
+	}
+}
+
+/**
  * Resolves the unified layout: `unified/<uuid>/` with CURRENT + generations.
  */
 async function resolveUnifiedSession(rootDir: string, sessionId: string): Promise<VibeResolvedSession | null> {
@@ -129,9 +154,10 @@ async function resolveUnifiedSession(rootDir: string, sessionId: string): Promis
 	let generationDir: string | null = null;
 	let journalFiles: string[] = [];
 
-	if (current && typeof current.generation === "string") {
-		const genId = current.generation;
-		const candidate = join(unifiedRoot, "generations", genId);
+	// CURRENT is agent-writable: only a plain numeric generation id is honored,
+	// so a crafted value cannot escape generations/ through path segments.
+	if (current && typeof current.generation === "string" && /^\d+$/.test(current.generation)) {
+		const candidate = join(unifiedRoot, "generations", current.generation);
 		if (await pathExists(candidate)) {
 			generationDir = candidate;
 		}
@@ -170,8 +196,11 @@ async function resolveUnifiedSession(rootDir: string, sessionId: string): Promis
 				| undefined;
 			if (recoveryJournal && typeof recoveryJournal.path === "string") {
 				// The journal path is relative to the session root (unified/<uuid>/).
+				// The manifest is agent-writable, so the path is honored only when
+				// it resolves to a .jsonl file inside the session's journal/
+				// directory; anything else is dropped.
 				const journalPath = join(unifiedRoot, recoveryJournal.path);
-				if (await pathIsFile(journalPath)) {
+				if (await pathIsJsonlFileInside(join(unifiedRoot, "journal"), journalPath)) {
 					journalFiles = [journalPath];
 				}
 			}

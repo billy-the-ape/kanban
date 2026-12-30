@@ -411,12 +411,24 @@ export async function buildTaskDiagnosticsExportV3(
 		const isVibe = input.sessionSummary?.agentId === "vibe";
 		const piSessionFile = isPi ? (input.piSessionFile ?? null) : null;
 		const vibeSession = isVibe ? (input.vibeSession ?? null) : null;
+		// A native transcript is emitted only when it names a real file. A
+		// resolved session with no journal/messages file (e.g. a just-started
+		// unified session) is reported unavailable: streaming its root
+		// directory would fail mid-document and truncate the export.
+		const vibeTranscriptFile =
+			vibeSession === null
+				? null
+				: vibeSession.layout === "unified"
+					? (vibeSession.journalFiles?.[0] ?? null)
+					: (vibeSession.messagesFile ?? null);
 		const missingReason = isPi
 			? "Pi session JSONL was not found for this task"
 			: isVibe
-				? "Vibe session was not found for this task"
+				? vibeSession === null
+					? "Vibe session was not found for this task"
+					: "Vibe session has no journal or messages file to export"
 				: "terminal agent session; no structured transcript recorded";
-		const hasNativeTranscript = piSessionFile !== null || vibeSession !== null;
+		const hasNativeTranscript = piSessionFile !== null || vibeTranscriptFile !== null;
 		sessions.push({
 			kind: "task",
 			taskId: input.taskId,
@@ -436,22 +448,20 @@ export async function buildTaskDiagnosticsExportV3(
 						},
 					}
 				: {}),
-			...(vibeSession
+			...(vibeSession !== null && vibeTranscriptFile !== null
 				? {
 						nativeTranscript:
 							vibeSession.layout === "unified"
 								? {
 										format: "vibe-unified" as const,
-										fileName: vibeSession.journalFiles?.[0]
-											? basename(vibeSession.journalFiles[0])
-											: "journal",
-										filePath: vibeSession.journalFiles?.[0] ?? vibeSession.rootDir,
+										fileName: basename(vibeTranscriptFile),
+										filePath: vibeTranscriptFile,
 										additionalFiles: vibeSession.journalFiles?.slice(1) ?? [],
 									}
 								: {
 										format: "vibe-legacy" as const,
-										fileName: basename(vibeSession.messagesFile ?? "messages.jsonl"),
-										filePath: vibeSession.messagesFile ?? vibeSession.rootDir,
+										fileName: basename(vibeTranscriptFile),
+										filePath: vibeTranscriptFile,
 									},
 					}
 				: {}),
