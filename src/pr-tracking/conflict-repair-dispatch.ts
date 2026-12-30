@@ -3,11 +3,11 @@
 // One human-clicked button sends a server-rendered repair turn to the task's
 // OWN agent session. Delivery follows the comment-repair contract rather than
 // inventing a third sender: native Cline via the shared chat sender (`mode:
-// "act"`, `source: "automated"`), Pi via the prepared-repair paste with the
-// shared model-capacity gate, and every other terminal agent is an honest
-// refusal — a silently dropped prompt in a terminal agent is worse than a
-// refusal. The hard refusals (no force-push, no merges, no bypass) also live
-// HERE, not only in the operator-editable template prose.
+// "act"`, `source: "automated"`), Pi and Vibe via the prepared-repair paste with
+// the shared model-capacity gate where applicable, and every other terminal
+// agent is an honest refusal — a silently dropped prompt in a terminal agent is
+// worse than a refusal. The hard refusals (no force-push, no merges, no bypass)
+// also live HERE, not only in the operator-editable template prose.
 //
 // Every guard is a visible refusal (`reason` + `error`), never silent.
 import type {
@@ -66,6 +66,12 @@ export interface ConflictRepairServiceDeps {
 		prompt: string,
 		onFailed: (error: string) => Promise<void>,
 	) => Promise<RuntimeTaskChatSendResponse>;
+	sendVibeMessage?: (
+		scope: ConflictRepairScope,
+		taskId: string,
+		prompt: string,
+		onFailed: (error: string) => Promise<void>,
+	) => Promise<RuntimeTaskChatSendResponse>;
 	/** The scoped runtime config's (possibly operator-edited) conflict template. */
 	getConflictPromptTemplate: (scope: ConflictRepairScope) => Promise<string>;
 	/** Board broadcast so the dispatch record surfaces without waiting for a poll. */
@@ -82,7 +88,7 @@ export interface ConflictRepairService {
 }
 
 const UNSERVABLE_AGENT_MESSAGE =
-	"Conflict repair needs a native Cline, Pi, or OpenCode session. Open this task's terminal and keep it idle, then press Resolve conflicts.";
+	"Conflict repair needs a native Cline, Pi, OpenCode, or Vibe session. Open this task's terminal and keep it idle, then press Resolve conflicts.";
 
 function formatDispatchedAt(timestamp: number): string {
 	return new Date(timestamp).toLocaleTimeString();
@@ -270,7 +276,9 @@ export function createConflictRepairService(deps: ConflictRepairServiceDeps): Co
 						? deps.sendPiMessage
 						: effectiveAgentId === "opencode"
 							? deps.sendOpenCodeMessage
-							: undefined;
+							: effectiveAgentId === "vibe"
+								? deps.sendVibeMessage
+								: undefined;
 			if (!effectiveAgentId || !send) {
 				return fail("agent_unsupported", UNSERVABLE_AGENT_MESSAGE);
 			}

@@ -12,8 +12,8 @@ import { resolveCardAutomationPrKey } from "./pr-owner-selection";
 /** Agents with a prepared-turn dispatcher for review feedback. */
 export function isCommentServableAgent(
 	agentId: RuntimeAgentId | null | undefined,
-): agentId is "cline" | "pi" | "opencode" {
-	return agentId === "cline" || agentId === "pi" || agentId === "opencode";
+): agentId is "cline" | "pi" | "opencode" | "vibe" {
+	return agentId === "cline" || agentId === "pi" || agentId === "opencode" || agentId === "vibe";
 }
 
 export interface PrLifecycleGateInput {

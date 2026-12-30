@@ -821,3 +821,48 @@ describe("createHooksApi review reasons through the real session manager (AA-O1)
 		expect(manager.getSummary("task-1")?.reviewReason).toBe("hook");
 	});
 });
+
+describe("createHooksApi Vibe publication capture", () => {
+	it("records Vibe post-tool evidence before acknowledging the hook", async () => {
+		const manager = {
+			getSummary: vi.fn(() => createSummary({ state: "running", agentId: "vibe" })),
+			applyHookActivity: vi.fn(),
+		} as unknown as TerminalSessionManager;
+		const recordTerminalPublicationToolEvent = vi.fn(async () => undefined);
+		const api = createHooksApi({
+			getWorkspacePathById: vi.fn(() => "/tmp/repo"),
+			ensureTerminalManagerForWorkspace: vi.fn(async () => manager),
+			broadcastRuntimeWorkspaceStateUpdated: vi.fn(),
+			broadcastTaskReadyForReview: vi.fn(),
+			recordTerminalPublicationToolEvent,
+		});
+
+		const response = await api.ingest({
+			taskId: "task-1",
+			workspaceId: "workspace-1",
+			event: "activity",
+			metadata: { source: "vibe", hookEventName: "post_tool" },
+			publicationTool: {
+				phase: "finished",
+				toolCallId: "call-1",
+				toolName: "bash",
+				commands: ["gh pr create --title 'Vibe task' --body 'Done'"],
+				output: "https://github.com/owner/repo/pull/188",
+				error: null,
+			},
+		});
+
+		expect(response).toEqual({ ok: true });
+		expect(recordTerminalPublicationToolEvent).toHaveBeenCalledWith({
+			workspaceId: "workspace-1",
+			workspacePath: "/tmp/repo",
+			taskId: "task-1",
+			phase: "finished",
+			toolCallId: "call-1",
+			toolName: "bash",
+			commands: ["gh pr create --title 'Vibe task' --body 'Done'"],
+			output: "https://github.com/owner/repo/pull/188",
+			error: null,
+		});
+	});
+});

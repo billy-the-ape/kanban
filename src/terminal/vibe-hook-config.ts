@@ -36,7 +36,27 @@ function buildHookCommand(
 	return parts.map(quoteShellArg).join(" ");
 }
 
-function renderHook(name: string, type: "pre_agent" | "notification", match: string, command: string): string {
+function buildPublicationHookCommand(input: VibeHookConfigInput, hookEventName: "pre_tool" | "post_tool"): string {
+	const parts = [
+		...(input.notifyCommand ?? buildKanbanCommandParts(["hooks", "notify"])),
+		"--event",
+		"activity",
+		"--source",
+		"vibe",
+		"--hook-event-name",
+		hookEventName,
+		"--session-id",
+		input.sessionId,
+	];
+	return parts.map(quoteShellArg).join(" ");
+}
+
+function renderHook(
+	name: string,
+	type: "pre_agent" | "notification" | "pre_tool" | "post_tool",
+	match: string,
+	command: string,
+): string {
 	return [
 		"[[hooks]]",
 		`name = ${JSON.stringify(name)}`,
@@ -55,10 +75,13 @@ function renderHook(name: string, type: "pre_agent" | "notification", match: str
 export function buildVibeHookConfigContent(input: VibeHookConfigInput): string {
 	const startCommand = buildHookCommand(input, "to_in_progress", "Turn started", "pre_agent");
 	const endCommand = buildHookCommand(input, "to_review", "Waiting for review", "turn_completed");
-	return `${renderHook(`kanban-vibe-turn-start-${input.sessionId}`, "pre_agent", "main", startCommand)}\n\n${renderHook(
-		`kanban-vibe-turn-end-${input.sessionId}`,
-		"notification",
-		"turn_completed",
-		endCommand,
-	)}\n`;
+	const beforeToolCommand = buildPublicationHookCommand(input, "pre_tool");
+	const afterToolCommand = buildPublicationHookCommand(input, "post_tool");
+	const shellToolMatch = "re:bash|process_start";
+	return `${[
+		renderHook(`kanban-vibe-turn-start-${input.sessionId}`, "pre_agent", "main", startCommand),
+		renderHook(`kanban-vibe-turn-end-${input.sessionId}`, "notification", "turn_completed", endCommand),
+		renderHook(`kanban-vibe-before-tool-${input.sessionId}`, "pre_tool", shellToolMatch, beforeToolCommand),
+		renderHook(`kanban-vibe-after-tool-${input.sessionId}`, "post_tool", shellToolMatch, afterToolCommand),
+	].join("\n\n")}\n`;
 }

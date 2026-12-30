@@ -186,7 +186,7 @@ describe("pr-tracking api: tracking-state diagnostics", () => {
 		expect(state.commentsSupportedForTask).toBe(false);
 		expect(state.blockers).toContainEqual({
 			kind: "comments_unsupported",
-			message: "Comment follow-up automation requires a native Cline, Pi, or OpenCode task.",
+			message: "Comment follow-up automation requires a native Cline, Pi, OpenCode, or Vibe task.",
 		});
 	});
 
@@ -213,6 +213,17 @@ describe("pr-tracking api: tracking-state diagnostics", () => {
 		expect(state.legacyCompletionGated).toBe(true);
 	});
 
+	it("supports comments for an explicitly Vibe-assigned task", async () => {
+		const board = makeBoard(makeCard({ autoAddressComments: true, agentId: "vibe" }));
+		mockWorkspaceState(board);
+		const harness = createHarness(board);
+
+		const state = await harness.api.getTaskTrackingState(SCOPE, { taskId: OPERATOR_TASK_ID });
+		expect(state.commentsSupportedForTask).toBe(true);
+		expect(state.blockers.some((blocker) => blocker.kind === "comments_unsupported")).toBe(false);
+		expect(state.legacyCompletionGated).toBe(true);
+	});
+
 	it("treats an unset agentId as the workspace's selected agent (non-Cline)", async () => {
 		// No per-card agentId: the effective agent is the workspace's selected
 		// agent, which here is non-Cline.
@@ -224,7 +235,7 @@ describe("pr-tracking api: tracking-state diagnostics", () => {
 		expect(state.commentsSupportedForTask).toBe(false);
 		expect(state.blockers).toContainEqual({
 			kind: "comments_unsupported",
-			message: "Comment follow-up automation requires a native Cline, Pi, or OpenCode task.",
+			message: "Comment follow-up automation requires a native Cline, Pi, OpenCode, or Vibe task.",
 		});
 	});
 

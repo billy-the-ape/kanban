@@ -49,7 +49,11 @@ import { findTaskCard, resolveCardAutomationPrKey } from "../pr-tracking/pr-owne
 import { PrRecordStore } from "../pr-tracking/pr-record-store";
 import { createReconcilePass, type PrTaskReconcileOptions } from "../pr-tracking/pr-task-subscriptions";
 import { createPrTrackingCoordinator } from "../pr-tracking/pr-tracking-coordinator";
-import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../pr-tracking/terminal-repair-dispatch";
+import {
+	sendPreparedOpenCodeRepair,
+	sendPreparedPiRepair,
+	sendPreparedVibeRepair,
+} from "../pr-tracking/terminal-repair-dispatch";
 import { schedulePreviewTurnCheckpoint } from "../preview/preview-follow";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import { setPreviewGatewayBridge, setPreviewShareBridge } from "../preview/preview-gateway-contract";
@@ -370,6 +374,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}),
 		sendPreparedOpenCodeTaskMessage: async (scope, taskId, prepare) =>
 			await sendPreparedOpenCodeRepair({ manager: await getScopedTerminalManager(scope), taskId, prepare }),
+		sendPreparedVibeTaskMessage: async (scope, taskId, prepare) =>
+			await sendPreparedVibeRepair({ manager: await getScopedTerminalManager(scope), taskId, prepare }),
 		sendPreparedPiTaskMessage: async (scope, taskId, prepare) => {
 			const manager = await getScopedTerminalManager(scope);
 			return await sendPreparedPiRepair({
@@ -515,6 +521,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			await conflictRepairChatSender(scope, { taskId, text: prompt, mode: "act", source: "automated" }),
 		sendOpenCodeMessage: async (scope, taskId, prompt, onFailed) =>
 			await sendPreparedOpenCodeRepair({
+				manager: await getScopedTerminalManager(scope),
+				taskId,
+				prepare: Object.assign(async () => prompt, {
+					onSettled: async (outcome: ClineTurnOutcome) => {
+						if (outcome.status === "failed") await onFailed(outcome.error);
+					},
+				}),
+			}),
+		sendVibeMessage: async (scope, taskId, prompt, onFailed) =>
+			await sendPreparedVibeRepair({
 				manager: await getScopedTerminalManager(scope),
 				taskId,
 				prepare: Object.assign(async () => prompt, {

@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { ClineTurnOutcome, ClineTurnPreparation } from "../../../src/cline-sdk/cline-turn-preparation";
 import { normalizePiHookMetadata } from "../../../src/commands/hook-events/pi-hook-events";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
-import { sendPreparedOpenCodeRepair, sendPreparedPiRepair } from "../../../src/pr-tracking/terminal-repair-dispatch";
+import {
+	sendPreparedOpenCodeRepair,
+	sendPreparedPiRepair,
+	sendPreparedVibeRepair,
+} from "../../../src/pr-tracking/terminal-repair-dispatch";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 
 const PI_PASTE_SETTLE_TEST_MS = 200;
@@ -663,6 +667,52 @@ describe("sendPreparedOpenCodeRepair", () => {
 		const { prepare } = createPreparation();
 		terminal.emit({ agentId: "opencode", externalSessionId: "ses_opencode" });
 		const response = await sendPreparedOpenCodeRepair({ manager: terminal.manager, taskId: "pi-task", prepare });
+		expect(response.ok).toBe(false);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(terminal.writes).toEqual([]);
+	});
+});
+
+describe("sendPreparedVibeRepair", () => {
+	it("accepts one repair and requires Vibe hooks from the same session", async () => {
+		const terminal = createPiManager();
+		const { prepare, settled } = createPreparation();
+		const input = { manager: terminal.manager, taskId: "pi-task", prepare };
+		terminal.emit({ agentId: "vibe", externalSessionId: "ses_vibe" });
+		expect((await sendPreparedVibeRepair(input)).ok).toBe(true);
+		expect((await sendPreparedVibeRepair(input)).ok).toBe(false);
+
+		const hook = (hookEventName: string) => ({
+			...piActivity(hookEventName),
+			source: "vibe",
+		});
+		// Tool activity can replace pre_agent in latestHookActivity; a fresh
+		// running summary still proves that the repair turn started.
+		terminal.emit({ state: "running", lastHookAt: Date.now(), latestHookActivity: hook("post_tool") });
+		terminal.emit({
+			state: "awaiting_review",
+			reviewReason: "attention",
+			lastHookAt: Date.now(),
+			latestHookActivity: hook("turn_completed"),
+		});
+		expect(settled).not.toHaveBeenCalled();
+		terminal.emit({
+			externalSessionId: "ses_other",
+			reviewReason: "hook",
+			lastHookAt: Date.now(),
+			latestHookActivity: hook("turn_completed"),
+		});
+		expect(settled).not.toHaveBeenCalled();
+		terminal.emit({ externalSessionId: "ses_vibe", lastHookAt: Date.now() });
+		expect(settled).toHaveBeenCalledExactlyOnceWith({ status: "completed" });
+		expect(terminal.writes).toHaveLength(2);
+	});
+
+	it("refuses a Vibe session without an exact session id", async () => {
+		const terminal = createPiManager();
+		const { prepare } = createPreparation();
+		terminal.emit({ agentId: "vibe", externalSessionId: null });
+		const response = await sendPreparedVibeRepair({ manager: terminal.manager, taskId: "pi-task", prepare });
 		expect(response.ok).toBe(false);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(terminal.writes).toEqual([]);

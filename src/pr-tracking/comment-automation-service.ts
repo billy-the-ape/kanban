@@ -126,7 +126,7 @@ const TERMINAL_FAILURE_CONFIRM_MS = 30_000;
  * cannot infer completion from persisted terminal output.
  */
 function isTerminalRepairRef(ref: string | null | undefined): boolean {
-	return ref?.startsWith("pi:") === true || ref?.startsWith("opencode:") === true;
+	return ref?.startsWith("pi:") === true || ref?.startsWith("opencode:") === true || ref?.startsWith("vibe:") === true;
 }
 /** How long dispose() waits for already-running work before giving up on it. */
 const DISPOSE_GRACE_MS = 3_000;
@@ -187,6 +187,8 @@ export interface PrCommentAutomationServiceDependencies {
 		preparePrompt: ClineTurnPreparation,
 	) => Promise<RuntimeTaskChatSendResponse>;
 	sendPreparedOpenCodeTaskMessage?: PrCommentAutomationServiceDependencies["sendPreparedPiTaskMessage"];
+	/** Vibe accepts prepared repair turns through its task-scoped PTY. */
+	sendPreparedVibeTaskMessage?: PrCommentAutomationServiceDependencies["sendPreparedPiTaskMessage"];
 	/**
 	 * Effective agent for a card — a live session's agent when one exists,
 	 * else the workspace's selected agent (same precedence as task start).
@@ -716,7 +718,8 @@ export class PrCommentAutomationService {
 		return (
 			effectiveAgentId === "cline" ||
 			(effectiveAgentId === "pi" && this.deps.sendPreparedPiTaskMessage !== undefined) ||
-			(effectiveAgentId === "opencode" && this.deps.sendPreparedOpenCodeTaskMessage !== undefined)
+			(effectiveAgentId === "opencode" && this.deps.sendPreparedOpenCodeTaskMessage !== undefined) ||
+			(effectiveAgentId === "vibe" && this.deps.sendPreparedVibeTaskMessage !== undefined)
 		);
 	}
 
@@ -1410,9 +1413,13 @@ export class PrCommentAutomationService {
 		// Both agents use the same queued intent, preparation, and completion receipt.
 		const effectiveAgentId = (await this.deps.getEffectiveTaskAgentId?.(scope, owner.taskId)) ?? "cline";
 		let response: RuntimeTaskChatSendResponse;
-		if (effectiveAgentId === "pi" || effectiveAgentId === "opencode") {
+		if (effectiveAgentId === "pi" || effectiveAgentId === "opencode" || effectiveAgentId === "vibe") {
 			const send =
-				effectiveAgentId === "pi" ? this.deps.sendPreparedPiTaskMessage : this.deps.sendPreparedOpenCodeTaskMessage;
+				effectiveAgentId === "pi"
+					? this.deps.sendPreparedPiTaskMessage
+					: effectiveAgentId === "opencode"
+						? this.deps.sendPreparedOpenCodeTaskMessage
+						: this.deps.sendPreparedVibeTaskMessage;
 			response = send
 				? await send(scope, owner.taskId, prepare)
 				: { ok: false, summary: null, error: "The terminal PR comment dispatcher is not configured." };
@@ -1445,7 +1452,7 @@ export class PrCommentAutomationService {
 						dispatch: {
 							...dispatch,
 							turnRef:
-								effectiveAgentId === "pi" || effectiveAgentId === "opencode"
+								effectiveAgentId === "pi" || effectiveAgentId === "opencode" || effectiveAgentId === "vibe"
 									? `${effectiveAgentId}:${dispatchId}`
 									: (response.message?.id ?? null),
 						},
@@ -2317,7 +2324,7 @@ export class PrCommentAutomationService {
 					if (state) {
 						terminalOwnerAtRestart =
 							(await this.deps.getEffectiveTaskAgentId?.(workspace, owner.taskId).then(
-								(agentId) => agentId === "pi" || agentId === "opencode",
+								(agentId) => agentId === "pi" || agentId === "opencode" || agentId === "vibe",
 								() => false,
 							)) ?? false;
 						taskExists = state.board.columns.some((column) =>
@@ -2510,7 +2517,7 @@ export class PrCommentAutomationService {
 					enabled: true,
 					supported: false,
 					pr: prs[0] ?? null,
-					blocker: `Automatic comment handling requires a Cline, Pi, or OpenCode task session.`,
+					blocker: `Automatic comment handling requires a Cline, Pi, OpenCode, or Vibe task session.`,
 				},
 			};
 		}

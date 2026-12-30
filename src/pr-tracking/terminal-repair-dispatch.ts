@@ -101,6 +101,54 @@ export function sendPreparedPiRepair(input: PiPreparedRepairInput): Promise<Runt
 	return sendPreparedTerminalRepair(input, "pi");
 }
 
+type VibePreparedRepairInput = Pick<PiPreparedRepairInput, "manager" | "taskId" | "prepare">;
+
+const vibeRepairs = new WeakMap<TerminalSessionManager, Set<string>>();
+
+export async function sendPreparedVibeRepair(input: VibePreparedRepairInput): Promise<RuntimeTaskChatSendResponse> {
+	const { manager, taskId, prepare } = input;
+	const tasks = vibeRepairs.get(manager) ?? new Set<string>();
+	const summary = manager.getSummary(taskId);
+	if (tasks.has(taskId)) {
+		return { ok: false, summary, error: "A Vibe repair is already active for this task." };
+	}
+	tasks.add(taskId);
+	vibeRepairs.set(manager, tasks);
+	let released = false;
+	const release = () => {
+		if (released) return;
+		released = true;
+		tasks.delete(taskId);
+	};
+	const wrappedPrepare: ClineTurnPreparation = (context) => prepare(context);
+	wrappedPrepare.onQueued = prepare.onQueued;
+	wrappedPrepare.onSettled = async (outcome) => {
+		try {
+			await prepare.onSettled?.(outcome);
+		} finally {
+			release();
+		}
+	};
+	try {
+		const response = await sendPreparedTerminalRepair(
+			{
+				...input,
+				prepare: wrappedPrepare,
+				restoreSavedSession: async () => ({
+					ok: false,
+					error: "Resume the task’s Vibe session and finish a turn before retrying PR repair.",
+				}),
+			},
+			"vibe",
+		);
+		if (!response.ok) release();
+		return response;
+	} catch (error) {
+		release();
+		throw error;
+	}
+}
+
 type OpenCodePreparedRepairInput = Pick<PiPreparedRepairInput, "manager" | "taskId" | "prepare">;
 
 const openCodeRepairs = new WeakMap<TerminalSessionManager, Set<string>>();
@@ -153,21 +201,31 @@ export async function sendPreparedOpenCodeRepair(
 
 async function sendPreparedTerminalRepair(
 	input: PiPreparedRepairInput,
-	agentId: "pi" | "opencode",
+	agentId: "pi" | "opencode" | "vibe",
 ): Promise<RuntimeTaskChatSendResponse> {
 	const { manager, taskId, prepare, capacity } = input;
-	const agentName = agentId === "pi" ? "Pi" : "OpenCode";
+	const agentName = agentId === "pi" ? "Pi" : agentId === "opencode" ? "OpenCode" : "Vibe";
 	const isReady = (summary: RuntimeTaskSessionSummary | null) => {
 		if (agentId === "pi") return isReadyPi(summary, manager, taskId);
+		if (agentId === "opencode") {
+			return (
+				summary?.agentId === "opencode" &&
+				manager.hasActiveProcess(taskId) &&
+				summary.state === "awaiting_review" &&
+				summary.reviewReason === "hook" &&
+				Boolean(summary.externalSessionId) &&
+				!manager
+					.getLaunchArgs(taskId)
+					?.some((arg, index, args) => arg === "--agent=plan" || (arg === "--agent" && args[index + 1] === "plan"))
+			);
+		}
+		// Vibe: ready when in awaiting_review with a hook reason and a live process
 		return (
-			summary?.agentId === "opencode" &&
+			summary?.agentId === "vibe" &&
 			manager.hasActiveProcess(taskId) &&
 			summary.state === "awaiting_review" &&
 			summary.reviewReason === "hook" &&
-			Boolean(summary.externalSessionId) &&
-			!manager
-				.getLaunchArgs(taskId)
-				?.some((arg, index, args) => arg === "--agent=plan" || (arg === "--agent" && args[index + 1] === "plan"))
+			Boolean(summary.externalSessionId)
 		);
 	};
 	let summary = manager.getSummary(taskId);
@@ -191,7 +249,9 @@ async function sendPreparedTerminalRepair(
 			error:
 				agentId === "pi"
 					? "Pi is not in Review or Paused with an idle task session. Resolve an interrupted turn before resuming PR repairs."
-					: "OpenCode needs an idle Build session after a completed turn. Finish the current turn or resume the task before retrying PR repair.",
+					: agentId === "opencode"
+						? "OpenCode needs an idle Build session after a completed turn. Finish the current turn or resume the task before retrying PR repair."
+						: "Vibe needs an idle session after a completed turn. Finish the current turn or resume the task before retrying PR repair.",
 		};
 	}
 	if (restored && agentId === "pi") {
@@ -204,6 +264,7 @@ async function sendPreparedTerminalRepair(
 	const controller = new AbortController();
 	let accepted = false;
 	let sawTurnStart = false;
+	let sawVibeCompletion = false;
 	let finished = false;
 	let sentAt = 0;
 	let startTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -252,6 +313,7 @@ async function sendPreparedTerminalRepair(
 			if (next.launchAttemptId !== attemptId) {
 				if (agentId === "opencode")
 					void settle({ status: "failed", error: "OpenCode changed sessions during PR repair." });
+				if (agentId === "vibe") void settle({ status: "failed", error: "Vibe changed sessions during PR repair." });
 				return;
 			}
 			const activity = next.latestHookActivity;
@@ -260,11 +322,29 @@ async function sendPreparedTerminalRepair(
 				activity?.source === "opencode" &&
 				(next.lastHookAt ?? 0) >= sentAt &&
 				next.externalSessionId === beforeSend?.externalSessionId;
+			const freshVibeHook =
+				agentId === "vibe" &&
+				activity?.source === "vibe" &&
+				(next.lastHookAt ?? 0) >= sentAt &&
+				next.externalSessionId === beforeSend?.externalSessionId;
+			if (
+				freshVibeHook &&
+				activity?.hookEventName === "turn_completed" &&
+				next.state === "awaiting_review" &&
+				next.reviewReason === "hook"
+			) {
+				// Tool activity hooks can overwrite latestHookActivity later in the
+				// same turn, so retain the completion event once it is observed.
+				sawVibeCompletion = true;
+			}
 			if (
 				agentId === "pi"
 					? (next.state === "running" && next.updatedAt >= sentAt) ||
 						(activity?.hookEventName === "agent_start" && (next.lastHookAt ?? 0) >= sentAt)
-					: freshOpenCodeHook && next.state === "running" && activity?.notificationType === "turn.started"
+					: agentId === "opencode"
+						? freshOpenCodeHook && next.state === "running" && activity?.notificationType === "turn.started"
+						: (next.state === "running" && next.updatedAt >= sentAt) ||
+							(freshVibeHook && activity?.hookEventName === "pre_agent")
 			) {
 				sawTurnStart = true;
 				if (startTimeout) clearTimeout(startTimeout);
@@ -314,7 +394,9 @@ async function sendPreparedTerminalRepair(
 					next.reviewReason === "hook" &&
 					(agentId === "pi"
 						? activity?.hookEventName === "agent_settled" && (next.lastHookAt ?? 0) >= sentAt
-						: freshOpenCodeHook && activity?.notificationType === "turn.completed")
+						: agentId === "opencode"
+							? freshOpenCodeHook && activity?.notificationType === "turn.completed"
+							: sawVibeCompletion)
 				) {
 					void settle({ status: "completed" });
 				} else if (next.reviewReason === "error") {
@@ -329,7 +411,7 @@ async function sendPreparedTerminalRepair(
 		 * only measure a turn Pi actually received.
 		 */
 		const submitRepair = async (): Promise<void> => {
-			if (agentId === "pi") {
+			if (agentId === "pi" || agentId === "vibe") {
 				sentAt = Date.now();
 				accepted = true;
 			}
@@ -345,11 +427,12 @@ async function sendPreparedTerminalRepair(
 			if (
 				!manager.hasActiveProcess(taskId) ||
 				current?.launchAttemptId !== attemptId ||
-				(agentId === "opencode" && !isReady(current))
+				(agentId === "opencode" && !isReady(current)) ||
+				(agentId === "vibe" && !isReady(current))
 			) {
 				throw new Error(`${agentName} task process exited before the submitted repair could start.`);
 			}
-			if (agentId === "opencode") {
+			if (agentId === "opencode" || agentId === "vibe") {
 				sentAt = Date.now();
 				accepted = true;
 			}
@@ -378,7 +461,7 @@ async function sendPreparedTerminalRepair(
 		const reportSubmitted = (): RuntimeTaskSessionSummary => {
 			const submitted = manager.getSummary(taskId);
 			if (!submitted) {
-				throw new Error("Pi's task session disappeared before the repair was submitted.");
+				throw new Error(`${agentName}'s task session disappeared before the repair was submitted.`);
 			}
 			return submitted;
 		};
@@ -393,7 +476,7 @@ async function sendPreparedTerminalRepair(
 				// back and releases the live dispatch entry, instead of leaving the card
 				// skipped as `waiting` until a runtime restart.
 				onNotRun: (reason) => {
-					void settle({ status: "failed", error: `The PR repair never reached Pi. ${reason}` });
+					void settle({ status: "failed", error: `The PR repair never reached ${agentName}. ${reason}` });
 				},
 				run: async () => {
 					await submitRepair();

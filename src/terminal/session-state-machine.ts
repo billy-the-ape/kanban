@@ -84,6 +84,23 @@ export function reduceSessionTransition(
 			if (exitOnly) {
 				// An exit is not proof that a turn completed. In particular, a user
 				// quitting Vibe's TUI with status 0 must not put the card in Review.
+				// Preserve only a hook-completed turn followed by a clean exit; a
+				// crash, interruption, or failed resume must still be visible.
+				if (
+					summary.state === "awaiting_review" &&
+					summary.reviewReason === "hook" &&
+					event.exitCode === 0 &&
+					!event.interrupted
+				) {
+					return {
+						changed: true,
+						patch: {
+							exitCode: event.exitCode,
+							pid: null,
+						},
+						clearAttentionBuffer: false,
+					};
+				}
 				return {
 					changed: true,
 					patch: {
