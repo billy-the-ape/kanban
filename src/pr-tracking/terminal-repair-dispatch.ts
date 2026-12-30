@@ -264,6 +264,7 @@ async function sendPreparedTerminalRepair(
 	const controller = new AbortController();
 	let accepted = false;
 	let sawTurnStart = false;
+	let sawVibeCompletion = false;
 	let finished = false;
 	let sentAt = 0;
 	let startTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -327,12 +328,23 @@ async function sendPreparedTerminalRepair(
 				(next.lastHookAt ?? 0) >= sentAt &&
 				next.externalSessionId === beforeSend?.externalSessionId;
 			if (
+				freshVibeHook &&
+				activity?.hookEventName === "turn_completed" &&
+				next.state === "awaiting_review" &&
+				next.reviewReason === "hook"
+			) {
+				// Tool activity hooks can overwrite latestHookActivity later in the
+				// same turn, so retain the completion event once it is observed.
+				sawVibeCompletion = true;
+			}
+			if (
 				agentId === "pi"
 					? (next.state === "running" && next.updatedAt >= sentAt) ||
 						(activity?.hookEventName === "agent_start" && (next.lastHookAt ?? 0) >= sentAt)
 					: agentId === "opencode"
 						? freshOpenCodeHook && next.state === "running" && activity?.notificationType === "turn.started"
-						: freshVibeHook && next.state === "running" && activity?.hookEventName === "pre_agent"
+						: (next.state === "running" && next.updatedAt >= sentAt) ||
+							(freshVibeHook && activity?.hookEventName === "pre_agent")
 			) {
 				sawTurnStart = true;
 				if (startTimeout) clearTimeout(startTimeout);
@@ -384,7 +396,7 @@ async function sendPreparedTerminalRepair(
 						? activity?.hookEventName === "agent_settled" && (next.lastHookAt ?? 0) >= sentAt
 						: agentId === "opencode"
 							? freshOpenCodeHook && activity?.notificationType === "turn.completed"
-							: freshVibeHook && activity?.hookEventName === "turn_completed")
+							: sawVibeCompletion)
 				) {
 					void settle({ status: "completed" });
 				} else if (next.reviewReason === "error") {

@@ -2,7 +2,11 @@
 // from the agent's hook payload — raw tool output never crosses the wire.
 import { describe, expect, it } from "vitest";
 
-import { extractHookPullRequestUrls, extractTerminalPublicationTool } from "../../src/commands/hooks";
+import {
+	extractHookPullRequestUrls,
+	extractTerminalPublicationTool,
+	normalizeHookMetadata,
+} from "../../src/commands/hooks";
 
 describe("extractHookPullRequestUrls", () => {
 	it("detects a PR created via gh in a Claude-style Bash payload", () => {
@@ -84,6 +88,16 @@ describe("extractHookPullRequestUrls", () => {
 			}),
 		).toBeUndefined();
 	});
+
+	it("detects PR creation from a Vibe post_tool payload", () => {
+		const urls = extractHookPullRequestUrls({
+			hook_event_name: "post_tool",
+			tool_name: "file_system.bash",
+			tool_input: { command: "gh pr create --title 'Fix' --body-file PR.md" },
+			tool_output: { stdout: "https://github.com/o/r/pull/12", stderr: "", returncode: 0 },
+		});
+		expect(urls).toEqual(["https://github.com/o/r/pull/12"]);
+	});
 });
 
 describe("extractTerminalPublicationTool", () => {
@@ -153,5 +167,62 @@ describe("extractTerminalPublicationTool", () => {
 		};
 		expect(extractTerminalPublicationTool(payload, "cline")).toBeUndefined();
 		expect(extractTerminalPublicationTool(payload, "pi")?.error).toBe("HTTP 403");
+	});
+
+	it("captures Vibe pre_tool and post_tool publication payloads", () => {
+		const command = "gh pr comment 42 --repo octo/repo --body 'Addressed'";
+		const startedPayload = {
+			hook_event_name: "pre_tool",
+			tool_name: "file_system.bash",
+			tool_call_id: "call-vibe",
+			tool_input: { command },
+		};
+		expect(extractTerminalPublicationTool(startedPayload, "vibe")).toMatchObject({
+			phase: "started",
+			toolCallId: "call-vibe",
+			output: null,
+			error: null,
+		});
+
+		const finishedPayload = {
+			hook_event_name: "post_tool",
+			tool_name: "file_system.bash",
+			tool_call_id: "call-vibe",
+			tool_input: { command },
+			tool_status: "success",
+			tool_output: {
+				stdout: "https://github.com/octo/repo/pull/42#issuecomment-51",
+				stderr: "",
+				returncode: 0,
+			},
+		};
+		const metadata = normalizeHookMetadata("activity", finishedPayload, {
+			source: "vibe",
+			hookEventName: "post_tool",
+		});
+		expect(metadata?.source).toBe("vibe");
+		expect(extractTerminalPublicationTool(finishedPayload, metadata?.source)).toMatchObject({
+			phase: "finished",
+			toolCallId: "call-vibe",
+			commands: [command],
+			output: "https://github.com/octo/repo/pull/42#issuecomment-51",
+			error: null,
+		});
+	});
+
+	it("preserves Vibe tool failure evidence", () => {
+		const event = extractTerminalPublicationTool(
+			{
+				hook_event_name: "post_tool",
+				tool_name: "file_system.bash",
+				tool_call_id: "call-vibe",
+				tool_input: { command: "gh pr comment 42 --body 'retry'" },
+				tool_status: "failure",
+				tool_output: null,
+				tool_error: "HTTP 403",
+			},
+			"vibe",
+		);
+		expect(event?.error).toBe("HTTP 403");
 	});
 });

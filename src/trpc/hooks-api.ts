@@ -158,7 +158,7 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 
 				if (
 					body.publicationTool &&
-					(summary.agentId === "pi" || summary.agentId === "opencode") &&
+					(summary.agentId === "pi" || summary.agentId === "opencode" || summary.agentId === "vibe") &&
 					deps.recordTerminalPublicationToolEvent
 				) {
 					// Unlike ordinary activity, publication evidence is a dispatch

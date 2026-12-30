@@ -106,6 +106,9 @@ describe("Mistral Vibe launch adapter", () => {
 		const hookConfig = readFileSync(getVibeHookConfigPath(launch.args[addDirIndex + 1] ?? ""), "utf8");
 		expect(hookConfig).toContain('type = "pre_agent"');
 		expect(hookConfig).toContain('type = "notification"');
+		expect(hookConfig).toContain('type = "pre_tool"');
+		expect(hookConfig).toContain('type = "post_tool"');
+		expect(hookConfig).toContain('match = "re:bash|process_start"');
 		expect(hookConfig).toContain('match = "turn_completed"');
 		expect(hookConfig).toContain("to_in_progress");
 		expect(hookConfig).toContain("to_review");

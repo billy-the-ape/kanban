@@ -219,17 +219,30 @@ function extractHookToolResponse(payload: Record<string, unknown> | null): strin
 		return response;
 	}
 	const responseRecord = asRecord(response);
-	if (!responseRecord) {
-		return null;
+	if (responseRecord) {
+		const parts = TOOL_RESPONSE_STRING_FIELDS.map((key) => {
+			const value = responseRecord[key];
+			return typeof value === "string" && value.length > 0 ? value : null;
+		}).filter((value): value is string => value !== null);
+		if (parts.length > 0) {
+			return parts.join("\n");
+		}
+		return JSON.stringify(responseRecord);
 	}
-	const parts = TOOL_RESPONSE_STRING_FIELDS.map((key) => {
-		const value = responseRecord[key];
-		return typeof value === "string" && value.length > 0 ? value : null;
-	}).filter((value): value is string => value !== null);
-	if (parts.length > 0) {
-		return parts.join("\n");
+	// Vibe 3.2.9 post_tool payloads carry a structured tool_output plus the
+	// current text separately. Prefer the structured stdout/stderr so an API
+	// response is not duplicated with its formatted wrapper.
+	const vibeResponse = asRecord(payload.tool_output);
+	if (vibeResponse) {
+		const parts = TOOL_RESPONSE_STRING_FIELDS.map((key) => {
+			const value = vibeResponse[key];
+			return typeof value === "string" && value.length > 0 ? value : null;
+		}).filter((value): value is string => value !== null);
+		if (parts.length > 0) {
+			return parts.join("\n");
+		}
 	}
-	return JSON.stringify(responseRecord);
+	return readStringField(payload, "tool_output_text") ?? readStringField(payload, "tool_error");
 }
 
 // PRLINK-2: canonical PR URLs detected from the hook payload. Only URLs
@@ -468,13 +481,13 @@ export function extractTerminalPublicationTool(
 	payload: Record<string, unknown> | null,
 	source: string | null | undefined,
 ): RuntimeHookIngestRequest["publicationTool"] {
-	if ((source !== "pi" && source !== "opencode") || !payload) return undefined;
-	const before = source === "pi" ? "tool_execution_start" : "BeforeTool";
-	const after = source === "pi" ? "tool_execution_end" : "AfterTool";
+	if (!payload || (source !== "pi" && source !== "opencode" && source !== "vibe")) return undefined;
+	const before = source === "pi" ? "tool_execution_start" : source === "opencode" ? "BeforeTool" : "pre_tool";
+	const after = source === "pi" ? "tool_execution_end" : source === "opencode" ? "AfterTool" : "post_tool";
 	if (payload.hook_event_name !== before && payload.hook_event_name !== after) return undefined;
 	const phase = payload.hook_event_name === before ? "started" : "finished";
 	const toolCallId = readStringField(payload, "tool_call_id")?.slice(0, 200) ?? null;
-	if (phase === "started" && !toolCallId) return undefined;
+	if ((phase === "started" || source === "vibe") && !toolCallId) return undefined;
 	const toolInput = asRecord(payload.tool_input);
 	const commands = toolInput
 		? extractCommandStrings(toolInput)
@@ -483,6 +496,8 @@ export function extractTerminalPublicationTool(
 		: [];
 	if (commands.length === 0 || detectPublicationOperations(commands).length === 0) return undefined;
 	const output = phase === "started" ? null : (extractHookToolResponse(payload)?.slice(0, 4000) ?? null);
+	const failed = source === "vibe" ? payload.tool_status === "failure" : payload.tool_is_error === true;
+	const failureDetail = source === "vibe" ? readStringField(payload, "tool_error") : null;
 	return {
 		phase,
 		toolCallId,
@@ -490,7 +505,9 @@ export function extractTerminalPublicationTool(
 		commands,
 		output,
 		error:
-			phase === "finished" && payload.tool_is_error === true ? (output?.slice(0, 1000) ?? "Command failed") : null,
+			phase === "finished" && failed
+				? (failureDetail?.slice(0, 1000) ?? output?.slice(0, 1000) ?? "Command failed")
+				: null,
 	};
 }
 

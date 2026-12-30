@@ -686,7 +686,9 @@ describe("sendPreparedVibeRepair", () => {
 			...piActivity(hookEventName),
 			source: "vibe",
 		});
-		terminal.emit({ state: "running", lastHookAt: Date.now(), latestHookActivity: hook("pre_agent") });
+		// Tool activity can replace pre_agent in latestHookActivity; a fresh
+		// running summary still proves that the repair turn started.
+		terminal.emit({ state: "running", lastHookAt: Date.now(), latestHookActivity: hook("post_tool") });
 		terminal.emit({
 			state: "awaiting_review",
 			reviewReason: "attention",
