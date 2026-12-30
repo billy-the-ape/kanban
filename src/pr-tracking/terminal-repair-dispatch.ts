@@ -105,9 +105,7 @@ type VibePreparedRepairInput = Pick<PiPreparedRepairInput, "manager" | "taskId" 
 
 const vibeRepairs = new WeakMap<TerminalSessionManager, Set<string>>();
 
-export async function sendPreparedVibeRepair(
-	input: VibePreparedRepairInput,
-): Promise<RuntimeTaskChatSendResponse> {
+export async function sendPreparedVibeRepair(input: VibePreparedRepairInput): Promise<RuntimeTaskChatSendResponse> {
 	const { manager, taskId, prepare } = input;
 	const tasks = vibeRepairs.get(manager) ?? new Set<string>();
 	const summary = manager.getSummary(taskId);
@@ -314,8 +312,7 @@ async function sendPreparedTerminalRepair(
 			if (next.launchAttemptId !== attemptId) {
 				if (agentId === "opencode")
 					void settle({ status: "failed", error: "OpenCode changed sessions during PR repair." });
-				if (agentId === "vibe")
-					void settle({ status: "failed", error: "Vibe changed sessions during PR repair." });
+				if (agentId === "vibe") void settle({ status: "failed", error: "Vibe changed sessions during PR repair." });
 				return;
 			}
 			const activity = next.latestHookActivity;
@@ -343,10 +340,6 @@ async function sendPreparedTerminalRepair(
 			}
 			if (freshOpenCodeHook && activity?.hookEventName === "session.error") {
 				void settle({ status: "failed", error: "OpenCode reported an error during PR repair." });
-				return;
-			}
-			if (freshVibeHook && activity?.hookEventName === "error") {
-				void settle({ status: "failed", error: "Vibe reported an error during PR repair." });
 				return;
 			}
 			if (

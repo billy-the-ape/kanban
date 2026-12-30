@@ -166,6 +166,7 @@ function createHarness(options: HarnessOptions = {}) {
 	const sends: string[] = [];
 	const piSends: string[] = [];
 	const openCodeSends: string[] = [];
+	const vibeSends: string[] = [];
 	let broadcasts = 0;
 
 	const deps: ConflictRepairServiceDeps = {
@@ -195,6 +196,10 @@ function createHarness(options: HarnessOptions = {}) {
 		},
 		sendOpenCodeMessage: async (_scope, _taskId, prompt) => {
 			openCodeSends.push(prompt);
+			return { ok: true, summary: null };
+		},
+		sendVibeMessage: async (_scope, _taskId, prompt) => {
+			vibeSends.push(prompt);
 			return { ok: true, summary: null };
 		},
 		getConflictPromptTemplate: async () =>
@@ -294,6 +299,7 @@ function createHarness(options: HarnessOptions = {}) {
 		sends,
 		piSends,
 		openCodeSends,
+		vibeSends,
 		broadcastCount: () => broadcasts,
 	};
 }
@@ -539,6 +545,16 @@ describe("conflict-repair dispatch", () => {
 		expect(harness.openCodeSends).toHaveLength(1);
 		expect(harness.sends).toHaveLength(0);
 		expect(harness.piSends).toHaveLength(0);
+	});
+
+	it("routes a Vibe conflict only to its task terminal", async () => {
+		const harness = createHarness({ agentId: "vibe" });
+		await harness.seedRecord();
+		expect((await harness.dispatch()).ok).toBe(true);
+		expect(harness.vibeSends).toHaveLength(1);
+		expect(harness.sends).toHaveLength(0);
+		expect(harness.piSends).toHaveLength(0);
+		expect(harness.openCodeSends).toHaveLength(0);
 	});
 
 	it("routes Pi repairs through the Pi send lane", async () => {

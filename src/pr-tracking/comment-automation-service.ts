@@ -2324,7 +2324,7 @@ export class PrCommentAutomationService {
 					if (state) {
 						terminalOwnerAtRestart =
 							(await this.deps.getEffectiveTaskAgentId?.(workspace, owner.taskId).then(
-								(agentId) => agentId === "pi" || agentId === "opencode",
+								(agentId) => agentId === "pi" || agentId === "opencode" || agentId === "vibe",
 								() => false,
 							)) ?? false;
 						taskExists = state.board.columns.some((column) =>
@@ -2517,7 +2517,7 @@ export class PrCommentAutomationService {
 					enabled: true,
 					supported: false,
 					pr: prs[0] ?? null,
-					blocker: `Automatic comment handling requires a Cline, Pi, or OpenCode task session.`,
+					blocker: `Automatic comment handling requires a Cline, Pi, OpenCode, or Vibe task session.`,
 				},
 			};
 		}

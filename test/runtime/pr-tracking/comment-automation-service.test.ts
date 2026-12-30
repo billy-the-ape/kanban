@@ -184,6 +184,7 @@ function makeService(
 			prepare: ClineTurnPreparation,
 		) => Promise<RuntimeTaskChatSendResponse>;
 		sendOpenCode?: PrCommentAutomationServiceDependencies["sendPreparedOpenCodeTaskMessage"];
+		sendVibe?: PrCommentAutomationServiceDependencies["sendPreparedVibeTaskMessage"];
 		/** Stands in for the workspace's selected agent (default: cline). */
 		selectedAgentId?: RuntimeAgentId;
 		/** Stands in for the durable workspace index (default: nothing resolves). */
@@ -243,6 +244,7 @@ function makeService(
 				}
 			: undefined,
 		sendPreparedOpenCodeTaskMessage: overrides.sendOpenCode,
+		sendPreparedVibeTaskMessage: overrides.sendVibe,
 		getGitHubAccessScopeId: overrides.getGitHubAccessScopeId ?? (async () => "scope-1"),
 		// Harness effective-agent resolution: the card's explicit agentId
 		// stands in for the live session's agent; `selectedAgentId` stands
@@ -876,7 +878,7 @@ describe("PrCommentAutomationService", () => {
 		expect(automation.lastDispatchedFeedbackFingerprint).toEqual(fingerprint);
 	});
 
-	it.each(["pi", "opencode"] as const)(
+	it.each(["pi", "opencode", "vibe"] as const)(
 		"dispatches %s feedback through the prepared terminal sender and settles its durable receipt",
 		async (agentId) => {
 			const event = makeEvent({ providerId: "review-1", updatedAt: NOW - 471_000 });
@@ -914,6 +916,7 @@ describe("PrCommentAutomationService", () => {
 				snapshot: { events: [event] },
 				sendPi: agentId === "pi" ? send : undefined,
 				sendOpenCode: agentId === "opencode" ? send : undefined,
+				sendVibe: agentId === "vibe" ? send : undefined,
 			});
 			await harness.service.refreshWorkspace(scope);
 			expect((await harness.service.getTaskPrTrackingState(scope, "t1")).state.supported).toBe(true);
@@ -939,16 +942,19 @@ describe("PrCommentAutomationService", () => {
 		},
 	);
 
-	it("does not advertise Pi support if the terminal sender is missing", async () => {
-		const harness = makeService({
-			workspaceStates: new Map([
-				["/w1", makeState([makeCard({ id: "t1", autoAddressComments: true, pullRequests: [PR], agentId: "pi" })])],
-			]),
-		});
-		const state = (await harness.service.getTaskPrTrackingState(scope, "t1")).state;
-		expect(state.supported).toBe(false);
-		expect(state.blocker).toContain("Cline, Pi, or OpenCode");
-	});
+	it.each(["pi", "opencode", "vibe"] as const)(
+		"does not advertise %s support if the terminal sender is missing",
+		async (agentId) => {
+			const harness = makeService({
+				workspaceStates: new Map([
+					["/w1", makeState([makeCard({ id: "t1", autoAddressComments: true, pullRequests: [PR], agentId })])],
+				]),
+			});
+			const state = (await harness.service.getTaskPrTrackingState(scope, "t1")).state;
+			expect(state.supported).toBe(false);
+			expect(state.blocker).toContain("Cline, Pi, OpenCode, or Vibe");
+		},
+	);
 
 	it("restarts the quiet window at settle when feedback arrived after the last poll", async () => {
 		const first = makeEvent({ providerId: "conversation-1", updatedAt: NOW });

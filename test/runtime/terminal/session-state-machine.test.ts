@@ -33,6 +33,20 @@ describe("session exit transitions", () => {
 		expect(result.patch.pid).toBeNull();
 	});
 
+	it("preserves a hook-driven Vibe review when the TUI exits afterward", () => {
+		const current = { ...summary("vibe"), state: "awaiting_review" as const, reviewReason: "hook" as const };
+		const result = reduceSessionTransition(current, {
+			type: "process.exit",
+			exitCode: 0,
+			interrupted: false,
+		});
+
+		expect(result.patch.state).toBeUndefined();
+		expect(result.patch.reviewReason).toBeUndefined();
+		expect(result.patch.exitCode).toBe(0);
+		expect(result.patch.pid).toBeNull();
+	});
+
 	it("keeps Vibe failures and interruptions distinct from successful completion", () => {
 		const failed = reduceSessionTransition(summary("vibe"), {
 			type: "process.exit",
