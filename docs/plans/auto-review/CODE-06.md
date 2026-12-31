@@ -1,0 +1,44 @@
+# CODE-06: Approval, CI, auto-merge, and merge-completion handoff
+
+**Status:** planning. **One implementation PR into `main`.** Depends on: CODE-05 and the existing implemented AM-3/AM-4 auto-merge path. Read [README.md](./README.md), [README.md](../auto-merge/README.md), the referenced CODE documents, and `AGENTS.md`.
+
+## Deliverable
+
+Connect a validated current-head auto-review approval to the **existing deterministic auto-merge and merge-completion consumers**. Do not create a second merge policy, merge executor, or task-completion rule.
+
+## Required chain
+
+1. CODE-05 has submitted and read back a valid `APPROVED` review for the exact current head, from a known distinct non-author with permission.
+2. Every explicitly configured CI check succeeds on that same head. An empty or incomplete policy never passes.
+3. The task’s independent auto-merge opt-in and all existing AM-3/AM-4 eligibility guards are satisfied.
+4. The existing AM-4 executor merges the exact head through GitHub, with fencing, expected SHA, fresh revalidation, and remote read-back. Branch protection, rulesets, CODEOWNERS, and other GitHub requirements remain authoritative.
+5. Only when **Auto complete when the PR merges** is also enabled does the existing merge-completion consumer verify remote merge and worktree/base state, move the task to Done, and release/dispatch linked successors.
+
+Approval alone never merges or completes a task. Missing/failed CI, approval without auto-merge, a denied merge, native auto-merge competition, active writer/repair, or stale head must not complete a task or release successors.
+
+## Implementation steps
+
+1. Inspect `auto-merge-eligibility.ts`, `auto-merge-executor.ts`, `auto-merge-evidence.ts`, `pr-merge-completion.ts`, `pr-reservations.ts`, and `docs/plans/auto-merge/README.md` plus their implemented notes.
+2. Add a narrow handoff from the published auto-review approval to the existing auto-merge eligibility/executor path. Reuse its evidence, reservation, journal, and remote-confirmation behavior.
+3. Ensure the auto-review consumer does not compete with native GitHub auto-merge or existing comment repair/writer operations.
+4. Leave `autoFinishOnMerge` and `pr-merge-completion.ts` as the sole Done/successor pathway. Do not directly move tasks from the review publisher.
+5. Add focused unit and fake-GitHub integration coverage for the full chain and negative cases.
+
+## Expected files and tests
+
+Likely touchpoints: `src/pr-tracking/auto-merge-eligibility.ts`, `auto-merge-executor.ts`, `auto-merge-evidence.ts`, `pr-merge-completion.ts`, `pr-reservations.ts`, `pr-record-store.ts`, `src/server/runtime-server.ts`, and `test/integration/auto-merge-e2e.integration.test.ts` or a new auto-review e2e suite.
+
+Required scenarios:
+
+- Passing CI + current-head non-author approval + auto-merge + auto-finish completes and dispatches successors only after GitHub confirms merge and worktree checks.
+- Approval without auto-merge leaves the PR/task unchanged.
+- Missing, failed, pending, stale, or incomplete CI blocks merge and completion.
+- Denied merge, GitHub-required additional approvals, active repair/writer, and head changes block safely.
+- Auto-finish off merges without moving the task Done.
+- Duplicate observations/restart produce no duplicate merge or completion.
+
+## Deployment and rollback
+
+Requires the existing auto-merge repository policy, exact nonempty CI contexts, and appropriate GitHub contents/review permissions. Tests must never perform real merges. Roll back by disabling auto-review/auto-merge/auto-finish opt-ins; code rollback cannot undo an already completed GitHub merge.
+
+**PR description checklist:** handoff behavior, existing AM-3/AM-4 reuse, policy/permission prerequisites, exact tests/results, no-new-completion-rule statement, migration and rollback.

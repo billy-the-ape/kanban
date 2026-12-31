@@ -1,0 +1,57 @@
+# CODE-02: Global auto-review settings and Git Prompts UI
+
+**Status:** planning. **One implementation PR into `main`.** Depends on: CODE-01. Read [README.md](./README.md), [CODE-01.md](./CODE-01.md), and `AGENTS.md`.
+
+## Deliverable
+
+Expose the new global settings in **Settings > General** and add an **Auto review** variant to the existing **Git Prompts** editor. This is a settings UI only; it does not launch a reviewer or submit a GitHub review.
+
+## General settings controls
+
+Add accessible controls for:
+
+- **Default auto-review harness:** populated from the server-owned reviewer catalog. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness.
+- **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared PR-automation episode budget, not B-6 `reviewPolicy.maxRepairRounds`.
+- **Reviewer can approve PR:** default off. Explain that approval also requires a complete current-head verdict and a known, distinct, authorized non-author identity. This checkbox does not enable `REQUEST_CHANGES`, merging, or task completion.
+
+Include these settings in unsaved-change tracking and save only fields the operator actually changed. Support reset-to-default behavior and surface server validation errors inline. Do not put credentials in the UI or browser storage.
+
+## Git Prompts variant
+
+Extend `PromptTemplateVariant`, `GIT_PROMPT_VARIANT_OPTIONS`, selected-value/default handling, save payload, reset handling, and unsaved-change calculations in `runtime-settings-dialog.tsx` to support `autoReview` alongside commit, PR, and conflict prompts.
+
+Add copyable help for all supported variables:
+
+- `{{pr_url}}`
+- `{{repository}}`
+- `{{head_branch}}`
+- `{{base_branch}}`
+- `{{head_sha}}`
+- `{{base_sha}}`
+- `{{ci_summary}}`
+
+Preserve the existing interpolation rule: known tokens are replaced, unknown tokens remain untouched. Required values missing at render time must block the run. Editable prompt text supplies project-specific guidance only; trusted skills and fixed orchestration requirements still enforce read-only tools, exact-head review, full-file context, structured output, anchor validation, and Kanban’s approval policy.
+
+## Expected files
+
+- `web-ui/src/components/runtime-settings-dialog.tsx`
+- `web-ui/src/components/runtime-settings-dialog.test.tsx` and related config hooks/types/fixtures
+- Any small shared auto-review settings/status utility needed to avoid duplication
+- Contract/config changes already delivered by CODE-01; do not reimplement them here
+
+Follow repository UI conventions: Tailwind classes, existing primitives, Radix where appropriate, Lucide icons, and `sonner`/existing toast mechanisms only where needed.
+
+## Acceptance tests
+
+1. General controls load saved values, show defaults, validate 1–64, and save only changed fields.
+2. Approval defaults off and its helper text does not imply merge or task completion.
+3. Auto review appears in Git Prompts with edit, reset-to-default, save validation, unsaved tracking, and copyable variable help.
+4. Every documented variable is covered; unknown tokens remain unchanged and missing required values produce a visible validation/run blocker.
+5. Existing commit/PR/conflict prompt behavior is unchanged.
+6. No worker, GitHub write, or task-panel runtime behavior is introduced.
+
+## Deployment and rollback
+
+No environment variable, credential, migration, or service action is required. Rolling back the UI does not change stored settings; CODE-01 owns persistence. Later PRs add task-level controls and execution.
+
+**PR description checklist:** UI behavior, settings defaults, validation, exact web-ui test/typecheck commands and results, no-runtime-change statement, and rollback.
