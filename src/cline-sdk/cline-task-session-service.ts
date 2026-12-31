@@ -13,6 +13,7 @@ import type {
 import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { detectCreatedPullRequests } from "../core/pull-request-detection";
 import { resolveHomeAgentAppendSystemPrompt } from "../prompts/append-system-prompt";
+import { appendSystemPrompt, resolveTaskAgentSystemPromptAppend } from "../prompts/task-agent-system-prompt";
 import { recordTaskPullRequests } from "../workspace/task-pull-requests";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { captureTaskTurnCheckpoint, deleteTaskTurnCheckpointRef } from "../workspace/turn-checkpoints";
@@ -370,6 +371,8 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 					});
 					const appended = resolveHomeAgentAppendSystemPrompt(taskId);
 					if (appended) systemPrompt = `${systemPrompt}\n\n${appended}`;
+					const taskAgentAppend = await resolveTaskAgentSystemPromptAppend(taskId);
+					systemPrompt = appendSystemPrompt(systemPrompt ?? "", taskAgentAppend);
 				}
 				return {
 					systemPrompt,
@@ -914,6 +917,8 @@ export class InMemoryClineTaskSessionService implements ClineTaskSessionService 
 				if (appendedSystemPrompt) {
 					systemPrompt = `${systemPrompt}\n\n${appendedSystemPrompt}`;
 				}
+				const taskAgentAppend = await resolveTaskAgentSystemPromptAppend(request.taskId);
+				systemPrompt = appendSystemPrompt(systemPrompt, taskAgentAppend);
 
 				const runtimeStartRequest: StartClineSessionRuntimeRequest = {
 					taskId: request.taskId,

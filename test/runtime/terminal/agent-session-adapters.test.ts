@@ -276,6 +276,73 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(getCodexConfigOverrideValues(launch.args, "check_for_update_on_startup")).toEqual(["false"]);
 	});
 
+	it("appends the configured task agent system prompt only to task sessions", async () => {
+		setupTempHome();
+		setKanbanProcessContext();
+		const configDir = join(tempHome ?? "", ".cline", "kanban");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(join(configDir, "config.json"), JSON.stringify({ taskAgentSystemPrompt: "Always run tests." }));
+
+		const claudeLaunch = await prepareAgentLaunch({
+			taskId: "task-1",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			workspaceId: "workspace-1",
+		});
+		expect(getCliFlagValue(claudeLaunch.args, "--append-system-prompt")).toBe("Always run tests.");
+
+		const droidLaunch = await prepareAgentLaunch({
+			taskId: "task-1",
+			agentId: "droid",
+			binary: "droid",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			workspaceId: "workspace-1",
+		});
+		expect(getCliFlagValue(droidLaunch.args, "--append-system-prompt")).toBe("Always run tests.");
+
+		const codexLaunch = await prepareAgentLaunch({
+			taskId: "task-1",
+			agentId: "codex",
+			binary: "codex",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			workspaceId: "workspace-1",
+		});
+		expect(getCodexConfigOverrideValues(codexLaunch.args, "developer_instructions")).toEqual([
+			JSON.stringify("Always run tests."),
+		]);
+
+		const piLaunch = await prepareAgentLaunch({
+			taskId: "task-1",
+			agentId: "pi",
+			binary: "pi",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			workspaceId: "workspace-1",
+		});
+		expect(getCliFlagValue(piLaunch.args, "--append-system-prompt")).toBe("Always run tests.");
+
+		// Home sidebar sessions keep their own append prompt instead.
+		const homeLaunch = await prepareAgentLaunch({
+			taskId: "__home_agent__:workspace-1:claude",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+		});
+		const homeAppend = getCliFlagValue(homeLaunch.args, "--append-system-prompt");
+		expect(homeAppend).toContain("Kanban sidebar agent");
+		expect(homeAppend).not.toContain("Always run tests.");
+	});
+
 	it("disables Codex startup update checks for Kanban-launched sessions", async () => {
 		setupTempHome();
 		const launch = await prepareAgentLaunch({

@@ -480,4 +480,37 @@ describe("RuntimeSettingsDialog", () => {
 		expect(saveConfigMock).not.toHaveBeenCalled();
 		expect(document.body.textContent).toContain("Model concurrency limit must be an integer between 1 and 64");
 	});
+
+	it("saves the task agent system prompt from the general settings", async () => {
+		saveConfigMock.mockClear();
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig, taskAgentSystemPrompt: "" }}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const textarea = document.querySelector<HTMLTextAreaElement>("#task-agent-system-prompt");
+		expect(textarea).toBeInstanceOf(HTMLTextAreaElement);
+		expect(document.body.textContent).toContain("Task Agent System Prompt");
+		await act(async () => {
+			if (!textarea) throw new Error("Missing task agent system prompt field");
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+				textarea,
+				"Always run tests.",
+			);
+			textarea.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		const save = findButtonByText(document.body, "Save");
+		expect(save?.disabled).toBe(false);
+		await act(async () => {
+			save?.click();
+		});
+		expect(saveConfigMock).toHaveBeenCalledWith(
+			expect.objectContaining({ taskAgentSystemPrompt: "Always run tests." }),
+		);
+	});
 });

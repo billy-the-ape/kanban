@@ -6,10 +6,12 @@
 // user extensions and provider configuration.
 import { formatUnsupportedAgentLaunchError, getUnsupportedAgentLaunchOperations } from "../core/agent-capabilities";
 import { PR_CI_HANDOFF_GUIDANCE } from "../prompts/pr-ci-handoff";
+import { resolveTaskAgentSystemPromptAppend } from "../prompts/task-agent-system-prompt";
 import {
 	createScopedHookResources,
 	ensureTextFile,
 	getScopedHookAgentDirectory,
+	hasCliOption,
 	resolveHookContext,
 	withPrompt,
 } from "./agent-launch-helpers";
@@ -107,6 +109,17 @@ export async function preparePiLaunch(input: AgentAdapterLaunchInput): Promise<P
 		extensionPath,
 		modelArgs: modelFlags.args,
 	});
+
+	// Pi appends this text to its own coding-assistant system prompt. An explicit
+	// `--append-system-prompt`/`--system-prompt` in the saved launch args wins.
+	const taskSystemPromptAppend = await resolveTaskAgentSystemPromptAppend(input.taskId);
+	if (
+		taskSystemPromptAppend &&
+		!hasCliOption(args, "--append-system-prompt") &&
+		!hasCliOption(args, "--system-prompt")
+	) {
+		args.push("--append-system-prompt", taskSystemPromptAppend);
+	}
 
 	if (extensionPath) {
 		await ensureTextFile(extensionPath, buildPiHookExtensionSource({ sessionId }));

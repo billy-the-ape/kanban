@@ -2420,6 +2420,8 @@ export const runtimeConfigResponseSchema = z.object({
 	/** PCR-2: the server-rendered conflict-repair template (+ default). */
 	conflictPromptTemplate: z.string().optional(),
 	conflictPromptTemplateDefault: z.string().optional(),
+	/** Global instructions appended to every task agent's system prompt; empty means none. */
+	taskAgentSystemPrompt: z.string().optional(),
 	clineConcurrencyLimit: z.number().int().min(1).max(64).nullable().optional(),
 	contextBudget: runtimeContextBudgetSchema.nullable(),
 	/** B-6: global review lifecycle policy; null means all defaults (off, 2 repair rounds). */
@@ -2446,6 +2448,8 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	openPrPromptTemplate: z.string().optional(),
 	/** PCR-2: conflict-repair template; mirrors the other two. */
 	conflictPromptTemplate: z.string().optional(),
+	/** Blank clears the appended task-agent instructions; `undefined` leaves them untouched. */
+	taskAgentSystemPrompt: z.string().optional(),
 	clineConcurrencyLimit: z.number().int().min(1).max(64).nullable().optional(),
 	contextBudget: runtimeContextBudgetSaveSchema.optional(),
 	/** B-6: `null` clears the stored review policy; `undefined` leaves it untouched. */

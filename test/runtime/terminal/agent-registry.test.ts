@@ -32,6 +32,7 @@ function createRuntimeConfigState(overrides: Partial<RuntimeConfigState> = {}): 
 		openPrPromptTemplateDefault: "pr",
 		conflictPromptTemplate: "conflict",
 		conflictPromptTemplateDefault: "conflict",
+		taskAgentSystemPrompt: "",
 		...overrides,
 	};
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolApprovalRequest, ToolApprovalResult } from "@clinebot/core";
@@ -1222,6 +1222,46 @@ describe("InMemoryClineTaskSessionService", () => {
 				),
 			}),
 		);
+	});
+
+	it("appends the configured task agent system prompt for task sessions", async () => {
+		const home = mkdtempSync(join(tmpdir(), "kanban-cline-task-agent-prompt-"));
+		const previousHome = process.env.HOME;
+		const previousUserProfile = process.env.USERPROFILE;
+		process.env.HOME = home;
+		process.env.USERPROFILE = home;
+		try {
+			const configDir = join(home, ".cline", "kanban");
+			mkdirSync(configDir, { recursive: true });
+			writeFileSync(join(configDir, "config.json"), JSON.stringify({ taskAgentSystemPrompt: "Always run tests." }));
+
+			const { service, runtime } = createTrackedService();
+			await service.startTaskSession({
+				taskId: "task-1",
+				cwd: "/tmp/worktree",
+				prompt: "Implement the feature",
+			});
+			await vi.waitFor(() => {
+				expect(runtime.startTaskSessionMock).toHaveBeenCalledTimes(1);
+			});
+			expect(runtime.startTaskSessionMock).toHaveBeenCalledWith(
+				expect.objectContaining({
+					systemPrompt: expect.stringContaining("Always run tests."),
+				}),
+			);
+		} finally {
+			if (previousHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = previousHome;
+			}
+			if (previousUserProfile === undefined) {
+				delete process.env.USERPROFILE;
+			} else {
+				process.env.USERPROFILE = previousUserProfile;
+			}
+			rmSync(home, { recursive: true, force: true });
+		}
 	});
 
 	it("mirrors runtime prompt resolution, rules, and approval wiring into the SDK start call", async () => {

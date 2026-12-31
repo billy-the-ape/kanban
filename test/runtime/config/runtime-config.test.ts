@@ -8,6 +8,7 @@ import {
 	loadRuntimeConfig,
 	pickBestInstalledAgentIdFromDetected,
 	readGlobalRuntimeClineConcurrencyLimit,
+	readGlobalRuntimeTaskAgentSystemPrompt,
 	readGlobalRuntimeVerificationConfig,
 	saveRuntimeConfig,
 	updateGlobalRuntimeConfig,
@@ -1076,6 +1077,59 @@ describe("AR-5 — default Auto-PR template", () => {
 			});
 		} finally {
 			home.cleanup();
+		}
+	});
+});
+
+describe("Task agent system prompt setting", () => {
+	it("defaults to blank, round-trips, preserves on unrelated saves and clears when blank", async () => {
+		const home = createTempDir("kanban-task-agent-system-prompt-");
+		try {
+			await withTemporaryEnv({ home: home.path }, async () => {
+				const initial = await loadGlobalRuntimeConfig();
+				expect(initial.taskAgentSystemPrompt).toBe("");
+				expect(await readGlobalRuntimeTaskAgentSystemPrompt()).toBe("");
+
+				const configured = await updateGlobalRuntimeConfig(initial, {
+					taskAgentSystemPrompt: "Always run the test suite before committing.",
+				});
+				expect(configured.taskAgentSystemPrompt).toBe("Always run the test suite before committing.");
+				expect(await readGlobalRuntimeTaskAgentSystemPrompt()).toBe("Always run the test suite before committing.");
+
+				const configPath = join(home.path, ".cline", "kanban", "config.json");
+				const persisted = JSON.parse(readFileSync(configPath, "utf8")) as { taskAgentSystemPrompt?: string };
+				expect(persisted.taskAgentSystemPrompt).toBe("Always run the test suite before committing.");
+
+				const unrelated = await updateGlobalRuntimeConfig(configured, { agentAutonomousModeEnabled: false });
+				expect(unrelated.taskAgentSystemPrompt).toBe("Always run the test suite before committing.");
+
+				const cleared = await updateGlobalRuntimeConfig(unrelated, { taskAgentSystemPrompt: "   " });
+				expect(cleared.taskAgentSystemPrompt).toBe("");
+				expect(await readGlobalRuntimeTaskAgentSystemPrompt()).toBe("");
+				const afterClear = JSON.parse(readFileSync(configPath, "utf8")) as { taskAgentSystemPrompt?: string };
+				expect(afterClear.taskAgentSystemPrompt).toBeUndefined();
+			});
+		} finally {
+			home.cleanup();
+		}
+	});
+
+	it("applies project-scoped updates and preserves the value on unrelated saves", async () => {
+		const home = createTempDir("kanban-task-agent-system-prompt-home-");
+		const project = createTempDir("kanban-task-agent-system-prompt-project-");
+		try {
+			await withTemporaryEnv({ home: home.path }, async () => {
+				const configured = await updateRuntimeConfig(project.path, {
+					taskAgentSystemPrompt: "Prefer small commits.",
+				});
+				expect(configured.taskAgentSystemPrompt).toBe("Prefer small commits.");
+				const unrelated = await updateRuntimeConfig(project.path, { shortcuts: [] });
+				expect(unrelated.taskAgentSystemPrompt).toBe("Prefer small commits.");
+				expect((await loadRuntimeConfig(project.path)).taskAgentSystemPrompt).toBe("Prefer small commits.");
+			});
+		} finally {
+			home.cleanup();
+			project.cleanup();
 		}
 	});
 });
