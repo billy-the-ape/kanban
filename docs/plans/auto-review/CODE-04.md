@@ -52,7 +52,7 @@ Use deterministic fake executables/runners and synthetic repositories/diffs:
 4. Timeout, cancellation, bounded output, cleanup, and head-change handling work.
 5. Direct `llama-swap` configuration is used; `ai-gateway` is not called.
 6. Final JSON normalization rejects intermediate/truncated output and preserves Markdown/structured fields.
-7. Missing binary/assets/endpoint or un audited harness produces a visible blocker without fallback.
+7. Missing binary/assets/endpoint or unaudited harness produces a visible blocker without fallback.
 8. No live inference or GitHub write is required by CI tests.
 
 ## Deployment and rollback
