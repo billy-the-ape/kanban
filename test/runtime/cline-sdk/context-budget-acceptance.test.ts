@@ -144,6 +144,7 @@ vi.mock("@clinebot/core", async (importOriginal) => {
 vi.mock("../../../src/config/runtime-config", () => ({
 	readGlobalRuntimeClineConcurrencyLimit: async () => null,
 	readGlobalRuntimeContextBudget: runtimeConfigMocks.readGlobalRuntimeContextBudget,
+	readGlobalRuntimeTaskAgentSystemPrompt: async () => "",
 }));
 
 vi.mock("../../../src/workspace/turn-checkpoints.js", () => ({
