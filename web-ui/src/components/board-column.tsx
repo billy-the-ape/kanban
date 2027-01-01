@@ -1,6 +1,6 @@
 import { Droppable } from "@hello-pangea/dnd";
-import { FoldHorizontal, Play, Plus, Trash2, UnfoldHorizontal } from "lucide-react";
-import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { FoldHorizontal, Play, Plus, Search, Trash2, UnfoldHorizontal, X } from "lucide-react";
+import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useLocalStorage } from "react-use";
 import { BoardCard } from "@/components/board-card";
 import { Button } from "@/components/ui/button";
@@ -15,8 +15,11 @@ import {
 } from "@/state/drag-rules";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import type { BoardCard as BoardCardModel, BoardColumnId, BoardColumn as BoardColumnModel } from "@/types";
+import { useDebouncedEffect } from "@/utils/react-use";
 import { cn } from "./ui/cn";
 import { Tooltip } from "./ui/tooltip";
+
+const SEARCH_DEBOUNCE_MS = 500;
 
 export function BoardColumn({
 	column,
@@ -98,16 +101,45 @@ export function BoardColumn({
 	const canStartAllTasks = column.id === "backlog" && onStartAllTasks;
 	const canClearTrash = column.id === "trash" && onClearTrash;
 	const cardDropType = "CARD";
-	const isDropDisabled = isCardDropDisabled(column.id, activeDragSourceColumnId ?? null, {
-		activeDragTaskId,
-		canReturnActiveDragTaskToBacklog: activeDragTaskId
-			? canReturnQueuedTaskToBacklog(taskSessions[activeDragTaskId])
-			: false,
-		programmaticCardMoveInFlight,
-		isActiveDragTaskSessionRunning: activeDragTaskId
-			? isTaskSessionRunning(taskSessions[activeDragTaskId])
-			: undefined,
-	});
+
+	const [isSearchExpanded, setIsSearchExpanded] = useState(false);
+	const [searchInput, setSearchInput] = useState("");
+	const [searchQuery, setSearchQuery] = useState("");
+	const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+	useDebouncedEffect(
+		() => {
+			setSearchQuery(searchInput);
+		},
+		SEARCH_DEBOUNCE_MS,
+		[searchInput],
+	);
+
+	const normalizedSearchQuery = searchQuery.trim().toLowerCase();
+	const isSearchFiltering = normalizedSearchQuery.length > 0;
+	const visibleCards = useMemo(() => {
+		if (!isSearchFiltering) {
+			return column.cards;
+		}
+		return column.cards.filter(
+			(card) =>
+				card.title.toLowerCase().includes(normalizedSearchQuery) ||
+				card.prompt.toLowerCase().includes(normalizedSearchQuery),
+		);
+	}, [column.cards, isSearchFiltering, normalizedSearchQuery]);
+
+	const isDropDisabled =
+		isSearchFiltering ||
+		isCardDropDisabled(column.id, activeDragSourceColumnId ?? null, {
+			activeDragTaskId,
+			canReturnActiveDragTaskToBacklog: activeDragTaskId
+				? canReturnQueuedTaskToBacklog(taskSessions[activeDragTaskId])
+				: false,
+			programmaticCardMoveInFlight,
+			isActiveDragTaskSessionRunning: activeDragTaskId
+				? isTaskSessionRunning(taskSessions[activeDragTaskId])
+				: undefined,
+		});
 	const createTaskButtonText = (
 		<span className="inline-flex items-center gap-1.5">
 			<span>Create task</span>
@@ -133,6 +165,33 @@ export function BoardColumn({
 			},
 		},
 	);
+
+	useEffect(() => {
+		if (isCollapsed) {
+			// Collapsing a column also clears and collapses its search.
+			setIsSearchExpanded(false);
+			setSearchInput("");
+			setSearchQuery("");
+			return;
+		}
+		if (isSearchExpanded) {
+			searchInputRef.current?.focus();
+		}
+	}, [isCollapsed, isSearchExpanded]);
+
+	const clearSearch = () => {
+		setIsSearchExpanded(false);
+		setSearchInput("");
+		setSearchQuery("");
+	};
+
+	const handleSearchToggle = () => {
+		if (isSearchExpanded) {
+			clearSearch();
+			return;
+		}
+		setIsSearchExpanded(true);
+	};
 
 	return (
 		<section
@@ -183,6 +242,19 @@ export function BoardColumn({
 								/>
 							) : null}
 
+							{!isCollapsed && (
+								<Tooltip content={isSearchExpanded ? "Clear search" : `Search ${column.title}`}>
+									<button
+										type="button"
+										className="cursor-pointer"
+										onClick={handleSearchToggle}
+										aria-label={isSearchExpanded ? "Clear search" : `Search ${column.title}`}
+									>
+										{isSearchExpanded ? <X size={14} /> : <Search size={14} />}
+									</button>
+								</Tooltip>
+							)}
+
 							{!isMobile && (
 								<Tooltip content={isCollapsed ? null : `Collapse ${column.title}`}>
 									<button
@@ -197,6 +269,19 @@ export function BoardColumn({
 						</div>
 					</div>
 				</Tooltip>
+				{!isCollapsed && isSearchExpanded && (
+					<div className="px-3 pb-2">
+						<input
+							ref={searchInputRef}
+							type="text"
+							value={searchInput}
+							onChange={(event) => setSearchInput(event.target.value)}
+							placeholder="Filter by title or prompt"
+							aria-label={`Filter ${column.title}`}
+							className="w-full rounded-md border border-border bg-surface-2 px-2 py-1.5 text-sm text-text-primary placeholder:text-text-tertiary focus-visible:outline-2 focus-visible:outline-accent"
+						/>
+					</div>
+				)}
 				{!isCollapsed && (
 					<Droppable droppableId={column.id} type={cardDropType} isDropDisabled={isDropDisabled}>
 						{(cardProvided) => (
@@ -216,7 +301,7 @@ export function BoardColumn({
 								{(() => {
 									const items: ReactNode[] = [];
 									let draggableIndex = 0;
-									for (const card of column.cards) {
+									for (const card of visibleCards) {
 										if (column.id === "backlog" && editingTaskId === card.id) {
 											items.push(
 												<div
@@ -235,6 +320,7 @@ export function BoardColumn({
 												key={card.id}
 												card={card}
 												index={draggableIndex}
+												isDragDisabled={isSearchFiltering}
 												columnId={column.id}
 												sessionSummary={taskSessions[card.id]}
 												phaseSummary={taskPhases?.[card.id]}

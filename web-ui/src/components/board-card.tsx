@@ -255,6 +255,7 @@ export function BoardCard({
 	columnId,
 	sessionSummary,
 	selected = false,
+	isDragDisabled = false,
 	onClick,
 	onStart,
 	onResumeTask,
@@ -285,6 +286,8 @@ export function BoardCard({
 	columnId: BoardColumnId;
 	sessionSummary?: RuntimeTaskSessionSummary;
 	selected?: boolean;
+	/** Disables dragging while a column filter hides sibling cards (drag indexes map to unfiltered lists). */
+	isDragDisabled?: boolean;
 	onClick?: () => void;
 	onStart?: (taskId: string) => void;
 	/** Sends "Resume" to the task's chat to resume a paused In Progress session. */
@@ -534,7 +537,7 @@ export function BoardCard({
 	}, [agentOverrideLabel, modelOverrideLabel]);
 
 	return (
-		<Draggable draggableId={card.id} index={index} isDragDisabled={false}>
+		<Draggable draggableId={card.id} index={index} isDragDisabled={isDragDisabled}>
 			{(provided, snapshot) => {
 				const isDragging = snapshot.isDragging;
 				const draggableContent = (
