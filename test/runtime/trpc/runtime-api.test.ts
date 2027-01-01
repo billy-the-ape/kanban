@@ -271,6 +271,7 @@ function createRuntimeConfigState(): RuntimeConfigState {
 		openPrPromptTemplateDefault: "pr",
 		conflictPromptTemplate: "conflict",
 		conflictPromptTemplateDefault: "conflict",
+		taskAgentSystemPrompt: "",
 		globalConfigPath: "/tmp/global-config.json",
 		projectConfigPath: "/tmp/project-config.json",
 	};

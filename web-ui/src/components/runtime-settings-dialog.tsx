@@ -451,6 +451,7 @@ export function RuntimeSettingsDialog({
 	const [commitPromptTemplate, setCommitPromptTemplate] = useState("");
 	const [openPrPromptTemplate, setOpenPrPromptTemplate] = useState("");
 	const [conflictPromptTemplate, setConflictPromptTemplate] = useState("");
+	const [taskAgentSystemPrompt, setTaskAgentSystemPrompt] = useState("");
 	const [selectedPromptVariant, setSelectedPromptVariant] = useState<PromptTemplateVariant>("commit");
 	const [copiedVariableToken, setCopiedVariableToken] = useState<string | null>(null);
 	const [saveError, setSaveError] = useState<string | null>(null);
@@ -547,6 +548,7 @@ export function RuntimeSettingsDialog({
 	const initialCommitPromptTemplate = config?.commitPromptTemplate ?? "";
 	const initialOpenPrPromptTemplate = config?.openPrPromptTemplate ?? "";
 	const initialConflictPromptTemplate = config?.conflictPromptTemplate ?? "";
+	const initialTaskAgentSystemPrompt = config?.taskAgentSystemPrompt ?? "";
 	const clineSettings = useRuntimeSettingsClineController({
 		open,
 		workspaceId,
@@ -605,7 +607,9 @@ export function RuntimeSettingsDialog({
 		}
 		return (
 			normalizeTemplateForComparison(conflictPromptTemplate) !==
-			normalizeTemplateForComparison(initialConflictPromptTemplate)
+				normalizeTemplateForComparison(initialConflictPromptTemplate) ||
+			normalizeTemplateForComparison(taskAgentSystemPrompt) !==
+				normalizeTemplateForComparison(initialTaskAgentSystemPrompt)
 		);
 	}, [
 		agentAutonomousModeEnabled,
@@ -623,12 +627,14 @@ export function RuntimeSettingsDialog({
 		initialReadyForReviewNotificationsEnabled,
 		initialSelectedAgentId,
 		initialShortcuts,
+		initialTaskAgentSystemPrompt,
 		initialThemeId,
 		conflictPromptTemplate,
 		openPrPromptTemplate,
 		readyForReviewNotificationsEnabled,
 		selectedAgentId,
 		shortcuts,
+		taskAgentSystemPrompt,
 	]);
 
 	useEffect(() => {
@@ -645,6 +651,7 @@ export function RuntimeSettingsDialog({
 		setCommitPromptTemplate(config?.commitPromptTemplate ?? "");
 		setOpenPrPromptTemplate(config?.openPrPromptTemplate ?? "");
 		setConflictPromptTemplate(config?.conflictPromptTemplate ?? "");
+		setTaskAgentSystemPrompt(config?.taskAgentSystemPrompt ?? "");
 		setSaveError(null);
 	}, [
 		config?.clineConcurrencyLimit,
@@ -652,6 +659,7 @@ export function RuntimeSettingsDialog({
 		config?.commitPromptTemplate,
 		config?.openPrPromptTemplate,
 		config?.conflictPromptTemplate,
+		config?.taskAgentSystemPrompt,
 		config?.readyForReviewNotificationsEnabled,
 		config?.reliableCompletion?.enabled,
 		config?.selectedAgentId,
@@ -851,6 +859,7 @@ export function RuntimeSettingsDialog({
 			commitPromptTemplate,
 			openPrPromptTemplate,
 			conflictPromptTemplate,
+			taskAgentSystemPrompt,
 			// B-10.6: send the reliable completion master switch only when the
 			// operator toggled it; the runtime expands it into the underlying
 			// review/verification/delivery/dispatch policies in the same save.
@@ -994,6 +1003,28 @@ export function RuntimeSettingsDialog({
 							while Pi runs shell commands or sleeps. Applies to every Cline turn and every Pi coding turn Kanban
 							starts, including follow-ups from task chat and PR feedback. Typing directly into a card's own
 							terminal is not throttled here.
+						</p>
+					</div>
+
+					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
+						<label
+							htmlFor="task-agent-system-prompt"
+							className="block text-text-primary font-semibold text-[12px] mb-2"
+						>
+							Task Agent System Prompt
+						</label>
+						<textarea
+							id="task-agent-system-prompt"
+							value={taskAgentSystemPrompt}
+							onChange={(event) => setTaskAgentSystemPrompt(event.target.value)}
+							placeholder="Optional instructions appended to every task agent's system prompt"
+							disabled={controlsDisabled}
+							rows={4}
+							className="w-full rounded-md border border-border bg-surface-2 px-2 py-1.5 text-[13px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none"
+						/>
+						<p className="text-text-secondary text-[12px] mt-2 mb-0">
+							Appended to the system prompt of every task agent session (Cline, Claude, Codex, Droid, Kiro, and
+							Pi) when the session starts. Leave blank to append nothing.
 						</p>
 					</div>
 

@@ -38,6 +38,8 @@ interface RuntimeGlobalConfigFileShape {
 	openPrPromptTemplate?: string;
 	/** PCR-2: server-rendered conflict-repair template (global, like the other two). */
 	conflictPromptTemplate?: string;
+	/** Operator-authored instructions appended to every task agent's system prompt; blank means none. */
+	taskAgentSystemPrompt?: string;
 	clineConcurrencyLimit?: number | null;
 	contextBudget?: RuntimeContextBudget;
 	reviewPolicy?: RuntimeReviewPolicySave;
@@ -73,6 +75,8 @@ export interface RuntimeConfigState {
 	/** PCR-2: the conflict-repair template and its shipped default. */
 	conflictPromptTemplate: string;
 	conflictPromptTemplateDefault: string;
+	/** Global task-agent instructions appended to each agent system prompt; "" means nothing is appended. */
+	taskAgentSystemPrompt: string;
 	/** Maximum Cline turns per endpoint/model; null or absent discovers server slots (fallback 1). */
 	clineConcurrencyLimit?: number | null;
 	/** B-2.9: global context budget settings; absent means all defaults. */
@@ -102,6 +106,8 @@ export interface RuntimeConfigUpdateInput {
 	openPrPromptTemplate?: string;
 	/** PCR-2: conflict-repair template; mirrors the commit/PR templates. */
 	conflictPromptTemplate?: string;
+	/** Blank clears the appended task-agent instructions; undefined preserves the setting. */
+	taskAgentSystemPrompt?: string;
 	/** Null restores automatic capacity discovery; undefined preserves the setting. */
 	clineConcurrencyLimit?: number | null;
 	/** B-2.9: `null` clears all context budget settings; `undefined` leaves them untouched. */
@@ -361,6 +367,14 @@ function normalizePromptTemplate(value: unknown, fallback: string): string {
 	return normalized.length > 0 ? value : fallback;
 }
 
+/** Blank or missing means no task-agent system prompt is appended. */
+function normalizeTaskAgentSystemPrompt(value: unknown): string {
+	if (typeof value !== "string") {
+		return "";
+	}
+	return value.trim().length > 0 ? value : "";
+}
+
 function normalizeBoolean(value: unknown, fallback: boolean): boolean {
 	if (typeof value === "boolean") {
 		return value;
@@ -389,6 +403,16 @@ function validateClineConcurrencyLimit(value: number | null | undefined): void {
 export async function readGlobalRuntimeClineConcurrencyLimit(): Promise<number | null> {
 	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
 	return normalizeClineConcurrencyLimit(config?.clineConcurrencyLimit);
+}
+
+/**
+ * Reads only the task-agent system prompt append text from the global runtime
+ * config, without the agent auto-selection side effects of loadGlobalRuntimeConfig,
+ * so task session launch paths can call it on hot paths.
+ */
+export async function readGlobalRuntimeTaskAgentSystemPrompt(): Promise<string> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	return normalizeTaskAgentSystemPrompt(config?.taskAgentSystemPrompt);
 }
 
 function normalizeContextBudgetTokenField(value: unknown): number | undefined {
@@ -1175,6 +1199,7 @@ function toRuntimeConfigState({
 			DEFAULT_CONFLICT_PROMPT_TEMPLATE,
 		),
 		conflictPromptTemplateDefault: DEFAULT_CONFLICT_PROMPT_TEMPLATE,
+		taskAgentSystemPrompt: normalizeTaskAgentSystemPrompt(globalConfig?.taskAgentSystemPrompt),
 		clineConcurrencyLimit: normalizeClineConcurrencyLimit(globalConfig?.clineConcurrencyLimit),
 		contextBudget: normalizeContextBudget(globalConfig?.contextBudget),
 		reviewPolicy: normalizeReviewPolicy(globalConfig?.reviewPolicy),
@@ -1205,6 +1230,8 @@ async function writeRuntimeGlobalConfigFile(
 		openPrPromptTemplate?: string;
 		/** PCR-2: conflict-repair template (global, like the other two). */
 		conflictPromptTemplate?: string;
+		/** Blank clears the stored append text; `undefined` preserves the existing one. */
+		taskAgentSystemPrompt?: string;
 		clineConcurrencyLimit?: number | null;
 		/** B-2.9: `null` clears the stored context budget; `undefined` preserves the existing one. Null fields clear individual settings (normalized before write). */
 		contextBudget?: RuntimeContextBudgetSave | null;
@@ -1284,6 +1311,18 @@ async function writeRuntimeGlobalConfigFile(
 	}
 	if (hasOwnKey(existing, "conflictPromptTemplate") || conflictPromptTemplate !== DEFAULT_CONFLICT_PROMPT_TEMPLATE) {
 		payload.conflictPromptTemplate = conflictPromptTemplate;
+	}
+	const taskAgentSystemPrompt =
+		config.taskAgentSystemPrompt === undefined
+			? undefined
+			: normalizeTaskAgentSystemPrompt(config.taskAgentSystemPrompt);
+	if (taskAgentSystemPrompt !== undefined) {
+		// A blank value clears the setting by omitting the key.
+		if (taskAgentSystemPrompt) {
+			payload.taskAgentSystemPrompt = taskAgentSystemPrompt;
+		}
+	} else if (existing?.taskAgentSystemPrompt) {
+		payload.taskAgentSystemPrompt = normalizeTaskAgentSystemPrompt(existing.taskAgentSystemPrompt);
 	}
 	if (config.clineConcurrencyLimit !== undefined) {
 		payload.clineConcurrencyLimit = normalizeClineConcurrencyLimit(config.clineConcurrencyLimit);
@@ -1483,6 +1522,7 @@ function createRuntimeConfigStateFromValues(input: {
 	openPrPromptTemplate: string;
 	/** PCR-2: conflict-repair template. */
 	conflictPromptTemplate?: string;
+	taskAgentSystemPrompt?: string;
 	clineConcurrencyLimit?: number | null;
 	contextBudget?: RuntimeContextBudgetSave | null;
 	reviewPolicy?: RuntimeReviewPolicySave | null;
@@ -1511,6 +1551,7 @@ function createRuntimeConfigStateFromValues(input: {
 		commitPromptTemplateDefault: DEFAULT_COMMIT_PROMPT_TEMPLATE,
 		openPrPromptTemplateDefault: DEFAULT_OPEN_PR_PROMPT_TEMPLATE,
 		conflictPromptTemplateDefault: DEFAULT_CONFLICT_PROMPT_TEMPLATE,
+		taskAgentSystemPrompt: normalizeTaskAgentSystemPrompt(input.taskAgentSystemPrompt),
 		clineConcurrencyLimit: normalizeClineConcurrencyLimit(input.clineConcurrencyLimit),
 		contextBudget: normalizeContextBudget(input.contextBudget),
 		reviewPolicy: normalizeReviewPolicy(input.reviewPolicy),
@@ -1607,6 +1648,7 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		commitPromptTemplate: current.commitPromptTemplate,
 		openPrPromptTemplate: current.openPrPromptTemplate,
 		conflictPromptTemplate: current.conflictPromptTemplate,
+		taskAgentSystemPrompt: current.taskAgentSystemPrompt,
 		clineConcurrencyLimit: current.clineConcurrencyLimit,
 		contextBudget: current.contextBudget,
 		reviewPolicy: current.reviewPolicy,
@@ -1649,6 +1691,8 @@ export async function saveRuntimeConfig(
 		openPrPromptTemplate: string;
 		/** PCR-2: conflict-repair template (optional; omission follows the commit-template omission behavior). */
 		conflictPromptTemplate?: string;
+		/** Omission preserves the stored task-agent append text. */
+		taskAgentSystemPrompt?: string;
 		clineConcurrencyLimit?: number | null;
 		contextBudget?: RuntimeContextBudgetSave | null;
 		reviewPolicy?: RuntimeReviewPolicySave | null;
@@ -1665,6 +1709,12 @@ export async function saveRuntimeConfig(
 	validateGitDeliveryPolicy(config.gitDeliveryPolicy);
 	const { globalConfigPath, projectConfigPath } = resolveRuntimeConfigPaths(cwd);
 	return await lockedFileSystem.withLocks(getRuntimeConfigLockRequests(cwd), async () => {
+		const taskAgentSystemPrompt =
+			config.taskAgentSystemPrompt === undefined
+				? normalizeTaskAgentSystemPrompt(
+						(await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(globalConfigPath))?.taskAgentSystemPrompt,
+					)
+				: normalizeTaskAgentSystemPrompt(config.taskAgentSystemPrompt);
 		await writeRuntimeGlobalConfigFile(globalConfigPath, {
 			selectedAgentId: config.selectedAgentId,
 			selectedShortcutLabel: config.selectedShortcutLabel,
@@ -1673,6 +1723,7 @@ export async function saveRuntimeConfig(
 			commitPromptTemplate: config.commitPromptTemplate,
 			openPrPromptTemplate: config.openPrPromptTemplate,
 			conflictPromptTemplate: config.conflictPromptTemplate,
+			taskAgentSystemPrompt,
 			clineConcurrencyLimit: config.clineConcurrencyLimit,
 			contextBudget: config.contextBudget,
 			reviewPolicy: config.reviewPolicy,
@@ -1708,6 +1759,7 @@ export async function saveRuntimeConfig(
 			verification: config.verification,
 			gitDeliveryPolicy: config.gitDeliveryPolicy,
 			conflictPromptTemplate: config.conflictPromptTemplate,
+			taskAgentSystemPrompt,
 		});
 	});
 }
@@ -1759,6 +1811,10 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			commitPromptTemplate: updates.commitPromptTemplate ?? current.commitPromptTemplate,
 			openPrPromptTemplate: updates.openPrPromptTemplate ?? current.openPrPromptTemplate,
 			conflictPromptTemplate: updates.conflictPromptTemplate ?? current.conflictPromptTemplate,
+			taskAgentSystemPrompt:
+				updates.taskAgentSystemPrompt === undefined
+					? current.taskAgentSystemPrompt
+					: normalizeTaskAgentSystemPrompt(updates.taskAgentSystemPrompt),
 			clineConcurrencyLimit:
 				updates.clineConcurrencyLimit === undefined ? current.clineConcurrencyLimit : updates.clineConcurrencyLimit,
 			contextBudget: mergedContextBudget === undefined ? current.contextBudget : mergedContextBudget,
@@ -1779,6 +1835,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.commitPromptTemplate !== current.commitPromptTemplate ||
 			nextConfig.openPrPromptTemplate !== current.openPrPromptTemplate ||
 			nextConfig.conflictPromptTemplate !== current.conflictPromptTemplate ||
+			nextConfig.taskAgentSystemPrompt !== current.taskAgentSystemPrompt ||
 			!areRuntimeProjectShortcutsEqual(nextConfig.shortcuts, current.shortcuts) ||
 			(nextConfig.clineConcurrencyLimit ?? null) !== (current.clineConcurrencyLimit ?? null) ||
 			!areRuntimeContextBudgetsEqual(nextConfig.contextBudget, current.contextBudget) ||
@@ -1800,6 +1857,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			commitPromptTemplate: nextConfig.commitPromptTemplate,
 			openPrPromptTemplate: nextConfig.openPrPromptTemplate,
 			conflictPromptTemplate: nextConfig.conflictPromptTemplate,
+			taskAgentSystemPrompt: nextConfig.taskAgentSystemPrompt,
 			clineConcurrencyLimit: updates.clineConcurrencyLimit,
 			contextBudget: updates.contextBudget === undefined ? undefined : mergedContextBudget,
 			reviewPolicy: updates.reviewPolicy === undefined ? undefined : mergedReviewPolicy,
@@ -1830,6 +1888,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			commitPromptTemplate: nextConfig.commitPromptTemplate,
 			openPrPromptTemplate: nextConfig.openPrPromptTemplate,
 			conflictPromptTemplate: nextConfig.conflictPromptTemplate,
+			taskAgentSystemPrompt: nextConfig.taskAgentSystemPrompt,
 			clineConcurrencyLimit: nextConfig.clineConcurrencyLimit,
 			contextBudget: nextConfig.contextBudget,
 			reviewPolicy: nextConfig.reviewPolicy,
@@ -1884,6 +1943,10 @@ export async function updateGlobalRuntimeConfig(
 				commitPromptTemplate: updates.commitPromptTemplate ?? current.commitPromptTemplate,
 				openPrPromptTemplate: updates.openPrPromptTemplate ?? current.openPrPromptTemplate,
 				conflictPromptTemplate: updates.conflictPromptTemplate ?? current.conflictPromptTemplate,
+				taskAgentSystemPrompt:
+					updates.taskAgentSystemPrompt === undefined
+						? current.taskAgentSystemPrompt
+						: normalizeTaskAgentSystemPrompt(updates.taskAgentSystemPrompt),
 				clineConcurrencyLimit:
 					updates.clineConcurrencyLimit === undefined
 						? current.clineConcurrencyLimit
@@ -1906,6 +1969,7 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.commitPromptTemplate !== current.commitPromptTemplate ||
 				nextConfig.openPrPromptTemplate !== current.openPrPromptTemplate ||
 				nextConfig.conflictPromptTemplate !== current.conflictPromptTemplate ||
+				nextConfig.taskAgentSystemPrompt !== current.taskAgentSystemPrompt ||
 				(nextConfig.clineConcurrencyLimit ?? null) !== (current.clineConcurrencyLimit ?? null) ||
 				!areRuntimeContextBudgetsEqual(nextConfig.contextBudget, current.contextBudget) ||
 				!areRuntimeReviewPoliciesEqual(nextConfig.reviewPolicy, current.reviewPolicy) ||
@@ -1925,6 +1989,7 @@ export async function updateGlobalRuntimeConfig(
 				commitPromptTemplate: nextConfig.commitPromptTemplate,
 				openPrPromptTemplate: nextConfig.openPrPromptTemplate,
 				conflictPromptTemplate: nextConfig.conflictPromptTemplate,
+				taskAgentSystemPrompt: nextConfig.taskAgentSystemPrompt,
 				clineConcurrencyLimit: updates.clineConcurrencyLimit,
 				contextBudget: updates.contextBudget === undefined ? undefined : mergedContextBudget,
 				reviewPolicy: updates.reviewPolicy === undefined ? undefined : mergedReviewPolicy,
@@ -1947,6 +2012,7 @@ export async function updateGlobalRuntimeConfig(
 				commitPromptTemplate: nextConfig.commitPromptTemplate,
 				openPrPromptTemplate: nextConfig.openPrPromptTemplate,
 				conflictPromptTemplate: nextConfig.conflictPromptTemplate,
+				taskAgentSystemPrompt: nextConfig.taskAgentSystemPrompt,
 				clineConcurrencyLimit: nextConfig.clineConcurrencyLimit,
 				contextBudget: nextConfig.contextBudget,
 				reviewPolicy: nextConfig.reviewPolicy,

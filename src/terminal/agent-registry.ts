@@ -186,6 +186,7 @@ export function buildRuntimeConfigResponse(
 		// settings dialog edits it like the other two.
 		conflictPromptTemplate: runtimeConfig.conflictPromptTemplate,
 		conflictPromptTemplateDefault: runtimeConfig.conflictPromptTemplateDefault,
+		taskAgentSystemPrompt: runtimeConfig.taskAgentSystemPrompt,
 		clineConcurrencyLimit: runtimeConfig.clineConcurrencyLimit ?? null,
 		contextBudget: runtimeConfig.contextBudget ?? null,
 		reviewPolicy: runtimeConfig.reviewPolicy ?? null,

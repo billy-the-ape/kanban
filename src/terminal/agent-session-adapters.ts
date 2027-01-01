@@ -10,6 +10,7 @@ import type {
 } from "../core/api-contract";
 import { quoteShellArg } from "../core/shell";
 import { resolveHomeAgentAppendSystemPrompt } from "../prompts/append-system-prompt";
+import { resolveTaskAgentSystemPromptAppend } from "../prompts/task-agent-system-prompt";
 import {
 	buildHooksCommandParts,
 	createScopedHookResources,
@@ -315,7 +316,8 @@ const claudeAdapter: AgentSessionAdapter = {
 		const env: Record<string, string | undefined> = {
 			FORCE_HYPERLINK: "1",
 		};
-		const appendedSystemPrompt = resolveHomeAgentAppendSystemPrompt(input.taskId);
+		const appendedSystemPrompt =
+			resolveHomeAgentAppendSystemPrompt(input.taskId) ?? (await resolveTaskAgentSystemPromptAppend(input.taskId));
 		if (input.autonomousModeEnabled) {
 			// Auto mode is gated behind this env var on Bedrock/Vertex/Foundry; the Anthropic API ignores it.
 			env.CLAUDE_CODE_ENABLE_AUTO_MODE = "1";
@@ -441,7 +443,8 @@ const codexAdapter: AgentSessionAdapter = {
 		const env: Record<string, string | undefined> = {};
 		const binary = input.binary;
 		let deferredStartupInput: string | undefined;
-		const appendedSystemPrompt = resolveHomeAgentAppendSystemPrompt(input.taskId);
+		const appendedSystemPrompt =
+			resolveHomeAgentAppendSystemPrompt(input.taskId) ?? (await resolveTaskAgentSystemPromptAppend(input.taskId));
 
 		if (!hasCodexConfigOverride(codexArgs, "check_for_update_on_startup")) {
 			codexArgs.push("-c", "check_for_update_on_startup=false");
@@ -803,7 +806,8 @@ const droidAdapter: AgentSessionAdapter = {
 			}
 		}
 
-		const appendedSystemPrompt = resolveHomeAgentAppendSystemPrompt(input.taskId);
+		const appendedSystemPrompt =
+			resolveHomeAgentAppendSystemPrompt(input.taskId) ?? (await resolveTaskAgentSystemPromptAppend(input.taskId));
 		if (
 			appendedSystemPrompt &&
 			!hasCliOption(args, "--append-system-prompt") &&
@@ -838,7 +842,8 @@ const kiroAdapter: AgentSessionAdapter = {
 		}
 
 		const hooks = resolveHookContext(input);
-		const appendedSystemPrompt = resolveHomeAgentAppendSystemPrompt(input.taskId);
+		const appendedSystemPrompt =
+			resolveHomeAgentAppendSystemPrompt(input.taskId) ?? (await resolveTaskAgentSystemPromptAppend(input.taskId));
 		// Kiro has no flag for a planning or autonomous mode (the read-only
 		// behaviour below is instructed, not enforced), and its agent definitions live
 		// in a directory Kiro owns. The generated file is still named per task so two
