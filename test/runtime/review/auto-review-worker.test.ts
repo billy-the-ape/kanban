@@ -216,6 +216,22 @@ describe("prompt rendering", () => {
 		}
 	});
 
+	it("allows empty ci_summary (PR with no CI checks)", () => {
+		const result = renderAutoReviewPrompt("CI: {{ci_summary}}", {
+			pr_url: "url",
+			repository: "repo",
+			head_branch: "branch",
+			base_branch: "base",
+			head_sha: "sha",
+			base_sha: "base",
+			ci_summary: "", // empty: no CI checks
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.prompt).toBe("CI: ");
+		}
+	});
+
 	it("leaves unknown tokens untouched", () => {
 		const result = renderAutoReviewPrompt("Hello {{unknown}}", {
 			pr_url: "url",

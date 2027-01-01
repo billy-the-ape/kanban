@@ -48,11 +48,18 @@ export function renderAutoReviewPrompt(
 	template: string,
 	variables: Record<string, string>,
 ): { ok: true; prompt: string } | { ok: false; error: string } {
-	const required = ["pr_url", "repository", "head_branch", "base_branch", "head_sha", "base_sha", "ci_summary"];
+	const required = ["pr_url", "repository", "head_branch", "base_branch", "head_sha", "base_sha"];
+	// ci_summary is intentionally NOT required: a PR with no CI checks has
+	// an empty summary, which is valid context (not a missing value).
 	for (const key of required) {
 		if (!(key in variables) || variables[key] === "") {
 			return { ok: false, error: `missing required prompt variable: ${key}` };
 		}
+	}
+	// ci_summary must be present (even if empty) so the template token is
+	// substituted; if absent, treat it as an empty string.
+	if (!("ci_summary" in variables)) {
+		variables.ci_summary = "";
 	}
 	let rendered = template;
 	for (const [key, value] of Object.entries(variables)) {
