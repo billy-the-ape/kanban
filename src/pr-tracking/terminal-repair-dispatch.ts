@@ -207,10 +207,14 @@ async function sendPreparedTerminalRepair(
 	const agentName = agentId === "pi" ? "Pi" : agentId === "opencode" ? "OpenCode" : "Vibe";
 	const isReady = (summary: RuntimeTaskSessionSummary | null) => {
 		if (agentId === "pi") return isReadyPi(summary, manager, taskId);
-		// A resumed session (resumeFromTrash) is parked as awaiting_review with
-		// reviewReason "attention", not "hook". Both reasons mean the session is
-		// idle with a live process and can accept a pasted repair prompt.
-		const idleReviewReason = summary?.reviewReason === "hook" || summary?.reviewReason === "attention";
+		// A trash resume parks as awaiting_review/attention with no hook activity.
+		// OpenCode permission parks use the same reason but must not receive a pasted prompt.
+		const notificationType = summary?.latestHookActivity?.notificationType;
+		const idleReviewReason =
+			summary?.reviewReason === "hook" ||
+			(summary?.reviewReason === "attention" &&
+				notificationType !== "permission.asked" &&
+				notificationType !== "permission_prompt");
 		if (agentId === "opencode") {
 			return (
 				summary?.agentId === "opencode" &&
