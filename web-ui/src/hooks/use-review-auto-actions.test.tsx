@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskGitAction } from "@/git-actions/build-task-git-action-prompt";
 import { useReviewAutoActions } from "@/hooks/use-review-auto-actions";
 import type { RuntimeTaskPullRequest, RuntimeTaskSessionSummary } from "@/runtime/types";
-import { resetWorkspaceMetadataStore, setTaskWorkspaceSnapshot } from "@/stores/workspace-metadata-store";
+import {
+	replaceWorkspaceMetadata,
+	resetWorkspaceMetadataStore,
+	setTaskWorkspaceSnapshot,
+} from "@/stores/workspace-metadata-store";
 import type { BoardColumnId, BoardData, ReviewTaskWorkspaceSnapshot } from "@/types";
 
 function createBoard(autoReviewEnabled: boolean): BoardData {
@@ -509,6 +513,106 @@ describe("useReviewAutoActions", () => {
 		expect(runAutoReviewGitAction).toHaveBeenCalledTimes(1);
 		expect(runAutoReviewGitAction).toHaveBeenCalledWith("task-1", "pr");
 	});
+
+	it("sends Auto-PR once for a committed-only task and does not complete without a linked PR", async () => {
+		const runAutoReviewGitAction = vi.fn(async () => true);
+		const requestCompleteTask = vi.fn(async () => {});
+		const board = createBoardWithPrMode();
+		const metadata = {
+			homeGitSummary: null,
+			homeGitStateVersion: 0,
+			taskWorkspaces: [
+				{
+					taskId: "task-1",
+					path: "/tmp/task-1",
+					exists: true,
+					baseRef: "main",
+					branch: "task-1",
+					isDetached: false,
+					headCommit: "committed-head",
+					changedFiles: 0,
+					hasCommittedChanges: false,
+					additions: 0,
+					deletions: 0,
+					stateVersion: 1,
+				},
+			],
+		};
+		await act(async () => {
+			root.render(
+				<HookHarness
+					board={board}
+					runAutoReviewGitAction={runAutoReviewGitAction}
+					requestCompleteTask={requestCompleteTask}
+				/>,
+			);
+		});
+		await act(async () => {
+			replaceWorkspaceMetadata(metadata);
+			vi.advanceTimersByTime(1000);
+		});
+		expect(runAutoReviewGitAction).not.toHaveBeenCalled();
+
+		// Only the server's committed-change evidence changes; the worktree stays clean.
+		await act(async () => {
+			replaceWorkspaceMetadata({
+				...metadata,
+				taskWorkspaces: metadata.taskWorkspaces.map((task) => ({ ...task, hasCommittedChanges: true })),
+			});
+			vi.advanceTimersByTime(1000);
+		});
+		expect(runAutoReviewGitAction).toHaveBeenCalledExactlyOnceWith("task-1", "pr");
+		// Trigger a further metadata evaluation while the PR is not yet linked.
+		await act(async () => {
+			replaceWorkspaceMetadata({
+				...metadata,
+				taskWorkspaces: metadata.taskWorkspaces.map((task) => ({
+					...task,
+					hasCommittedChanges: true,
+					stateVersion: 2,
+				})),
+			});
+			vi.advanceTimersByTime(1000);
+		});
+		expect(runAutoReviewGitAction).toHaveBeenCalledTimes(1);
+		expect(requestCompleteTask).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ mode: "pr", hasCommittedChanges: false },
+		{ mode: "pr", hasCommittedChanges: null },
+		{ mode: "commit", hasCommittedChanges: true },
+	] as const)(
+		"does not prompt for a clean $mode task with committed evidence $hasCommittedChanges",
+		async (scenario) => {
+			const runAutoReviewGitAction = vi.fn(async () => true);
+			const requestCompleteTask = vi.fn(async () => {});
+			const board = scenario.mode === "pr" ? createBoardWithPrMode() : createBoard(true);
+			const snapshot = workspaceSnapshots["task-1"];
+			if (!snapshot) {
+				throw new Error("Missing task workspace snapshot");
+			}
+			await act(async () => {
+				root.render(
+					<HookHarness
+						board={board}
+						runAutoReviewGitAction={runAutoReviewGitAction}
+						requestCompleteTask={requestCompleteTask}
+					/>,
+				);
+			});
+			await act(async () => {
+				setTaskWorkspaceSnapshot({
+					...snapshot,
+					changedFiles: 0,
+					hasCommittedChanges: scenario.hasCommittedChanges,
+				});
+				vi.advanceTimersByTime(1000);
+			});
+			expect(runAutoReviewGitAction).not.toHaveBeenCalled();
+			expect(requestCompleteTask).not.toHaveBeenCalled();
+		},
+	);
 
 	it("does not resend when the server-owned episode record already exists", async () => {
 		const runAutoReviewGitAction = vi.fn(async () => true);

@@ -1169,6 +1169,8 @@ export const runtimeTaskWorkspaceMetadataSchema = z.object({
 	isDetached: z.boolean(),
 	headCommit: z.string().nullable(),
 	changedFiles: z.number().nullable(),
+	/** Committed net changes from the task baseline; null/absent when not known or checked. */
+	hasCommittedChanges: z.boolean().nullable().optional(),
 	additions: z.number().nullable(),
 	deletions: z.number().nullable(),
 	stateVersion: z.number().int().nonnegative(),

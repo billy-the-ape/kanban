@@ -69,6 +69,7 @@ function toTaskWorkspaceSnapshot(metadata: RuntimeTaskWorkspaceMetadata): Review
 		isDetached: metadata.isDetached,
 		headCommit: metadata.headCommit,
 		changedFiles: metadata.changedFiles,
+		hasCommittedChanges: metadata.hasCommittedChanges ?? null,
 		additions: metadata.additions,
 		deletions: metadata.deletions,
 	};
@@ -146,6 +147,7 @@ function areTaskWorkspaceSnapshotsEqual(
 		a.isDetached === b.isDetached &&
 		a.headCommit === b.headCommit &&
 		a.changedFiles === b.changedFiles &&
+		a.hasCommittedChanges === b.hasCommittedChanges &&
 		a.additions === b.additions &&
 		a.deletions === b.deletions
 	);

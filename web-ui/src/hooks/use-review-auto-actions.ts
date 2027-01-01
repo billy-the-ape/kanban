@@ -49,6 +49,14 @@ function hasLinkedPullRequests(card: BoardCard): boolean {
 	return (card.pullRequests?.length ?? 0) > 0;
 }
 
+function hasEligibleGitChanges(taskId: string, action: TaskGitAction): boolean {
+	const snapshot = getTaskWorkspaceSnapshot(taskId);
+	return (
+		(snapshot?.changedFiles ?? 0) > 0 ||
+		(action === "pr" && snapshot?.changedFiles === 0 && snapshot.hasCommittedChanges === true)
+	);
+}
+
 interface TaskGitActionLoadingStateLike {
 	commitSource: string | null;
 	prSource: string | null;
@@ -103,6 +111,7 @@ export function useReviewAutoActions({
 	const runAutoReviewGitActionRef = useRef(runAutoReviewGitAction);
 	const requestCompleteTaskRef = useRef(requestCompleteTask);
 	const completeOnGitActionSuccessRef = useRef(completeOnGitActionSuccess);
+	const taskSessionsRef = useRef(taskSessions);
 	const awaitingCleanActionByTaskIdRef = useRef<Record<string, TaskGitAction>>({});
 	const timerByTaskIdRef = useRef<Record<string, number>>({});
 	type ScheduledAutoReviewAction = TaskAutoReviewMode | "move_to_done_after_git_action";
@@ -124,6 +133,10 @@ export function useReviewAutoActions({
 	useEffect(() => {
 		completeOnGitActionSuccessRef.current = completeOnGitActionSuccess;
 	}, [completeOnGitActionSuccess]);
+
+	useEffect(() => {
+		taskSessionsRef.current = taskSessions;
+	}, [taskSessions]);
 
 	const prCompletionGatedTaskIdsRef = useRef<ReadonlySet<string> | undefined>(prCompletionGatedTaskIds);
 	useEffect(() => {
@@ -249,9 +262,9 @@ export function useReviewAutoActions({
 							: false;
 
 				// Commit/PR automation mental model:
-				// - A task is only "armed" for auto-done after we actually see working changes in review and trigger commit/pr.
-				// - Review entries with zero changes (common during start-in-plan-mode planning loops) are intentionally ignored.
-				// - Once armed, a later review state with zero changes is treated as commit/pr success, then we auto-move to done.
+				// - Auto-commit needs working changes; Auto-PR may also deliver already-committed task changes.
+				// - A clean task with no committed changes (e.g. a planning turn) stays in Review.
+				// - Once armed, a clean tree is sufficient for legacy auto-commit, but Auto-PR also needs a linked PR.
 				// - With deterministic delivery the git action's own success (a delivery receipt) completes the
 				//   task directly; a clean worktree is never treated as evidence (B-5.1).
 				const changedFiles = getTaskWorkspaceSnapshot(reviewTask.id)?.changedFiles;
@@ -264,6 +277,7 @@ export function useReviewAutoActions({
 				if (awaitingAction) {
 					if (
 						changedFiles === 0 &&
+						(awaitingAction !== "pr" || hasLinkedPullRequests(reviewTask)) &&
 						!isGitActionInFlight &&
 						!completeTaskInFlightTaskIdsRef.current.has(reviewTask.id)
 					) {
@@ -276,7 +290,12 @@ export function useReviewAutoActions({
 								return;
 							}
 							const latestMode = resolveTaskAutoReviewMode(latestSelection.card.autoReviewMode);
-							if (latestMode !== autoReviewMode) {
+							if (
+								latestMode !== autoReviewMode ||
+								(awaitingAction === "pr" && !hasLinkedPullRequests(latestSelection.card)) ||
+								getTaskWorkspaceSnapshot(reviewTask.id)?.changedFiles !== 0 ||
+								prCompletionGatedTaskIdsRef.current?.has(reviewTask.id)
+							) {
 								return;
 							}
 							completeTaskInFlightTaskIdsRef.current.add(reviewTask.id);
@@ -296,7 +315,7 @@ export function useReviewAutoActions({
 				}
 
 				if (
-					(changedFiles ?? 0) <= 0 ||
+					!hasEligibleGitChanges(reviewTask.id, autoReviewMode) ||
 					isGitActionInFlight ||
 					hasSentAutoReviewPrompt(promptKey) ||
 					// AUTOGIT: server-owned record — the same prompt was already
@@ -322,7 +341,13 @@ export function useReviewAutoActions({
 						return;
 					}
 					const latestMode = resolveTaskAutoReviewMode(latestSelection.card.autoReviewMode);
-					if (latestMode !== autoReviewMode) {
+					if (
+						latestMode !== autoReviewMode ||
+						!hasEligibleGitChanges(reviewTask.id, latestMode) ||
+						(!completeOnGitActionSuccessRef.current &&
+							taskSessionsRef.current?.[reviewTask.id]?.state === "running") ||
+						prCompletionGatedTaskIdsRef.current?.has(reviewTask.id)
+					) {
 						return;
 					}
 					if (latestMode === "pr" && hasLinkedPullRequests(latestSelection.card)) {
