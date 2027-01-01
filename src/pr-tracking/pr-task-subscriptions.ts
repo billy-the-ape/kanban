@@ -5,7 +5,12 @@
 // registry (both consumers are always installed in production). Reconciling
 // on every real task change and at startup removes demand when tasks become
 // ineligible; consumers are not sticky in-memory objects.
-import type { RuntimeAgentId, RuntimeBoardColumnId, RuntimePrConsumerKind } from "../core/api-contract";
+import type {
+	RuntimeAgentId,
+	RuntimeAutoReviewRolloutMode,
+	RuntimeBoardColumnId,
+	RuntimePrConsumerKind,
+} from "../core/api-contract";
 import type { PrInstalledConsumers } from "./pr-consumer-registry";
 import { isCommentServableAgent } from "./pr-lifecycle-gate";
 import { PR_OWNER_ACTIVE_COLUMNS, type PrBoardSnapshot, resolveCardAutomationPrKey } from "./pr-owner-selection";
@@ -30,6 +35,12 @@ export interface PrTaskSubscriptionSource {
 	 * Cline, Pi, OpenCode, and Vibe tasks, matching the comment automation service).
 	 */
 	getSelectedAgentId?: (workspaceId: string) => Promise<RuntimeAgentId | null>;
+	/**
+	 * AUTOREV-03: the server-owned rollout switch. Auto-review demand exists
+	 * only while the mode is `dry-run` (observation) or `active` (scheduling);
+	 * `off` performs no auto-review work.
+	 */
+	getAutoReviewRolloutMode?: () => Promise<RuntimeAutoReviewRolloutMode>;
 }
 
 /** The coordinator surface needed to reconcile task-derived subscriptions. */
@@ -59,7 +70,12 @@ function subscriptionKey(workspaceId: string, taskId: string): string {
 }
 
 function sameConsumers(a: Record<RuntimePrConsumerKind, boolean>, b: Record<RuntimePrConsumerKind, boolean>): boolean {
-	return a.comments === b.comments && a.mergeCompletion === b.mergeCompletion && a.autoMerge === b.autoMerge;
+	return (
+		a.comments === b.comments &&
+		a.mergeCompletion === b.mergeCompletion &&
+		a.autoMerge === b.autoMerge &&
+		a.autoReview === b.autoReview
+	);
 }
 
 /**
@@ -74,6 +90,7 @@ export function computeTaskSubscriptionDemand(
 	boards: PrBoardSnapshot[],
 	installed: PrInstalledConsumers,
 	commentsAgentByWorkspace?: ReadonlyMap<string, RuntimeAgentId | null>,
+	autoReviewRolloutMode: RuntimeAutoReviewRolloutMode = "off",
 ): PrTaskSubscriptionDemand[] {
 	const demands: PrTaskSubscriptionDemand[] = [];
 	for (const { workspaceId, board } of boards) {
@@ -107,8 +124,15 @@ export function computeTaskSubscriptionDemand(
 						card.autoMergeWhenApproved === true &&
 						card.armedAutoMergePolicyRevision !== undefined &&
 						installed.autoMerge,
+					// AUTOREV-03: auto-review defaults ON (explicit false
+					// disables). Demand exists for observation in dry-run and
+					// scheduling in active; rollout off performs no work. Full
+					// V1 eligibility (open/non-draft/same-repo non-fork) is
+					// evaluated by the orchestrator from observed metadata.
+					autoReview:
+						card.autoPrReviewEnabled !== false && installed.autoReview && autoReviewRolloutMode !== "off",
 				};
-				if (!consumers.comments && !consumers.mergeCompletion && !consumers.autoMerge) {
+				if (!consumers.comments && !consumers.mergeCompletion && !consumers.autoMerge && !consumers.autoReview) {
 					continue;
 				}
 				demands.push({
@@ -166,6 +190,9 @@ export async function reconcileTaskSubscriptions(
 	options: PrTaskReconcileOptions = {},
 ): Promise<{ added: string[]; removed: string[]; updated: string[] }> {
 	const installed = source.installedConsumers();
+	const autoReviewRolloutMode = source.getAutoReviewRolloutMode
+		? await source.getAutoReviewRolloutMode().catch(() => "off" as const)
+		: "off";
 	if (options.onlyPr) {
 		const added: string[] = [];
 		const removed: string[] = [];
@@ -179,9 +206,12 @@ export async function reconcileTaskSubscriptions(
 			let snapshot = source.listBoard ? await source.listBoard(sub.workspaceId) : null;
 			if (snapshot && source.prepareBoard) snapshot = await source.prepareBoard(snapshot);
 			const demand = snapshot
-				? computeTaskSubscriptionDemand([snapshot], installed, commentsAgents ?? undefined).find(
-						(d) => d.taskId === sub.taskId,
-					)
+				? computeTaskSubscriptionDemand(
+						[snapshot],
+						installed,
+						commentsAgents ?? undefined,
+						autoReviewRolloutMode,
+					).find((d) => d.taskId === sub.taskId)
 				: undefined;
 			if (!demand || demand.canonicalPrKey !== sub.canonicalPrKey) {
 				await controller.removeSubscription(sub.workspaceId, sub.taskId);
@@ -201,7 +231,7 @@ export async function reconcileTaskSubscriptions(
 		return { added, removed, updated };
 	}
 	let demands: PrTaskSubscriptionDemand[];
-	if (!installed.comments && !installed.mergeCompletion && !installed.autoMerge) {
+	if (!installed.comments && !installed.mergeCompletion && !installed.autoMerge && !installed.autoReview) {
 		demands = [];
 	} else {
 		const boards = await source.listBoards();
@@ -214,7 +244,7 @@ export async function reconcileTaskSubscriptions(
 			source,
 			boards.map((snapshot) => snapshot.workspaceId),
 		);
-		demands = computeTaskSubscriptionDemand(boards, installed, commentsAgents ?? undefined);
+		demands = computeTaskSubscriptionDemand(boards, installed, commentsAgents ?? undefined, autoReviewRolloutMode);
 	}
 	const desiredByTask = new Map(demands.map((d) => [subscriptionKey(d.workspaceId, d.taskId), d]));
 	const current = controller.listSubscriptions();

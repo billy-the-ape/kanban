@@ -300,7 +300,7 @@ function makeHarness(root: string): Harness {
 		subscribe: async () => {
 			await reconcileTaskSubscriptions(coordinator, {
 				listBoards: async () => boards,
-				installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true }),
+				installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true, autoReview: false }),
 				prepareBoard: async (snapshot) => {
 					const arm = await prepareAutoMergeArming(snapshot.board, async () => POLICY);
 					const board = arm?.(snapshot.board) ?? snapshot.board;

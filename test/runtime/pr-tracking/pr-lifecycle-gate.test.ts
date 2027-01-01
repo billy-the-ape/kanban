@@ -36,21 +36,21 @@ describe("pr-lifecycle-gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoFinishOnMerge: true }),
-				installed: { comments: false, mergeCompletion: true, autoMerge: false },
+				installed: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: true, mergeFinishesInReview: true });
 
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoFinishOnMerge: true }),
-				installed: { comments: false, mergeCompletion: false, autoMerge: false },
+				installed: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: false, mergeFinishesInReview: false });
 
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoAddressComments: true, autoFinishOnMerge: true }),
-				installed: { comments: true, mergeCompletion: true, autoMerge: false },
+				installed: { comments: true, mergeCompletion: true, autoMerge: false, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: true, mergeFinishesInReview: true });
 	});
@@ -62,7 +62,7 @@ describe("pr-lifecycle-gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoMergeWhenApproved: true, armedAutoMergePolicyRevision: 1 }),
-				installed: { comments: false, mergeCompletion: false, autoMerge: true },
+				installed: { comments: false, mergeCompletion: false, autoMerge: true, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: true, mergeFinishesInReview: false });
 
@@ -71,7 +71,7 @@ describe("pr-lifecycle-gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoMergeWhenApproved: true }),
-				installed: { comments: false, mergeCompletion: false, autoMerge: true },
+				installed: { comments: false, mergeCompletion: false, autoMerge: true, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: false, mergeFinishesInReview: false });
 
@@ -79,7 +79,7 @@ describe("pr-lifecycle-gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: card({ autoMergeWhenApproved: true, armedAutoMergePolicyRevision: 1 }),
-				installed: { comments: false, mergeCompletion: false, autoMerge: false },
+				installed: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: false, mergeFinishesInReview: false });
 	});
@@ -89,7 +89,7 @@ describe("pr-lifecycle-gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: makeCard({ autoFinishOnMerge: true }),
-				installed: { comments: false, mergeCompletion: true, autoMerge: true },
+				installed: { comments: false, mergeCompletion: true, autoMerge: true, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: false, mergeFinishesInReview: false });
 
@@ -100,7 +100,7 @@ describe("pr-lifecycle-gate", () => {
 					autoFinishOnMerge: true,
 					pullRequests: [PR_LINK, { ...PR_LINK, number: 50, url: "https://github.com/cline/kanban/pull/50" }],
 				}),
-				installed: { comments: false, mergeCompletion: true, autoMerge: true },
+				installed: { comments: false, mergeCompletion: true, autoMerge: true, autoReview: false },
 			}),
 		).toMatchObject({ legacyCompletionGated: false, mergeFinishesInReview: false });
 	});

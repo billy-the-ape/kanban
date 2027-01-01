@@ -231,7 +231,7 @@ function createDefaultGhRunner(timeoutMs: number, maxBufferBytes: number): GhApi
 	};
 }
 
-type RestCallOutcome =
+export type RestCallOutcome =
 	| { kind: "json"; data: unknown; stdout: string }
 	| { kind: "not_modified" }
 	| { kind: "failure"; failure: GhAdapterFailure };

@@ -1118,7 +1118,8 @@ describe("AM-4 auto-merge executor: the task move belongs to the merge-completio
 				feedback: null,
 				feedbackCompleteness: null,
 			},
-			installedConsumers: { comments: false, mergeCompletion: true, autoMerge: false },
+			installedConsumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
+			consumers: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 			now: NOW,
 		};
 		await reconcileMergeCompletion(observation, deps);

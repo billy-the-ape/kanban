@@ -1811,6 +1811,33 @@ export async function readGlobalRuntimeVerificationConfig(): Promise<RuntimeVeri
 	return normalizeVerificationConfig(globalConfig?.verification);
 }
 
+export interface RuntimeGlobalAutoReviewSettings {
+	autoReviewHarnessId: string | null;
+	autoReviewMaxIterations: number;
+	autoReviewCanApprove: boolean;
+	autoReviewPromptTemplate: string;
+	autoReviewRolloutMode: "off" | "dry-run" | "active";
+}
+
+/**
+ * AUTOREV-03: reads only the global auto-review settings from the global
+ * runtime config without the agent auto-selection side effects of
+ * loadGlobalRuntimeConfig, so it is safe on PR-tracking hot paths.
+ */
+export async function readGlobalRuntimeAutoReviewSettings(): Promise<RuntimeGlobalAutoReviewSettings> {
+	const globalConfig = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	return {
+		autoReviewHarnessId: normalizeAutoReviewHarnessId(globalConfig?.autoReviewHarnessId),
+		autoReviewMaxIterations: normalizeAutoReviewMaxIterations(globalConfig?.autoReviewMaxIterations),
+		autoReviewCanApprove: normalizeBoolean(globalConfig?.autoReviewCanApprove, DEFAULT_AUTO_REVIEW_CAN_APPROVE),
+		autoReviewPromptTemplate: normalizePromptTemplate(
+			globalConfig?.autoReviewPromptTemplate,
+			DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		),
+		autoReviewRolloutMode: normalizeAutoReviewRolloutMode(globalConfig?.autoReviewRolloutMode),
+	};
+}
+
 export function toGlobalRuntimeConfigState(current: RuntimeConfigState): RuntimeConfigState {
 	return createRuntimeConfigStateFromValues({
 		globalConfigPath: current.globalConfigPath,

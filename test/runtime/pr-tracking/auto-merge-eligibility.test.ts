@@ -829,7 +829,8 @@ describe("AM-3 pure eligibility evaluation", () => {
 				feedback: null,
 				feedbackCompleteness: null,
 			},
-			installedConsumers: { comments: false, mergeCompletion: false, autoMerge: true },
+			installedConsumers: { comments: false, mergeCompletion: false, autoMerge: true, autoReview: false },
+			consumers: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 			now: NOW + 10_000,
 		};
 	}
@@ -963,7 +964,7 @@ describe("AM-3 pure eligibility evaluation", () => {
 
 			registerAutoMergeConsumer(registry, harness.deps);
 
-			expect(toInstalledConsumerFlags(registry)).toMatchObject({ autoMerge: true });
+			expect(toInstalledConsumerFlags(registry)).toMatchObject({ autoMerge: true, autoReview: false });
 			expect(registry.requiredReadSources().has("metadata")).toBe(true);
 		});
 	});

@@ -129,9 +129,8 @@ export function resolveEffectiveReviewHarness(
 	taskHarnessOverride: string | null | undefined,
 	globalHarnessId: string | null | undefined,
 	taskAgentId: string | null | undefined,
+	catalog: RuntimeReviewHarnessCatalog = getRuntimeReviewHarnessCatalog(),
 ): { harnessId: string | null; entry: RuntimeReviewHarnessCatalogEntry | null; blocker: string | null } {
-	const catalog = getRuntimeReviewHarnessCatalog();
-
 	// 1. explicit task override
 	if (taskHarnessOverride) {
 		const entry = catalog.harnesses.find((h) => h.id === taskHarnessOverride) ?? null;

@@ -31,6 +31,10 @@ export const PR_CONSUMER_READ_SOURCES: Record<RuntimePrConsumerKind, RuntimePrCo
 	// delivers observations); its merge-evidence reads are consumer-requested
 	// through the coordinator, never timer-driven.
 	autoMerge: ["metadata"],
+	// AUTOREV-03: the auto-review consumer rides the metadata poll for
+	// observation; its exact-head diff/CI evidence reads are consumer-requested
+	// through the coordinator, never timer-driven.
+	autoReview: ["metadata"],
 };
 
 export interface PrConsumerRegistration {
@@ -58,6 +62,8 @@ export interface PrConsumerObservation {
 	record: GitHubPrTrackingRecord;
 	snapshot: GitHubPrNormalizedSnapshot;
 	installedConsumers: PrInstalledConsumers;
+	/** The subscription's per-consumer demand flags (AUTOREV-03 short-circuit). */
+	consumers: Record<RuntimePrConsumerKind, boolean>;
 	now: number;
 }
 
@@ -66,6 +72,8 @@ export interface PrInstalledConsumers {
 	mergeCompletion: boolean;
 	/** AM-3: the auto-merge eligibility observer. */
 	autoMerge: boolean;
+	/** AUTOREV-03: the auto-review orchestration observer. */
+	autoReview: boolean;
 }
 
 export class PrConsumerRegistry {
@@ -143,5 +151,6 @@ export function toInstalledConsumerFlags(registry: PrConsumerRegistry): PrInstal
 		comments: registry.isInstalled("comments"),
 		mergeCompletion: registry.isInstalled("mergeCompletion"),
 		autoMerge: registry.isInstalled("autoMerge"),
+		autoReview: registry.isInstalled("autoReview"),
 	};
 }

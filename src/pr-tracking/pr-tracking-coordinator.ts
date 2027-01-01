@@ -29,6 +29,12 @@ import type { LockRequest } from "../fs/locked-file-system";
 import { listWorkspaceIndexEntries, loadWorkspaceBoardById } from "../state/workspace-state";
 import { collectAutoMergeEvidence } from "./auto-merge-evidence";
 import {
+	AUTO_REVIEW_EVIDENCE_SCHEMA_VERSION,
+	type AutoReviewEvidenceOptions,
+	type AutoReviewEvidenceResult,
+	collectAutoReviewEvidence,
+} from "./auto-review-evidence";
+import {
 	type AccessScope,
 	createGitHubGhAdapter,
 	type GhAdapterFailure,
@@ -48,7 +54,7 @@ import {
 	type PrThreadInfo,
 } from "./pr-snapshots";
 
-export type PrTrackingConsumerKind = "comments" | "mergeCompletion" | "autoMerge";
+export type PrTrackingConsumerKind = "comments" | "mergeCompletion" | "autoMerge" | "autoReview";
 
 /**
  * A fake/inspect-only subscription (the PRTRACK-0 seam). PRTRACK-1 replaces
@@ -232,6 +238,8 @@ export class PrTrackingCoordinator {
 	private readonly oneShotInFlight = new Map<string, Promise<OneShotMetadataRefreshResult>>();
 	/** AM-2: coalesced in-flight auto-merge evidence reads per (PR, scope, options). */
 	private readonly evidenceInFlight = new Map<string, Promise<AutoMergeEvidenceEnvelope>>();
+	/** AUTOREV-03: coalesced exact-head auto-review evidence reads. */
+	private readonly autoReviewEvidenceInFlight = new Map<string, Promise<AutoReviewEvidenceResult>>();
 	private scopeCache: AccessScope | null = null;
 	private scopeFailure: GhAdapterFailure | null = null;
 	private lastScopeFailureAt: number | null = null;
@@ -301,6 +309,9 @@ export class PrTrackingCoordinator {
 			}
 		}
 		for (const job of this.evidenceInFlight.values()) {
+			inFlight.push(job.then(() => undefined));
+		}
+		for (const job of this.autoReviewEvidenceInFlight.values()) {
 			inFlight.push(job.then(() => undefined));
 		}
 		if (this.subscriptionRecovery) inFlight.push(this.subscriptionRecovery);
@@ -737,7 +748,9 @@ export class PrTrackingCoordinator {
 	async recoverBlockedSubscriptions(force = false): Promise<void> {
 		if (this.stopping) return;
 		if (this.subscriptionRecovery) return this.subscriptionRecovery;
-		const blocked = [...this.subscriptions.values()].filter((sub) => sub.blocker === "auth" || sub.blocker === "scope");
+		const blocked = [...this.subscriptions.values()].filter(
+			(sub) => sub.blocker === "auth" || sub.blocker === "scope",
+		);
 		if (blocked.length === 0) return;
 		if (!force && this.lastScopeFailureAt !== null && this.now() - this.lastScopeFailureAt < 60_000) {
 			return;
@@ -1004,7 +1017,8 @@ export class PrTrackingCoordinator {
 				blocker: "unsupported_host",
 			};
 		}
-		const anyConsumer = sub.consumers.comments || sub.consumers.mergeCompletion || sub.consumers.autoMerge;
+		const anyConsumer =
+			sub.consumers.comments || sub.consumers.mergeCompletion || sub.consumers.autoMerge || sub.consumers.autoReview;
 		if (!anyConsumer) {
 			return { subscription: sub, binding, mode: "stopped", stopReason: "no_enabled_consumers", blocker: null };
 		}
@@ -1436,6 +1450,7 @@ export class PrTrackingCoordinator {
 					record,
 					snapshot,
 					installedConsumers,
+					consumers: sub.consumers,
 					now: this.now(),
 				});
 			} catch (error) {
@@ -1865,6 +1880,87 @@ export class PrTrackingCoordinator {
 			this.handleFailure(state, failure);
 		}
 		return evidence;
+	}
+
+	/**
+	 * AUTOREV-03: bounded exact-head diff/CI evidence collection for
+	 * auto-review. Coalesces concurrent requests per (PR, scope, policy
+	 * revision, monitored checks, declared head) and routes the original
+	 * adapter failures through the shared classification so evidence reads
+	 * and polls stay consistent (auth stops all polls; access stops this
+	 * poll; rate limits extend the deadline).
+	 */
+	async readAutoReviewEvidence(
+		canonicalPrKey: string,
+		accessScopeId: string | undefined,
+		options: AutoReviewEvidenceOptions,
+	): Promise<AutoReviewEvidenceResult> {
+		const failure = (reasons: string[]): AutoReviewEvidenceResult => ({
+			envelope: {
+				schemaVersion: AUTO_REVIEW_EVIDENCE_SCHEMA_VERSION,
+				accessScopeId: accessScopeId ?? "unresolved",
+				checkedAt: this.now(),
+				policyRevision: options.policyRevision,
+				headSha: options.declaredHeadSha ?? null,
+				baseSha: null,
+				mergeBaseSha: null,
+				headRepository: null,
+				headRef: null,
+				baseRepository: null,
+				baseRef: null,
+				prState: "unknown",
+				draft: false,
+				files: [],
+				filesComplete: false,
+				ci: null,
+				complete: false,
+				reasons,
+			},
+			failures: [],
+		});
+		const parsed = parseCanonicalPrKey(canonicalPrKey);
+		if (!parsed) {
+			return failure(["malformed_key"]);
+		}
+		if (!isTrackingSupportedPr(canonicalPrKey)) {
+			return failure(["unsupported_host"]);
+		}
+		const scopeResult = await this.ensureScope(accessScopeId);
+		if (!scopeResult.ok) {
+			return failure([scopeResult.blocker]);
+		}
+		const scope = scopeResult.scope;
+		const key = this.pollKey(canonicalPrKey, scope.accessScopeId);
+		const state = this.getPollState(canonicalPrKey, scope.accessScopeId);
+		// Honor an active rate-limit deadline: report, never wait or retry.
+		if (state.rateLimitDeadline !== null && state.rateLimitDeadline > this.now()) {
+			return failure(["rate_limited"]);
+		}
+		const flightKey = `autoReview|${key}|${options.policyRevision}|${[...options.monitoredChecks]
+			.sort()
+			.join(",")}|${options.declaredHeadSha ?? ""}`;
+		const inflight = this.autoReviewEvidenceInFlight.get(flightKey);
+		if (inflight) {
+			return await inflight;
+		}
+		const job = (async (): Promise<AutoReviewEvidenceResult> => {
+			let result: AutoReviewEvidenceResult;
+			try {
+				result = await collectAutoReviewEvidence(this.adapter, parsed, scope, { ...options, now: this.now });
+			} catch (error) {
+				result = failure([`internal_error: ${String(error)}`]);
+			}
+			for (const adapterFailure of result.failures) {
+				this.handleFailure(state, adapterFailure);
+			}
+			return result;
+		})();
+		this.autoReviewEvidenceInFlight.set(flightKey, job);
+		try {
+			return await job;
+		} finally {
+			this.autoReviewEvidenceInFlight.delete(flightKey);
+		}
 	}
 
 	/** Incomplete envelope for pre-read blockers (never a fabricated green). */

@@ -17,6 +17,7 @@ import {
 } from "../cline-sdk/cline-task-session-service";
 import type { ClineTurnOutcome } from "../cline-sdk/cline-turn-preparation";
 import { createClineWatcherRegistry } from "../cline-sdk/cline-watcher-registry";
+import { readGlobalRuntimeAutoReviewSettings } from "../config/runtime-config";
 import type {
 	GitHubPrMergeCompletion,
 	RuntimeAgentId,
@@ -38,12 +39,17 @@ import { prepareAutoMergeArming } from "../pr-tracking/auto-merge-arming";
 import { registerAutoMergeConsumer } from "../pr-tracking/auto-merge-eligibility";
 import { createAutoMergeExecutor } from "../pr-tracking/auto-merge-executor";
 import { AutoMergePolicyStore } from "../pr-tracking/auto-merge-policy-store";
+import {
+	type AutoReviewGlobalSettings,
+	AutoReviewOrchestrator,
+	stubAutoReviewWorkerLauncher,
+} from "../pr-tracking/auto-review-orchestration";
 import { createPrCommentAutomationService } from "../pr-tracking/comment-automation-service";
 import { createConflictRepairService } from "../pr-tracking/conflict-repair-dispatch";
 import { createConflictStateService } from "../pr-tracking/conflict-state-service";
 import { createGitHubGhAdapter } from "../pr-tracking/github-gh-adapter";
 import { createGitHubPrClient, resolveGitHubAccessScopeId } from "../pr-tracking/github-pr-client";
-import { PrConsumerRegistry } from "../pr-tracking/pr-consumer-registry";
+import { PR_CONSUMER_READ_SOURCES, PrConsumerRegistry } from "../pr-tracking/pr-consumer-registry";
 import { defaultInspectWorktree, registerMergeCompletionConsumer } from "../pr-tracking/pr-merge-completion";
 import { findTaskCard, resolveCardAutomationPrKey } from "../pr-tracking/pr-owner-selection";
 import { PrRecordStore } from "../pr-tracking/pr-record-store";
@@ -365,6 +371,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// Startup reconciliation must not fail dispatches for workspaces
 		// that are indexed but not loaded yet.
 		resolveWorkspacePathById: async (workspaceId) => (await loadWorkspaceContextById(workspaceId))?.repoPath ?? null,
+		// AUTOREV-03: shared activated-episode iteration budget gate for
+		// automatic comment repair (legacy episodes are unchanged).
+		autoReviewIterationGate: {
+			checkAndConsume: (canonicalPrKey, task) =>
+				getPrTrackingState().autoReviewOrchestrator.checkAndConsumeRepairIteration(canonicalPrKey, task),
+		},
 		getClineTaskSessionService: getScopedClineTaskSessionService,
 		getTerminalManager: getScopedTerminalManager,
 		sendTaskChatMessage: createTaskChatMessageSender({
@@ -594,6 +606,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		registry: PrConsumerRegistry;
 		autoMergePolicyStore: AutoMergePolicyStore;
 		autoMergeExecutor: ReturnType<typeof createAutoMergeExecutor>;
+		autoReviewOrchestrator: AutoReviewOrchestrator;
 	} | null = null;
 	/**
 	 * PRTRACK-1: every reconcile trigger (startup, board save, PR-link
@@ -630,10 +643,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					// enumerating every workspace.
 					listBoard: (workspaceId) =>
 						loadWorkspaceBoardById(workspaceId).then((board) => ({ workspaceId, board })),
-					// All three PR tracking consumers (comment follow-up, merge
-					// completion, and the AM-3 auto-merge eligibility observer) are
-					// always installed.
-					installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true }),
+					// All four PR tracking consumers (comment follow-up, merge
+					// completion, the AM-3 auto-merge eligibility observer, and
+					// the AUTOREV-03 auto-review orchestrator) are always installed.
+					installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true, autoReview: true }),
+					// AUTOREV-03: auto-review demand is gated by the server rollout
+					// switch (off performs no auto-review work).
+					getAutoReviewRolloutMode: async () =>
+						(await readGlobalRuntimeAutoReviewSettings()).autoReviewRolloutMode,
 					getSelectedAgentId: async (workspaceId) => {
 						const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
 						if (!workspacePath) {
@@ -877,6 +894,58 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				},
 				warn: (message) => deps.warn(`[pr-tracking] ${message}`),
 			});
+			// AUTOREV-03: the auto-review orchestrator rides the SAME coordinator,
+			// record store, and consumer registry — no second poller or registry.
+			// The worker handoff is stubbed (AUTOREV-04 owns real adapters), so no
+			// local reviewer ever executes in this phase.
+			const autoReviewOrchestrator = new AutoReviewOrchestrator({
+				store,
+				getCoordinator: () => (prTrackingState ? prTrackingState.coordinator : null),
+				loadGlobalSettings: async (): Promise<AutoReviewGlobalSettings> =>
+					await readGlobalRuntimeAutoReviewSettings(),
+				loadPolicy: (repository) => autoMergePolicyStore.loadPolicy(repository),
+				listBoards: listManagedWorkspaceBoards,
+				getSelectedAgentId: async (workspaceId) => {
+					const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
+					if (!workspacePath) {
+						return null;
+					}
+					try {
+						const config = await deps.workspaceRegistry.loadScopedRuntimeConfig({
+							workspaceId,
+							workspacePath,
+						});
+						return config.selectedAgentId;
+					} catch {
+						return null;
+					}
+				},
+				getTaskCard: async (workspaceId, taskId) => {
+					const board = await loadWorkspaceBoardById(workspaceId).catch(() => null);
+					if (!board) {
+						return null;
+					}
+					for (const column of board.columns) {
+						const card = column.cards.find((item) => item.id === taskId);
+						if (card) {
+							return { card, columnId: column.id };
+						}
+					}
+					return null;
+				},
+				launcher: stubAutoReviewWorkerLauncher,
+				notifyIterationLimit: (input) => {
+					deps.warn(
+						`[auto-review] Iteration limit reached for ${input.canonicalPrKey} (${input.workspaceId}/${input.taskId}): ${input.launchesUsed}/${input.cap} launches used. Automatic review and repair stopped until an explicit resume/reset.`,
+					);
+				},
+				warn: (message) => deps.warn(`[auto-review] ${message}`),
+			});
+			registry.register({
+				kind: "autoReview",
+				requiredReadSources: PR_CONSUMER_READ_SOURCES.autoReview,
+				onObservation: (observation) => autoReviewOrchestrator.handleObservation(observation),
+			});
 			prTrackingState = {
 				coordinator: createPrTrackingCoordinator({
 					// The coordinator and every PR API consumer share ONE
@@ -898,6 +967,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				registry,
 				autoMergePolicyStore,
 				autoMergeExecutor,
+				autoReviewOrchestrator,
 			};
 		}
 		return prTrackingState;
@@ -923,6 +993,18 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			getActiveRuntimeConfig: deps.workspaceRegistry.getActiveRuntimeConfig,
 			loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
 			setActiveRuntimeConfig: deps.workspaceRegistry.setActiveRuntimeConfig,
+			// AUTOREV-03: server rollout transitions trigger a demand
+			// reconcile (backfill subscriptions on activation, remove demand
+			// on off) and then the orchestrator's backfill/cancellation.
+			onRuntimeConfigUpdated: async (previous, next) => {
+				const previousMode = previous?.autoReviewRolloutMode ?? "off";
+				const nextMode = next.autoReviewRolloutMode;
+				if (previousMode === nextMode) {
+					return;
+				}
+				await runPrTrackingReconcilePassShared({});
+				await getPrTrackingState().autoReviewOrchestrator.onRolloutModeChanged(previousMode, nextMode);
+			},
 			getScopedTerminalManager,
 			getScopedClineTaskSessionService,
 			getScopedReviewSessionService,
@@ -1128,6 +1210,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			prTrackingApi: createPrTrackingApi({
 				getPrTrackingCoordinator: () => getPrTrackingState().coordinator,
 				getPrTrackingStore: () => getPrTrackingState().store,
+				// AUTOREV-03: explicit operator episode reset.
+				getAutoReviewOrchestrator: () => getPrTrackingState().autoReviewOrchestrator,
 				// AM-1: durable per-repository auto-merge policies.
 				getAutoMergePolicyStore: () => getPrTrackingState().autoMergePolicyStore,
 				listManagedWorkspaceBoards,
@@ -1405,6 +1489,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// task-derived subscriptions are reconciled at startup in the background.
 	const { coordinator: prTrackingCoordinator } = getPrTrackingState();
 	await prTrackingCoordinator.start();
+	// AUTOREV-03: startup crash recovery — running run receipts (launch intent
+	// persisted, outcome unknown) become needs_attention and their reservations
+	// are released only after the durable outcome is persisted. Background;
+	// never blocks startup and never blindly duplicates a review.
+	void getPrTrackingState()
+		.autoReviewOrchestrator.reconcileOnStartup()
+		.catch((error) => {
+			deps.warn(
+				`[auto-review] Startup reconciliation failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
 	// PRTRACK-1: reconcile task-derived subscriptions at startup (background,
 	// fire-and-forget; never blocks startup).
 	void runPrTrackingReconcilePassShared().catch((error) => {

@@ -862,6 +862,7 @@ async function completeTaskById(input: {
 			comments: isCommentServableAgent(latestRecord.task.agentId ?? selectedAgentId),
 			mergeCompletion: true,
 			autoMerge: true,
+			autoReview: true,
 		};
 		const prLifecycleGate = evaluatePrLifecycleGate({ card: latestRecord.task, installed: prGateInstalled });
 		if (prLifecycleGate.legacyCompletionGated) {

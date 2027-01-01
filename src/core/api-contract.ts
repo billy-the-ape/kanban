@@ -2479,7 +2479,7 @@ export type RuntimeReliableCompletionStatus = z.infer<typeof runtimeReliableComp
  * eligibility observer) stay unregistered until their own wiring lands
  * (tests use fake consumers).
  */
-export const runtimePrConsumerKindSchema = z.enum(["comments", "mergeCompletion", "autoMerge"]);
+export const runtimePrConsumerKindSchema = z.enum(["comments", "mergeCompletion", "autoMerge", "autoReview"]);
 export type RuntimePrConsumerKind = z.infer<typeof runtimePrConsumerKindSchema>;
 
 /**
@@ -4036,6 +4036,116 @@ export const githubPrTaskBindingSchema = z
 	.passthrough();
 export type GitHubPrTaskBinding = z.infer<typeof githubPrTaskBindingSchema>;
 
+// ── AUTOREV-03: durable auto-review runs, receipts, and episode budget ─────
+
+export const AUTO_REVIEW_RUN_RECEIPT_SCHEMA_VERSION = 1;
+/** Bound the per-PR receipt history; oldest terminal entries are pruned. */
+export const AUTO_REVIEW_MAX_RUNS_PER_PR = 32;
+
+/**
+ * Durable auto-review run states. `queued` is scheduled-but-not-launched
+ * work; `running` has a persisted launch intent; `submitted` is a completed
+ * publication (AUTOREV-05); `stale` is invalidated by a head/base/policy or
+ * selection change; `blocked` is a configuration/evidence blocker;
+ * `iteration_limit_reached` is the shared episode cap; `needs_attention`
+ * is an ambiguous outcome (e.g. a crash after a possible write) that must
+ * never trigger a blind duplicate review.
+ */
+export const autoReviewRunStateSchema = z.enum([
+	"queued",
+	"running",
+	"submitted",
+	"stale",
+	"blocked",
+	"iteration_limit_reached",
+	"needs_attention",
+]);
+export type AutoReviewRunState = z.infer<typeof autoReviewRunStateSchema>;
+
+/**
+ * Effective CI policy for an auto-review run. `inherit` reuses the
+ * repository's auto-merge policy required checks WITHOUT needing auto-merge
+ * arming; `missing` is a clear configuration state (never an empty pass).
+ * An explicit no-CI policy is not supported in V1.
+ */
+export const autoReviewCiPolicyStateSchema = z.enum(["inherit", "missing"]);
+export type AutoReviewCiPolicyState = z.infer<typeof autoReviewCiPolicyStateSchema>;
+
+export const autoReviewCiPolicySchema = z
+	.object({
+		state: autoReviewCiPolicyStateSchema,
+		/** Auto-merge policy revision the monitored checks came from. */
+		policyRevision: z.number().int().nonnegative().nullable(),
+		monitoredChecks: z.array(z.string().min(1)).max(100),
+	})
+	.passthrough();
+export type AutoReviewCiPolicy = z.infer<typeof autoReviewCiPolicySchema>;
+
+/**
+ * One durable auto-review run receipt. The `fingerprint` is the stable
+ * logical review identity (repository + canonical PR + exact head/base/
+ * merge-base SHAs + effective harness + harness/prompt revisions + approval
+ * policy + access scope + CI policy revision) — NEVER the mutable iteration
+ * count. `attempt` is the separate launch counter.
+ */
+export const autoReviewRunReceiptSchema = z
+	.object({
+		schemaVersion: z.literal(AUTO_REVIEW_RUN_RECEIPT_SCHEMA_VERSION),
+		fingerprint: z.string().min(1),
+		canonicalPrKey: z.string().min(1),
+		workspaceId: z.string(),
+		taskId: z.string(),
+		headSha: z.string().nullable(),
+		baseSha: z.string().nullable(),
+		mergeBaseSha: z.string().nullable(),
+		harnessId: z.string().nullable(),
+		/** Revision of the harness adapter/asset bundle (hash of the catalog entry). */
+		harnessRevision: z.string(),
+		/** Revision of the effective prompt template (hash of its text). */
+		promptRevision: z.string(),
+		canApprove: z.boolean(),
+		accessScopeId: z.string(),
+		ciPolicy: autoReviewCiPolicySchema,
+		state: autoReviewRunStateSchema,
+		/** Blocker code or diagnostic for blocked/stale/needs_attention states. */
+		reason: z.string().nullable(),
+		/** Launch/attempt counter, separate from the stable fingerprint. */
+		attempt: z.number().int().nonnegative(),
+		launchedAt: z.number().nullable(),
+		createdAt: z.number(),
+		updatedAt: z.number(),
+	})
+	.passthrough();
+export type AutoReviewRunReceipt = z.infer<typeof autoReviewRunReceiptSchema>;
+
+/**
+ * The activated-episode shared iteration budget, persisted per PR record.
+ * An episode activates only when rollout is `active` AND at least one actual
+ * auto-review worker launch has occurred; while off/dry-run or before that
+ * first launch, legacy comment-repair behavior is unchanged. `launchesUsed`
+ * counts actual review + automatic comment-repair worker launches across
+ * head changes and restarts; operator-initiated conflict repair is excluded.
+ * `capNotifiedAt` is the one-shot notification marker (survives restarts).
+ */
+export const autoReviewEpisodeSchema = z
+	.object({
+		activated: z.boolean(),
+		activatedAt: z.number().nullable(),
+		launchesUsed: z.number().int().nonnegative(),
+		capNotifiedAt: z.number().nullable(),
+	})
+	.passthrough();
+export type AutoReviewEpisode = z.infer<typeof autoReviewEpisodeSchema>;
+
+export const autoReviewStateSchema = z
+	.object({
+		schemaVersion: z.literal(AUTO_REVIEW_RUN_RECEIPT_SCHEMA_VERSION),
+		episode: autoReviewEpisodeSchema.nullable(),
+		runs: z.array(autoReviewRunReceiptSchema).max(AUTO_REVIEW_MAX_RUNS_PER_PR),
+	})
+	.passthrough();
+export type AutoReviewState = z.infer<typeof autoReviewStateSchema>;
+
 /**
  * The durable GitHub PR tracking record: one per canonical PR identity, stored
  * under the runtime home, schema version 1, revision-checked atomic updates.
@@ -4062,6 +4172,11 @@ export const githubPrTrackingRecordSchema = z
 		taskBindings: z.array(githubPrTaskBindingSchema),
 		commentAutomation: githubPrCommentAutomationSchema,
 		reservation: githubPrOperationReservationSchema,
+		/**
+		 * AUTOREV-03: durable auto-review run receipts + activated-episode
+		 * iteration budget. Absent/null on older records (no migration).
+		 */
+		autoReview: autoReviewStateSchema.nullable().optional(),
 	})
 	.passthrough();
 export type GitHubPrTrackingRecord = z.infer<typeof githubPrTrackingRecordSchema>;
@@ -4798,6 +4913,9 @@ export const runtimePrOperationKindSchema = z.enum([
 	"merge_completion",
 	"auto_merge",
 	"conflict_repair",
+	// AUTOREV-03: server-only auto-review run reservation. Browsers can
+	// neither reserve, validate, nor release it (see pr-tracking-api guards).
+	"auto_review",
 ]);
 export type RuntimePrOperationKind = z.infer<typeof runtimePrOperationKindSchema>;
 
@@ -4857,6 +4975,22 @@ export const runtimePrOperationReleaseRequestSchema = z.object({
 	expectedFencingGeneration: z.number().int().nonnegative().optional(),
 });
 export type RuntimePrOperationReleaseRequest = z.infer<typeof runtimePrOperationReleaseRequestSchema>;
+
+// ── AUTOREV-03: explicit operator episode reset ─────────────────────────────
+//
+// The shared activated-episode iteration budget resets ONLY through this
+// explicit operator action (or selecting a new PR / raising the limit).
+// Ordinary edits, polling, and restarts never reset it.
+export const runtimeAutoReviewResetEpisodeRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeAutoReviewResetEpisodeRequest = z.infer<typeof runtimeAutoReviewResetEpisodeRequestSchema>;
+
+export const runtimeAutoReviewResetEpisodeResponseSchema = z.object({
+	ok: z.boolean(),
+	error: z.string().nullable(),
+});
+export type RuntimeAutoReviewResetEpisodeResponse = z.infer<typeof runtimeAutoReviewResetEpisodeResponseSchema>;
 
 // ── Versioned subscriptions with durable replay cursors ──────────────────────
 

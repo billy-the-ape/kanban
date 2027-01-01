@@ -22,6 +22,8 @@ import type {
 	GitHubPrTaskIdentity,
 	GitHubPrTrackingRecord,
 	RuntimeAgentId,
+	RuntimeAutoReviewResetEpisodeRequest,
+	RuntimeAutoReviewResetEpisodeResponse,
 	RuntimeBoardCard,
 	RuntimePrAuthorizedSnapshotRequest,
 	RuntimePrAuthorizedSnapshotResponse,
@@ -57,6 +59,7 @@ import type {
 } from "../core/api-contract";
 import { setTaskSelectedAutomationPr, updateTaskPrSettings } from "../core/task-board-mutations";
 import { type AutoMergePolicyStore, normalizeAutoMergeRepository } from "../pr-tracking/auto-merge-policy-store";
+import type { AutoReviewOrchestrator } from "../pr-tracking/auto-review-orchestration";
 import { type ConflictRepairService, findLinkForPrKey } from "../pr-tracking/conflict-repair-dispatch";
 import type { ConflictStateService } from "../pr-tracking/conflict-state-service";
 import type { PrInstalledConsumers } from "../pr-tracking/pr-consumer-registry";
@@ -82,6 +85,8 @@ import type { RuntimeTrpcWorkspaceScope } from "./app-router";
 export interface CreatePrTrackingApiDependencies {
 	getPrTrackingCoordinator: () => PrTrackingCoordinator | null;
 	getPrTrackingStore: () => PrRecordStoreBase;
+	/** AUTOREV-03: server-owned auto-review orchestration (episode reset). */
+	getAutoReviewOrchestrator?: () => AutoReviewOrchestrator | null;
 	/**
 	 * AM-1: the durable per-repository auto-merge policy store. Used to
 	 * resolve the CURRENT policy for a task's selected Automation PR before
@@ -197,7 +202,7 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		// All three PR tracking consumers (comment follow-up, merge
 		// completion, and the AM-3 auto-merge eligibility observer) are
 		// always installed.
-		installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true }),
+		installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true, autoReview: true }),
 	};
 
 	/** Reconcile live task-derived subscriptions after a board change. */
@@ -496,6 +501,7 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 			comments: commentsServableTask,
 			mergeCompletion: true,
 			autoMerge: true,
+			autoReview: true,
 		};
 		const gate = evaluatePrLifecycleGate({ card, installed });
 		const blockers: Array<{ kind: RuntimeTaskTrackingStateResponse["blockers"][number]["kind"]; message: string }> =
@@ -1031,15 +1037,18 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		if (!context.ok) {
 			return { ok: false, status: "blocked", reservation: toReservationView(null), error: context.reason };
 		}
-		// AM-4: the fenced merge write is exclusive to the server-side
-		// auto-merge executor; the browser can neither reserve nor trigger an
-		// auto merge.
-		if (input.operation === "auto_merge") {
+		// AM-4/AUTOREV-03: the fenced merge write and the auto-review run
+		// reservation are exclusive to the server-side executors; the browser
+		// can neither reserve nor trigger them.
+		if (input.operation === "auto_merge" || input.operation === "auto_review") {
 			return {
 				ok: false,
 				status: "blocked",
 				reservation: toReservationView(context.record),
-				error: "Auto-merge is reserved exclusively by the server-side auto-merge executor.",
+				error:
+					input.operation === "auto_merge"
+						? "Auto-merge is reserved exclusively by the server-side auto-merge executor."
+						: "Auto-review is reserved exclusively by the server-side auto-review orchestrator.",
 			};
 		}
 		const result = await reservePrOperation(
@@ -1078,6 +1087,16 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		if (!context.ok) {
 			return { ok: false, status: "blocked", reservation: toReservationView(null), error: context.reason };
 		}
+		// AUTOREV-03: the auto_review reservation is server-only; browsers
+		// must not validate it either.
+		if (input.operation === "auto_review") {
+			return {
+				ok: false,
+				status: "blocked",
+				reservation: toReservationView(context.record),
+				error: "Auto-review is reserved exclusively by the server-side auto-review orchestrator.",
+			};
+		}
 		const result = await validatePrOperation(deps.getPrTrackingStore(), context.prKey, input.operation, {
 			workspaceId: scope.workspaceId,
 			taskId: input.taskId,
@@ -1099,16 +1118,20 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		if (!context.ok) {
 			return { ok: false, status: "blocked", reservation: toReservationView(null), error: context.reason };
 		}
-		// AM-4: the `auto_merge` fence is exclusively owned by the
-		// server-side executor: the browser can neither reserve nor release
-		// it (a same-task non-force release would pass `heldByCaller`, and
-		// the force liveness probe cannot see the in-process executor).
-		if (input.operation === "auto_merge") {
+		// AM-4/AUTOREV-03: the `auto_merge` and `auto_review` fences are
+		// exclusively owned by the server-side executors: the browser can
+		// neither reserve nor release them (a same-task non-force release
+		// would pass `heldByCaller`, and the force liveness probe cannot see
+		// the in-process executor/orchestrator).
+		if (input.operation === "auto_merge" || input.operation === "auto_review") {
 			return {
 				ok: false,
 				status: "blocked",
 				reservation: toReservationView(context.record),
-				error: "Auto-merge is reserved exclusively by the server-side auto-merge executor.",
+				error:
+					input.operation === "auto_merge"
+						? "Auto-merge is reserved exclusively by the server-side auto-merge executor."
+						: "Auto-review is reserved exclusively by the server-side auto-review orchestrator.",
 			};
 		}
 		const force = input.force === true;
@@ -1393,6 +1416,25 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		return { ok: true, repository: normalized, policy: result.policy, reason: null };
 	};
 
+	// AUTOREV-03: explicit operator resume/reset of the shared activated-episode
+	// iteration budget. This is the ONLY API path that zeroes prior usage and
+	// clears the one-shot cap notification marker.
+	const resetAutoReviewEpisodeProcedure = async (
+		scope: RuntimeTrpcWorkspaceScope,
+		input: RuntimeAutoReviewResetEpisodeRequest,
+	): Promise<RuntimeAutoReviewResetEpisodeResponse> => {
+		const context = await resolveRecordContext(scope, input.taskId);
+		if (!context.ok) {
+			return { ok: false, error: context.reason };
+		}
+		const orchestrator = deps.getAutoReviewOrchestrator?.() ?? null;
+		if (!orchestrator) {
+			return { ok: false, error: "Auto-review orchestration is not configured." };
+		}
+		const result = await orchestrator.resetEpisode(context.prKey);
+		return { ok: result.ok, error: result.ok ? null : (result.reason ?? "Episode reset failed.") };
+	};
+
 	return {
 		setTaskPrSettings,
 		selectTaskAutomationPr,
@@ -1412,6 +1454,7 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		reservePrOperation: reservePrOperationProcedure,
 		validatePrOperation: validatePrOperationProcedure,
 		releasePrOperation: releasePrOperationProcedure,
+		resetAutoReviewEpisode: resetAutoReviewEpisodeProcedure,
 		readPrSnapshotEvents,
 	};
 }

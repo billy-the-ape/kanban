@@ -134,6 +134,13 @@ export async function reservePrOperation(
 		/** Optional validation hint: blocked when it disagrees with the record. */
 		headRef?: string | null;
 		expectedFencingGeneration?: number | undefined;
+		/**
+		 * AUTOREV-03: atomic launch-intent transform applied to the record
+		 * INSIDE the same registry transaction when the reservation succeeds,
+		 * so the reserved slot and the durable launch intent (e.g. the
+		 * auto_review run receipt) land atomically immediately before dispatch.
+		 */
+		transform?: (record: GitHubPrTrackingRecord) => GitHubPrTrackingRecord;
 		now?: () => number;
 	},
 ): Promise<PrOperationReservationResult> {
@@ -257,7 +264,7 @@ export async function reservePrOperation(
 			record.reservation.ownerRevision,
 			owner?.ownerRevision ?? 0,
 		);
-		const next: GitHubPrTrackingRecord = {
+		const base: GitHubPrTrackingRecord = {
 			...record,
 			revision: record.revision + 1,
 			updatedAt: now,
@@ -271,6 +278,7 @@ export async function reservePrOperation(
 				transferHandoff: null,
 			},
 		};
+		const next = options.transform ? options.transform(base) : base;
 		await registry.write(canonicalPrKey, next);
 		return { status: "reserved" as const, detail: null, recordRevision: next.revision, reservation: toView(next) };
 	});
