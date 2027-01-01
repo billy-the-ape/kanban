@@ -121,7 +121,7 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 		this.config = config;
 	}
 
-	async launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string }> {
+	async launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string; verdict?: unknown }> {
 		const controller = new AbortController();
 		const timeoutId = setTimeout(() => controller.abort(), this.config.timeoutMs ?? 120_000);
 
@@ -237,13 +237,14 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 			}
 			if (!result.verdict) {
 				// The adapter produced no valid verdict — visible blocker.
-				// AUTOREV-03 will mark the run as blocked.
-				return { launched: true, error: result.error ?? "no valid verdict produced" };
+				// Return launched:false so the orchestrator writes a blocked
+				// receipt with the reason instead of consuming budget.
+				return { launched: false, error: result.error ?? "no valid verdict produced" };
 			}
 
-			// 11. The verdict is normalized. AUTOREV-05 owns publication.
-			// This PR stores the verdict for later validation/publication.
-			return { launched: true };
+			// 11. Return the normalized verdict. AUTOREV-05 owns validation
+			// and publication.
+			return { launched: true, verdict: result.verdict };
 		} catch (error) {
 			return {
 				launched: false,

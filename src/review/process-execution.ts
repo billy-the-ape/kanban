@@ -3,14 +3,12 @@
 // Launch the selected executable directly with argument arrays and bounded
 // output; NEVER through a shell string. Enforce timeout, cancellation,
 // bounded output, and cleanup in finally paths. The worker environment is
-// scrubbed: GH_TOKEN, GITHUB_TOKEN, and unrelated ambient secrets are
-// removed. Kanban alone retains GitHub credentials.
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+// scrubbed using an ALLOWLIST: only PATH, LANG, TMPDIR, and explicit safe
+// overrides survive. GH_TOKEN, GITHUB_TOKEN, and all other ambient secrets
+// are removed. Kanban alone retains GitHub credentials.
+import { spawn } from "node:child_process";
 
 import { AUTO_REVIEW_MAX_OUTPUT_BUFFER_BYTES, AUTO_REVIEW_WORKER_TIMEOUT_MS } from "./path-validation";
-
-const execFileAsync = promisify(execFile);
 
 /**
  * Environment keys that must NEVER be passed to a reviewer worker.
@@ -32,36 +30,46 @@ export const SCRUBBED_ENV_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Scrub the worker environment: remove GitHub credentials and unrelated
- * ambient secrets. Only an explicit allowlist of safe variables survives.
- * Both the ambient environment AND overrides are scrubbed.
+ * Environment keys allowed through to the worker. This is an ALLOWLIST,
+ * not a denylist — anything not listed is dropped. This prevents ambient
+ * secrets (AWS keys, database URLs, etc.) and injection vectors
+ * (NODE_OPTIONS, LD_PRELOAD, GIT_CONFIG_*) from reaching the reviewer.
+ */
+const ALLOWED_ENV_KEYS: ReadonlySet<string> = new Set([
+	"PATH",
+	"LANG",
+	"LC_ALL",
+	"TMPDIR",
+	"TEMP",
+	"TMP",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"TERM",
+	"PI_CODING_AGENT_DIR",
+]);
+
+/**
+ * Scrub the worker environment using an allowlist. Only explicitly allowed
+ * variables and safe overrides survive. Both the ambient environment AND
+ * overrides are filtered.
  */
 export function scrubWorkerEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 	const scrubbed: NodeJS.ProcessEnv = {};
-	const isSecretKey = (key: string): boolean => {
-		const lowerKey = key.toLowerCase();
-		return (
-			SCRUBBED_ENV_KEYS.has(key) ||
-			lowerKey.includes("token") ||
-			lowerKey.includes("secret") ||
-			lowerKey.includes("password") ||
-			lowerKey.includes("apikey") ||
-			lowerKey.includes("api_key") ||
-			lowerKey.includes("credential")
-		);
-	};
-	for (const [key, value] of Object.entries(process.env)) {
-		if (isSecretKey(key)) {
-			continue;
+	for (const key of ALLOWED_ENV_KEYS) {
+		const value = process.env[key];
+		if (value !== undefined) {
+			scrubbed[key] = value;
 		}
-		scrubbed[key] = value;
 	}
-	// Also scrub overrides — they must not reintroduce secrets.
+	// Also apply safe overrides (e.g. HOME, PI_CODING_AGENT_DIR set by the
+	// adapter). Overrides must themselves be in the allowlist or explicitly
+	// safe keys.
 	for (const [key, value] of Object.entries(overrides)) {
-		if (isSecretKey(key)) {
-			continue;
+		if (ALLOWED_ENV_KEYS.has(key) || key === "HOME" || key === "PI_CODING_AGENT_DIR") {
+			scrubbed[key] = value;
 		}
-		scrubbed[key] = value;
 	}
 	return scrubbed;
 }
@@ -88,7 +96,8 @@ export interface WorkerProcessResult {
 /**
  * Launch an executable directly with an argument array. Never through a
  * shell. Enforces timeout, cancellation, bounded output, and cleanup in
- * finally paths.
+ * finally paths. Supports optional stdin input (for passing large prompts
+ * without argv E2BIG limits).
  *
  * @param binary - The executable path or name (resolved via PATH).
  * @param args - Argument array (no shell interpolation).
@@ -103,6 +112,8 @@ export async function launchWorkerProcess(
 		timeoutMs?: number;
 		maxBufferBytes?: number;
 		signal?: AbortSignal;
+		/** Optional stdin input (written to the child's stdin, then closed). */
+		stdinInput?: string;
 	} = {},
 ): Promise<WorkerProcessResult> {
 	const timeoutMs = options.timeoutMs ?? AUTO_REVIEW_WORKER_TIMEOUT_MS;
@@ -114,77 +125,101 @@ export async function launchWorkerProcess(
 	let bufferBound = false;
 	let missingBinary = false;
 
-	const controller = new AbortController();
-	const timeoutId = setTimeout(() => {
-		timedOut = true;
-		controller.abort();
-	}, timeoutMs);
+	return new Promise((resolve) => {
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
 
-	// Wire the caller's cancellation signal.
-	const onCancel = () => {
-		cancelled = true;
-		controller.abort();
-	};
-	if (options.signal) {
-		if (options.signal.aborted) {
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, timeoutMs);
+
+		const onCancel = () => {
 			cancelled = true;
 			controller.abort();
-		} else {
-			options.signal.addEventListener("abort", onCancel, { once: true });
+		};
+		if (options.signal) {
+			if (options.signal.aborted) {
+				cancelled = true;
+				controller.abort();
+			} else {
+				options.signal.addEventListener("abort", onCancel, { once: true });
+			}
 		}
-	}
 
-	try {
-		const { stdout, stderr } = await execFileAsync(binary, [...args], {
+		const child = spawn(binary, [...args], {
 			cwd: options.cwd,
 			env,
-			encoding: "utf8",
-			maxBuffer: maxBufferBytes,
-			signal: controller.signal,
+			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
-		return {
-			ok: true,
-			stdout: String(stdout ?? "").slice(0, maxBufferBytes),
-			stderr: String(stderr ?? "").slice(0, maxBufferBytes),
-			exitCode: 0,
-			timedOut: false,
-			cancelled: false,
-			bufferBound: false,
-			missingBinary: false,
+
+		const finish = (result: WorkerProcessResult) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timeoutId);
+			if (options.signal) {
+				options.signal.removeEventListener("abort", onCancel);
+			}
+			resolve(result);
 		};
-	} catch (error) {
-		const candidate = error as {
-			code?: string | number | null;
-			name?: string;
-			stdout?: unknown;
-			stderr?: unknown;
-			message?: unknown;
-		};
-		const message = String(candidate.message ?? "");
-		if (candidate.code === "ENOENT" || /ENOENT/.test(message)) {
-			missingBinary = true;
+
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (Buffer.byteLength(stdout, "utf8") + chunk.length > maxBufferBytes) {
+				bufferBound = true;
+				child.kill("SIGKILL");
+				return;
+			}
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (Buffer.byteLength(stderr, "utf8") + chunk.length > maxBufferBytes) {
+				bufferBound = true;
+				child.kill("SIGKILL");
+				return;
+			}
+			stderr += chunk.toString("utf8");
+		});
+
+		child.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") {
+				missingBinary = true;
+			}
+			finish({
+				ok: false,
+				stdout: stdout.slice(0, maxBufferBytes),
+				stderr: stderr.slice(0, maxBufferBytes) || error.message,
+				exitCode: null,
+				timedOut,
+				cancelled,
+				bufferBound,
+				missingBinary,
+			});
+		});
+
+		child.on("close", (code, _signal) => {
+			finish({
+				ok: code === 0 && !timedOut && !cancelled && !bufferBound,
+				stdout: stdout.slice(0, maxBufferBytes),
+				stderr: stderr.slice(0, maxBufferBytes),
+				exitCode: code,
+				timedOut,
+				cancelled,
+				bufferBound,
+				missingBinary: false,
+			});
+		});
+
+		controller.signal.addEventListener("abort", () => {
+			child.kill("SIGKILL");
+		});
+
+		// Write stdin input if provided, then close stdin.
+		if (options.stdinInput !== undefined) {
+			child.stdin.write(options.stdinInput);
 		}
-		if (
-			candidate.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
-			/ERR_CHILD_PROCESS_STDIO_MAXBUFFER|maxBuffer (size|length) exceeded/.test(message)
-		) {
-			bufferBound = true;
-		}
-		return {
-			ok: false,
-			stdout: String(candidate.stdout ?? "").slice(0, maxBufferBytes),
-			stderr: String(candidate.stderr ?? message).slice(0, maxBufferBytes),
-			exitCode: typeof candidate.code === "number" ? candidate.code : null,
-			timedOut,
-			cancelled,
-			bufferBound,
-			missingBinary,
-		};
-	} finally {
-		clearTimeout(timeoutId);
-		if (options.signal) {
-			options.signal.removeEventListener("abort", onCancel);
-		}
-	}
+		child.stdin.end();
+	});
 }

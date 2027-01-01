@@ -6,12 +6,12 @@
 // strict read-only approval behavior, no persistent trust, no shell or
 // repository-command access, and a scrubbed environment.
 //
-// The adapter writes the rendered prompt, the exact-head diff, and the
-// changed-file manifest into the isolated home, and appends the diff inline
-// to the prompt so the reviewer sees the code under review. The local
-// inference endpoint and model are passed through a generated Pi settings
-// file in the isolated agent dir, so Pi uses the configured llama-swap
-// endpoint directly rather than a default provider.
+// The adapter writes the exact-head diff and changed-file manifest into the
+// isolated home, and passes the full review prompt via stdin (not argv, to
+// avoid E2BIG limits and ps visibility). The process runs with
+// `cwd: isolated.homeDir` so Pi cannot access the Kanban server's working
+// directory. The local inference endpoint and model are configured through
+// a generated Pi settings file in the isolated agent dir.
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,30 +32,19 @@ const REVIEW_HOME_PREFIX = "kanban-auto-review-";
  * repository's Pi integration (see src/terminal/pi-session-options.ts):
  *   --no-approve: disable approval prompts (read-only mode)
  *   --session-id / --session-dir: pin a fresh isolated session
- *   --model / --provider: point at the configured local inference endpoint
  *
- * The prompt is passed as a positional argument (Pi's standard input).
+ * The prompt is passed via stdin (not argv) to avoid E2BIG limits.
+ * The inference endpoint/model are configured via the generated
+ * settings.json in the isolated agent dir, not via CLI flags.
  */
-function buildPiReviewArgs(
-	sessionDir: string,
-	sessionId: string,
-	inference: LlamaSwapConfig,
-	prompt: string,
-): string[] {
-	const args = ["--no-approve", "--session-id", sessionId, "--session-dir", sessionDir];
-	// Point Pi at the local llama-swap endpoint via provider/model flags.
-	// The provider URL is the completions URL root.
-	const endpointRoot = inference.completionsUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-	args.push("--provider", endpointRoot);
-	args.push("--model", inference.model);
-	// Pass the prompt as a positional argument.
-	args.push(prompt);
-	return args;
+function buildPiReviewArgs(sessionDir: string, sessionId: string): string[] {
+	return ["--no-approve", "--session-id", sessionId, "--session-dir", sessionDir];
 }
 
 /**
  * Create an isolated home/configuration for the reviewer worker.
- * Writes the prompt, diff, and manifest into the isolated home.
+ * Writes the diff and manifest into the isolated home, and generates a
+ * Pi settings file pointing at the local inference endpoint.
  */
 async function createIsolatedHome(
 	input: HarnessLaunchInput,
@@ -114,7 +103,9 @@ function buildFullPrompt(input: HarnessLaunchInput): string {
 
 /**
  * Pi harness adapter. Launches Pi non-interactively against the exact-head
- * evidence with a scrubbed environment and isolated home.
+ * evidence with a scrubbed environment and isolated home. The process runs
+ * with cwd set to the isolated home so Pi cannot access the host working
+ * directory.
  */
 export class PiReviewHarnessAdapter implements HarnessAdapter {
 	readonly harnessId = "pi";
@@ -130,18 +121,20 @@ export class PiReviewHarnessAdapter implements HarnessAdapter {
 
 			const sessionId = `auto-review-${input.headSha.slice(0, 12)}`;
 			const fullPrompt = buildFullPrompt(input);
-			const args = buildPiReviewArgs(isolated.sessionDir, sessionId, this.inference, fullPrompt);
+			const args = buildPiReviewArgs(isolated.sessionDir, sessionId);
 
-			// Scrubbed environment: no GH_TOKEN, GITHUB_TOKEN, or ambient
-			// secrets. Only safe variables survive.
+			// Scrubbed environment (allowlist): no GH_TOKEN, GITHUB_TOKEN,
+			// or ambient secrets. Only safe variables survive.
 			const env: NodeJS.ProcessEnv = {
 				PI_CODING_AGENT_DIR: isolated.agentDir,
 				HOME: isolated.homeDir,
 			};
 
 			const result = await launchWorkerProcess(this.binary, args, {
+				cwd: isolated.homeDir,
 				env,
 				signal,
+				stdinInput: fullPrompt,
 			});
 
 			if (result.missingBinary) {

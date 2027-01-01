@@ -121,16 +121,37 @@ describe("environment scrubbing", () => {
 	});
 
 	it("removes ambient secrets by key pattern", () => {
-		const env = scrubWorkerEnv({
-			API_KEY: "secret",
-			PASSWORD: "secret",
-			MY_SECRET: "secret",
-			SAFE_VAR: "ok",
-		});
-		expect(env.API_KEY).toBeUndefined();
-		expect(env.PASSWORD).toBeUndefined();
-		expect(env.MY_SECRET).toBeUndefined();
-		expect(env.SAFE_VAR).toBe("ok");
+		// Set an ambient secret that is NOT in the allowlist.
+		const originalAwsKey = process.env.AWS_ACCESS_KEY_ID;
+		const originalDbUrl = process.env.DATABASE_URL;
+		process.env.AWS_ACCESS_KEY_ID = "ambient-secret";
+		process.env.DATABASE_URL = "ambient-secret";
+		try {
+			const env = scrubWorkerEnv({
+				API_KEY: "secret",
+				PASSWORD: "secret",
+				MY_SECRET: "secret",
+			});
+			expect(env.API_KEY).toBeUndefined();
+			expect(env.PASSWORD).toBeUndefined();
+			expect(env.MY_SECRET).toBeUndefined();
+			// Ambient secrets not in allowlist are dropped.
+			expect(env.AWS_ACCESS_KEY_ID).toBeUndefined();
+			expect(env.DATABASE_URL).toBeUndefined();
+			// Allowlisted keys survive.
+			expect(env.PATH).toBeDefined();
+		} finally {
+			if (originalAwsKey === undefined) delete process.env.AWS_ACCESS_KEY_ID;
+			else process.env.AWS_ACCESS_KEY_ID = originalAwsKey;
+			if (originalDbUrl === undefined) delete process.env.DATABASE_URL;
+			else process.env.DATABASE_URL = originalDbUrl;
+		}
+	});
+
+	it("allows explicit safe overrides", () => {
+		const env = scrubWorkerEnv({ HOME: "/tmp/isolated", PI_CODING_AGENT_DIR: "/tmp/agent" });
+		expect(env.HOME).toBe("/tmp/isolated");
+		expect(env.PI_CODING_AGENT_DIR).toBe("/tmp/agent");
 	});
 });
 
