@@ -153,7 +153,13 @@ export async function brokerFileRequests(
 	}
 
 	// Coverage validation against the server manifest.
-	const manifestNames = new Set(manifestFiles.map((f) => f.filename));
+	// Build the known-names set from BOTH the current filename and the
+	// previous filename (for renames). A renamed file requested by its old
+	// name (previousFilename) is read at base and must not be reported as
+	// "unknown".
+	const manifestNames = new Set(
+		manifestFiles.flatMap((f) => (f.previousFilename ? [f.filename, f.previousFilename] : [f.filename])),
+	);
 	const deliveredHead = new Set(delivered.filter((f) => f.side === "head").map((f) => f.filename));
 	const deliveredBase = new Set(delivered.filter((f) => f.side === "base").map((f) => f.filename));
 	const missing: string[] = [];

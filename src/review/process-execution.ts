@@ -212,6 +212,14 @@ export async function launchWorkerProcess(
 			});
 		});
 
+		// If the controller was already aborted before spawn (caller signal
+		// pre-aborted, or timeout fired during setup), the abort event will
+		// never refire and the listener below would never run. Check the
+		// signal state after spawn and kill immediately.
+		if (controller.signal.aborted) {
+			child.kill("SIGKILL");
+		}
+
 		controller.signal.addEventListener("abort", () => {
 			child.kill("SIGKILL");
 		});

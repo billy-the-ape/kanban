@@ -90,10 +90,14 @@ export function getRuntimeReviewHarnessCatalog(): RuntimeReviewHarnessCatalog {
 
 		let blocker: string | null = null;
 		if (!available) {
-			if (!installed) {
-				blocker = `${label} is not installed (expected \`${binary}\` on PATH).`;
-			} else if (!audited) {
+			// Check !audited BEFORE !installed so the audit reason wins on
+			// every host, making tests host-independent. A harness that is
+			// both not installed and not audited reports the audit gap
+			// (the safety-relevant blocker), not the installation gap.
+			if (!audited) {
 				blocker = `${label} has no audited read-only reviewer adapter yet.`;
+			} else if (!installed) {
+				blocker = `${label} is not installed (expected \`${binary}\` on PATH).`;
 			}
 		}
 

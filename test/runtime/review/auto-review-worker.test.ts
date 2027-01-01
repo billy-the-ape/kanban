@@ -523,3 +523,56 @@ describe("prompt rendering with special characters", () => {
 		}
 	});
 });
+
+describe("pre-aborted signal handling", () => {
+	it("kills child immediately when caller signal is already aborted", async () => {
+		const controller = new AbortController();
+		controller.abort(); // pre-abort before launch
+		const result = await launchWorkerProcess("sleep", ["10"], {
+			timeoutMs: 10000,
+			signal: controller.signal,
+		});
+		expect(result.cancelled).toBe(true);
+		expect(result.ok).toBe(false);
+	});
+});
+
+describe("file broker rename coverage", () => {
+	it("does not report previousFilename as unknown for renamed files", async () => {
+		const manifestFiles = [
+			{
+				filename: "src/new-name.ts",
+				previousFilename: "src/old-name.ts",
+				status: "renamed",
+				baseSideRequired: true,
+			},
+		];
+		const adapter = createGitHubGhAdapter({
+			ghRunner: async () => {
+				const content = Buffer.from("content").toString("base64");
+				return {
+					ok: true,
+					stdout: JSON.stringify({ content, encoding: "base64" }),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			},
+		});
+		const parsed = { repository: "owner/repo", number: 1, host: "github.com" };
+
+		// Request the old name (previousFilename) at base — should be
+		// recognized as known, not unknown.
+		const result = await brokerFileRequests(
+			adapter,
+			parsed as never,
+			"head-sha-123",
+			"base-sha-456",
+			["src/old-name.ts"],
+			manifestFiles,
+		);
+		expect(result.ok).toBe(true);
+		expect(result.coverage).not.toBeNull();
+		expect(result.coverage?.unknown).toEqual([]);
+	});
+});
