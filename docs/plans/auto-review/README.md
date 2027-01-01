@@ -168,16 +168,17 @@ Approval alone does not complete a task or unlock successors. Auto-merge, auto-f
 
 ### Merge gating precedence
 
-When auto-review is **enabled**, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
+When the server rollout switch is **active**, the task's per-card auto-review setting is **enabled**, and a review run is required or exists for the current head, auto-review participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
 
 - An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
+- With the switch **off/dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
 - Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
 - A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 - Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
 - Do not imply that this can prevent external/manual/native GitHub merges.
 - Avoid creating a second merge executor.
 
-Test: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair.
+Test: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair when the rollout is active and a current-head run is required or exists. Also test rollout off/dry-run, per-card disable, and no current-head run required: the gate is a no-op and existing AM-3/AM-4 behavior is unchanged.
 
 ## Bounded review/repair iterations
 
@@ -371,7 +372,7 @@ The task UI offers **Task agent harness (default)** and **Inherit global default
 
 - Complete review-with-findings → repair/push → new-head review → approval loop; clean comment-only verdict with no repair; same-login comment-only publication; duplicate/restart delivery.
 - No-progress behavior: a completed repair without a new head must not trigger endless re-review/repair on that head.
-- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome only when the rollout is active and a current-head run is required or exists; rollout off/dry-run is a no-op with existing AM-3/AM-4 behavior unchanged.
 - Review ownership: competing claims, concurrent review/repair launches, same-head polling after submission, restart, failed launch, and disable/re-enable.
 - Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
 - Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.

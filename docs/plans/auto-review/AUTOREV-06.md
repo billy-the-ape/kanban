@@ -1,6 +1,6 @@
 # AUTOREV-06: Approval, CI, auto-merge, and merge-completion handoff
 
-**Status:** planning. **One implementation PR into `main`.** Depends on: AUTOREV-05 and the existing implemented AM-3/AM-4 auto-merge path. Read [README.md](./README.md), [README.md](../auto-merge/README.md), the referenced AUTOREV documents, and `AGENTS.md`.
+**Status:** planning. **One implementation PR into `main`.** Depends on: AUTOREV-05 and the existing implemented AM-3/AM-4 auto-merge path. Read [README.md](./README.md), [auto-merge README](../auto-merge/README.md), the referenced AUTOREV documents, and `AGENTS.md`.
 
 ## Deliverable
 
@@ -18,9 +18,10 @@ Approval alone never merges or completes a task. Missing/failed CI, approval wit
 
 ## Merge gating precedence
 
-When auto-review is **enabled**, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
+When the server rollout switch is **active**, the task's per-card auto-review setting is **enabled**, and a review run is required or exists for the current head, auto-review participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
 
 - An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
+- With the switch **off/dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
 - Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
 - A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 - Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
@@ -51,7 +52,8 @@ Required scenarios:
 - Denied merge, GitHub-required additional approvals, active repair/writer, and head changes block safely.
 - Auto-finish off merges without moving the task Done.
 - Duplicate observations/restart produce no duplicate merge or completion.
-- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome when the rollout is active and a current-head run is required or exists.
+- Rollout off/dry-run, per-card auto-review disabled, or no current-head run required: the auto-review merge gate is a no-op and existing AM-3/AM-4 behavior is unchanged, even though per-card auto-review defaults on.
 - Missing CI policy surfaces a clear configuration state; terminal-failed/skipped/missing/stale attempts are distinguished.
 
 ## Deployment and rollback
