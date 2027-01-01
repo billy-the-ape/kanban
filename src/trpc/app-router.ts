@@ -12,6 +12,8 @@ import type {
 	AutoMergePolicyGetResponse,
 	AutoMergePolicyUpdateRequest,
 	AutoMergePolicyUpdateResponse,
+	RuntimeAutoReviewResetEpisodeRequest,
+	RuntimeAutoReviewResetEpisodeResponse,
 	RuntimeBlockedTaskCleanupsResponse,
 	RuntimeClineAccountBalanceResponse,
 	RuntimeClineAccountOrganizationsResponse,
@@ -188,6 +190,8 @@ import {
 	autoMergePolicyGetResponseSchema,
 	autoMergePolicyUpdateRequestSchema,
 	autoMergePolicyUpdateResponseSchema,
+	runtimeAutoReviewResetEpisodeRequestSchema,
+	runtimeAutoReviewResetEpisodeResponseSchema,
 	runtimeBlockedTaskCleanupsResponseSchema,
 	runtimeClineAccountBalanceResponseSchema,
 	runtimeClineAccountOrganizationsResponseSchema,
@@ -823,6 +827,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimePrOperationReleaseRequest,
 		) => Promise<RuntimePrOperationReservationResponse>;
+		resetAutoReviewEpisode: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeAutoReviewResetEpisodeRequest,
+		) => Promise<RuntimeAutoReviewResetEpisodeResponse>;
 		readPrSnapshotEvents: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimePrSubscriptionRequest,
@@ -1453,6 +1461,12 @@ export const runtimeAppRouter = t.router({
 				.output(runtimePrOperationReservationResponseSchema)
 				.mutation(async ({ ctx, input }) => {
 					return await ctx.prTrackingApi.releasePrOperation(ctx.workspaceScope, input);
+				}),
+			resetAutoReviewEpisode: workspaceProcedure
+				.input(runtimeAutoReviewResetEpisodeRequestSchema)
+				.output(runtimeAutoReviewResetEpisodeResponseSchema)
+				.mutation(async ({ ctx, input }) => {
+					return await ctx.prTrackingApi.resetAutoReviewEpisode(ctx.workspaceScope, input);
 				}),
 			readPrSnapshotEvents: workspaceProcedure
 				.input(runtimePrSubscriptionRequestSchema)
