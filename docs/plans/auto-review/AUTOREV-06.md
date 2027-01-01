@@ -16,6 +16,21 @@ Connect a validated current-head auto-review approval to the **existing determin
 
 Approval alone never merges or completes a task. Missing/failed CI, approval without auto-merge, a denied merge, native auto-merge competition, active writer/repair, or stale head must not complete a task or release successors.
 
+## Merge gating precedence
+
+When auto-review is **enabled**, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
+
+- An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
+- Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
+- A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
+- Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
+- Do not imply that this can prevent external/manual/native GitHub merges.
+- Avoid creating a second merge executor.
+
+## Effective CI policy
+
+Specify whether auto-review inherits required checks without needing auto-merge arming, and how advisory-only repos configure monitored checks when they have no merge policy. Missing policy must surface a clear configuration state (do not infer an empty pass); distinguish terminal-failed/skipped/missing/stale attempts and explicit no-CI policy if supported. Include policy/effective CI attempt identity in invalidation semantics and avoid rerunning a completed review simply on polling.
+
 ## Implementation steps
 
 1. Inspect `auto-merge-eligibility.ts`, `auto-merge-executor.ts`, `auto-merge-evidence.ts`, `pr-merge-completion.ts`, `pr-reservations.ts`, and `docs/plans/auto-merge/README.md` plus their implemented notes.
@@ -36,6 +51,8 @@ Required scenarios:
 - Denied merge, GitHub-required additional approvals, active repair/writer, and head changes block safely.
 - Auto-finish off merges without moving the task Done.
 - Duplicate observations/restart produce no duplicate merge or completion.
+- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+- Missing CI policy surfaces a clear configuration state; terminal-failed/skipped/missing/stale attempts are distinguished.
 
 ## Deployment and rollback
 

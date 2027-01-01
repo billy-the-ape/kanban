@@ -18,10 +18,24 @@ Implement an audited, read-only local reviewer worker with adapters for supporte
 - Use a separate review worker/configuration, not Kanban’s live agent session. Call `llama-swap` directly with the configured local endpoint; do not route through `ai-gateway`. Reusing an inference instance is allowed only after checking endpoint access and model capacity.
 - Other harnesses are not available until their adapter and read-only safety capabilities are audited. An unavailable selected harness blocks visibly; never silently fall back to Vibe or another harness.
 
+### Enforceable isolation
+
+No checkout and no tokens in env are **not sufficient isolation**. A general coding harness subprocess under Kanban's service UID may still access its files/configs, cached gh auth, other worktrees, network services, or spawn subprocesses. Require **enforceable isolation**:
+
+- Dedicated restricted runtime/sandbox with allowlisted environment and an explicit tool surface.
+- No inherited cwd/config/plugins/MCP/credential stores.
+- Read-only pinned assets and isolated writable scratch.
+- Denied arbitrary network/exec/host paths; only a bounded run-bound file broker and allowed local inference endpoint.
+- Repository/diff/CI content is **untrusted prompt data** even for same-repo PRs.
+
+Test malicious repository instructions, attempts to access unrelated paths/env/credentials or launch commands, broker authorization and cancellation, and process-tree cleanup. A fake-executable argv sentinel alone does not establish the boundary.
+
+Specify the actual supported adapter(s) for initial rollout: at least one audited **Pi** adapter would make the current task-agent default useful in this deployment; do not imply all task harnesses are already supported.
+
 ## Worker behavior
 
 1. Resolve and validate the AUTOREV-03 run identity and effective settings immediately before launch. If unselected, use the selected task agent harness rather than assuming Vibe is installed.
-2. Fetch the exact-head diff and PR metadata through Kanban’s read-only GitHub adapter. Reject fork/external PRs and any head change.
+2. Fetch the exact-head diff and PR metadata through Kanban’s read-only GitHub adapter. Reject fork/external PRs and any head change. Follow the exact-head evidence protocol from AUTOREV-03: pinned snapshot, paginated manifest, consistency checks, deleted/renamed file handling, and coverage validation against the server manifest.
 3. Load pinned trusted assets and the rendered prompt; missing required prompt values block the run.
 4. Allow the reviewer to request repository-relative full files. Kanban validates each path, enforces request and size bounds, and returns contents at the exact reviewed head SHA. For example, a reviewer reviewing `src/auth.ts` may request `src/types.ts`; it cannot run `npm install` or `npm test` because no checkout, shell, or dependency installation is available.
 5. Enforce timeout, cancellation, bounded output, and cleanup in `finally` paths. Disabling or a newer head invalidates the run. Missing or unreadable requested evidence produces a visible blocker or incomplete-review diagnostic.
@@ -46,16 +60,17 @@ Suggested host configuration to document, not silently require in unit tests:
 
 Use deterministic fake executables/runners and synthetic repositories/diffs:
 
-1. Exact-head diff and requested files are verified through the read-only adapter; no checkout is created.
-2. Absolute paths, traversal, unsupported file types, oversized files, and missing evidence produce safe blockers or incomplete-review diagnostics.
+1. Exact-head diff and requested files are verified through the read-only adapter; no checkout is created. Pinned snapshot, paginated manifest, and coverage validation against the server manifest are enforced.
+2. Absolute paths, traversal, unsupported file types, oversized files, and missing evidence produce safe blockers or incomplete-review diagnostics. Binary, truncated patches, symlinks/submodules, and deleted/renamed files are handled without silent approval.
 3. With no auto-review harness selected, the selected task agent harness is used when its audited adapter is available; Vibe is not assumed or required.
 4. Worker argv contains no shell invocation, auto-approve, write credential, or task-agent autonomous flags.
 5. A sentinel proves no test/build/lint/install/hook command can run and no dependencies can be installed.
-6. Timeout, cancellation, bounded output, cleanup, and head-change handling work.
-7. Direct `llama-swap` configuration is used; `ai-gateway` is not called.
-8. Final JSON normalization rejects intermediate/truncated output and preserves Markdown/structured fields.
-9. Missing binary/assets/endpoint or unaudited harness produces a visible blocker without fallback to Vibe or another harness.
-10. No live inference or GitHub write is required by CI tests.
+6. Enforceable isolation is tested: malicious repository instructions, attempts to access unrelated paths/env/credentials or launch commands, broker authorization/cancellation, and process-tree cleanup. A fake-executable argv sentinel alone is not sufficient.
+7. Timeout, cancellation, bounded output, cleanup, and head-change handling work.
+8. Direct `llama-swap` configuration is used; `ai-gateway` is not called. Reviewer admission integrates with existing inference capacity/model-slot coordination; capacity waits consume no iteration.
+9. Final JSON normalization rejects intermediate/truncated output and preserves Markdown/structured fields.
+10. Missing binary/assets/endpoint or unaudited harness produces a visible blocker without fallback to Vibe or another harness.
+11. No live inference or GitHub write is required by CI tests.
 
 ## Deployment and rollback
 

@@ -65,6 +65,26 @@ The coordinator coalesces one in-flight review per PR/head and bounds runtime-wi
 - If the head changes during review, discard or reconcile the result and never submit it against the old head.
 - The reviewer must not infer that CI passed merely because a check list is empty.
 
+### Effective CI policy
+
+There already is a repository-scoped versioned `AutoMergePolicyStore` and exact-name current-head classifier (`auto-merge-policy-store.ts`, `auto-merge-eligibility.ts`). Specify:
+
+- Whether auto-review inherits its required checks **without needing auto-merge arming**.
+- How advisory-only repos configure monitored checks when they have no merge policy.
+- Missing policy must surface a **clear configuration state** (do not infer an empty pass).
+- Distinguish terminal-failed/skipped/missing/stale attempts and explicit no-CI policy if supported.
+- Include policy/effective CI attempt identity in invalidation semantics and avoid rerunning a completed review simply on polling.
+
+### Rollout and capacity
+
+Default-on per-card can remain as intended, but gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped; otherwise later phases may schedule or publish on existing tasks before operators can control it. Explicitly specify:
+
+- Dry-run/activation behavior.
+- Backfill behavior for existing heads.
+- Stopping queued/in-flight writes safely.
+
+Integrate reviewer admission with **existing inference capacity/model-slot coordination** (or a dedicated configured slot); a runtime-wide review-worker limit alone won't prevent direct llama-swap calls competing with long-running coding sessions. Define effective reviewer model/provider configuration per adapter, separate from task-session state; capacity waits/retries/polls consume no iteration. Add bounded retry/backoff and observable operational status.
+
 ## Reviewer harness selection
 
 Harness selection is separate from task-agent privileges. The default harness identity may come from the selected task agent, but the reviewer adapter must instead satisfy a stricter, explicit read-only capability contract.
@@ -92,6 +112,24 @@ Do not create a disposable repository checkout in V1. Kanban prepares the exact-
 For example, if a PR changes `src/auth.ts` and `tests/auth.test.ts`, Kanban supplies the diff and PR metadata. The reviewer may request `src/auth.ts` and `src/types.ts`; Kanban returns those files at the exact head SHA. The reviewer cannot run `npm install`, `npm test`, repository hooks, or other scripts, and cannot pull dependencies because no checkout is exposed.
 
 Missing, oversized, unreadable, or invalid file evidence produces a visible blocker or an explicitly incomplete review rather than a silent substitute.
+
+### Exact-head evidence protocol
+
+A moving PR diff endpoint is not immutable just because the metadata reports a head SHA. Specify a concrete protocol:
+
+- **Pinned snapshot**: pin base SHA, head SHA, and merge-base SHA. Fetch a complete paginated changed-file manifest before reading any diff.
+- **Consistency checks**: verify diff retrieval completeness before and after reads. Handle binary files, omitted/truncated patches, unsupported content, symlinks/submodules, and source limits without silently approving.
+- **Deleted/renamed files**: provide base-side content for deleted/renamed files, or explicitly mark the review incomplete.
+- **Coverage validation**: validate coverage against the server's manifest and successfully delivered evidence, not merely model-supplied `coverageComplete` or claimed file reads.
+- **Verdict consistency**: make blocking finding severity and no-blocking verdict mutually consistent. An unanchorable legitimate issue should remain a body finding, not be lost.
+
+### Publication write protocol
+
+For write recovery, journal a **stable unique publication ID/marker** (Kanban-generated and included in the review body), candidate digest, repo/PR/head/base, actor and event **before** POST. Reconcile fully paginated remote reviews by marker + expected actor/head/state after timeout/restart; if absence cannot be established, stop for operator attention.
+
+- Distinguish API request `APPROVE` from read-back state `APPROVED` throughout.
+- Use explicit `commit_id` for submissions.
+- A head/base/policy change between final read and POST cannot be atomically prevented by local fencing alone. Verify afterward, record stale/ambiguous outcomes, and **never allow such a receipt to authorize local auto-merge**.
 
 ## Reviewer can approve PR
 
@@ -121,6 +159,19 @@ Reuse the existing deterministic auto-merge path rather than creating a second c
 
 Approval alone does not complete a task or unlock successors. Auto-merge, auto-finish, CI policy, reviewer identity, and GitHub confirmation remain separate evidence and safeguards.
 
+### Merge gating precedence
+
+When auto-review is **enabled**, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
+
+- An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
+- Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
+- A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
+- Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
+- Do not imply that this can prevent external/manual/native GitHub merges.
+- Avoid creating a second merge executor.
+
+Test: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair.
+
 ## Bounded review/repair iterations
 
 Configure a positive integer **Max review/repair iterations**, default **8**, with a server-enforced upper bound of 64. The global value may be overridden per task; unset task overrides inherit the global value.
@@ -131,7 +182,30 @@ Configure a positive integer **Max review/repair iterations**, default **8**, wi
 - When another iteration would exceed the cap, stop both automatic review and automatic repair for that episode. Set `iteration_limit_reached` / `needs_attention`; do not submit another automated review or dispatch another repair.
 - Notify the user once at the cap in the task PR panel/activity state and with the existing notification/toast mechanism. If browser notifications are enabled and permission is granted, also send one browser notification. Persist the notification marker so a restart does not repeat it.
 - Show the current count, cap, effective harness, and a clear **Resume/reset automation** action in the blocker. Manual review remains available; only automatic iterations are stopped.
-- Exclude Kanban's own automated review comments from feedback that would schedule another repair. This prevents self-feedback cycles in addition to enforcing the cap.
+
+### Review ownership and run identity
+
+Auto-review needs an **independent stable review claimant**, separate from the existing repair-owner selection (`pr-owner-selection.ts` only considers `autoAddressComments=true`). The review claimant must:
+
+- Work when comments automation is off, without assigning a repair owner or bypassing ambiguous ownership.
+- Resolve same-PR cards with conflicting overrides deterministically (e.g. the card with the most restrictive settings wins, or an explicit operator selection).
+- Retain canonical PR/head-ref fencing so only one claimant holds a given PR/head.
+- Define eligibility for active writer, paused, deleted, and terminal tasks.
+
+The durable run dedupe key must be a **stable logical review fingerprint**: repository + canonical PR + exact head SHA + base/merge-base SHA + effective policy/harness/model/asset/prompt revisions + access scope. It must **not** be the mutable iteration count—incrementing the budget must not make an already-submitted same-head run look new. Keep attempt/launch counters separate from the fingerprint.
+
+Reserve the slot and persist launch intent **atomically immediately before** actual review/repair dispatch. Distinguish queued work from a started attempt, and reconcile crash windows conservatively.
+
+Define whether conflict repair consumes this budget (the shared-budget section names comment repair; conflict repair must be explicitly included or excluded). Scope the cap to the auto-review-enabled episode so legacy comment-only tasks are not unexpectedly throttled. Raising the cap extends the remaining budget without zeroing prior usage.
+
+### Review → repair loop provenance
+
+The review → repair loop must not suppress its own input. Separate provenance for **implementation-agent responses** vs **auto-review publication**:
+
+- Route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path **exactly once** (including body-only findings).
+- Keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair.
+- Respect `autoAddressComments` and the existing repair-owner gates; do not create a second repair dispatcher.
+- Define **no-progress behavior**: a completed repair without a new head must not trigger endless re-review/repair on that head.
 
 This new PR automation budget is distinct from the existing B-6 `reviewPolicy.maxRepairRounds`; do not reuse or silently change that separate review-lifecycle policy.
 
@@ -144,7 +218,20 @@ Use the Kanban **service environment**, not browser storage or per-repository se
 - Required scopes are least-privilege repository `contents` read and `pull-requests` write, plus checks/status read and any write scopes actually used.
 - The token is **not** given to any reviewer harness. Kanban mediates read-only diff/file requests, and the worker environment explicitly removes ambient GitHub credentials and other unrelated secrets.
 - An OAuth App's client ID/secret is not itself an automation credential. If the existing OWUI credential is OAuth-only, the Kanban service still needs a suitable token in its environment.
-- Automated approval requires a distinct reviewer identity. Configure it as a separate scoped GitHub App installation token or PAT in the same service environment. A GitHub App ID alone is insufficient without its private key and installation ID. Comment-only operation does not require that separate identity.
+
+### Separate reviewer credential provider
+
+The existing adapter resolves scope using `gh api user` and hashes the process-global `GH_TOKEN`/`GITHUB_TOKEN`. It cannot simply use an App installation credential or magically select a distinct reviewer identity from an unspecified service variable. Specify:
+
+- A **separate reviewer credential provider/env setting** (e.g. `KANBAN_AUTO_REVIEW_GH_TOKEN`).
+- **Per-invocation token selection** with no process-global mutation.
+- Identity/permission verification appropriate to supported credential types.
+- Expiration/rotation handling.
+- Binding of publication/read-back to the same expected actor/access scope.
+
+Start with a **distinct scoped reviewer PAT** if App identity/refresh support would overcomplicate V1; only advertise App tokens once their bot identity and refresh path are actually implemented. Keep merge/read/implementation credentials separate and never expose them to review processes.
+
+Test simultaneous calls with different identities, missing/expired/rotated token, same-author, and permission denial.
 
 Never print tokens in logs, prompt text, artifacts, or review comments. Authentication, permission, and rate-limit failures become visible blockers with bounded, redacted details.
 
@@ -165,6 +252,20 @@ The editor supports editing, reset-to-default, save validation, unsaved-change t
 Use the existing `{{token}}` interpolation and sanitization conventions. Unknown tokens remain untouched; missing required values block the run. Prompt text cannot override fixed requirements for read-only tools, exact-head review, structured output, full-file context, inline-anchor validation, or Kanban's approval policy.
 
 Trusted reviewer skills provide the fixed orchestration and formatting behavior. User-editable prompt text supplies project-specific review guidance only; it does not replace those safety contracts. Prompt configuration is independent of harness selection and approval permission.
+
+### Enforceable isolation
+
+No checkout and no tokens in env are **not sufficient isolation**. A general coding harness subprocess under Kanban's service UID may still access its files/configs, cached gh auth, other worktrees, network services, or spawn subprocesses. Require **enforceable isolation**:
+
+- Dedicated restricted runtime/sandbox with allowlisted environment and an explicit tool surface.
+- No inherited cwd/config/plugins/MCP/credential stores.
+- Read-only pinned assets and isolated writable scratch.
+- Denied arbitrary network/exec/host paths; only a bounded run-bound file broker and allowed local inference endpoint.
+- Repository/diff/CI content is **untrusted prompt data** even for same-repo PRs.
+
+Test malicious repository instructions, attempts to access unrelated paths/env/credentials or launch commands, broker authorization and cancellation, and process-tree cleanup. A fake-executable argv sentinel alone does not establish the boundary.
+
+Specify the actual supported adapter(s) for initial rollout: at least one audited **Pi** adapter would make the current task-agent default useful in this deployment; do not imply all task harnesses are already supported.
 
 ## Local worker and inference
 
@@ -202,15 +303,22 @@ If schema validation, path validation, anchor validation, or coverage validation
 
 ## Implementation sequence
 
-Each phase should be a separate, reviewable PR:
+The eight AUTOREV documents are the **authoritative dependency graph**. Each phase is a separate, reviewable PR:
 
-1. **AR-1 — Contracts and settings:** task setting with auto-review default on, reviewer-harness catalog, optional global/task harness overrides with the task-agent default, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, persistence, PR-panel controls, and Git Prompts UI. Approval remains off by default; existing cards without the new field are treated as auto-review on.
-2. **AR-2 — Observation and orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, shared iteration accounting, reservations, receipts, cap notifications, restart recovery, and bounded polling.
-3. **AR-3 — Local reviewer:** audited harness adapters with the task-agent default when unselected, pinned assets, direct `llama-swap`, exact-head diff and API-mediated file reads, no checkout, scrubbed environment, and read-only execution. Vibe is an optional adapter, not a hard-coded default.
-4. **AR-4 — Validation and publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, and handoff to the existing auto-merge and merge-completion consumers.
-5. **AR-5 — Verification and operator documentation:** deterministic tests, iteration/race/restart/idempotency coverage, UI tests, real local smoke-test runbook, permissions, rollout, and rollback.
+1. **AUTOREV-01 — Contracts and settings:** task setting with auto-review default on, reviewer-harness catalog, optional global/task harness overrides with the task-agent default, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, and persistence. Approval remains off by default; existing cards without the new field are treated as auto-review on.
+2. **AUTOREV-02 — Global settings and Git Prompts UI:** expose global defaults in Settings > General and add an Auto review variant to the Git Prompts editor.
+3. **AUTOREV-03 — Exact-head observation and durable orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, shared iteration accounting, reservations, receipts, cap notifications, restart recovery, and bounded polling.
+4. **AUTOREV-04 — API-mediated local reviewer and harness adapters:** audited harness adapters with the task-agent default when unselected, pinned assets, direct `llama-swap`, exact-head diff and API-mediated file reads, no checkout, scrubbed environment, enforceable isolation, and read-only execution. Vibe is an optional adapter, not a hard-coded default.
+5. **AUTOREV-05 — Verdict validation and Kanban-only publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, publication journaling, and handoff to the existing auto-merge and merge-completion consumers.
+6. **AUTOREV-06 — Approval, CI, auto-merge, and merge-completion handoff:** connect a validated current-head auto-review approval to the existing deterministic auto-merge and merge-completion consumers with fail-closed merge gating.
+7. **AUTOREV-07 — Task PR panel controls and operator status:** expose auto-review in the task PR settings/panel and task create-edit controls, with server-owned state and understandable blockers.
+8. **AUTOREV-08 — Cross-cutting verification, operator runbook, and rollout:** complete deterministic verification for the whole chain and add an operator runbook covering prerequisites, permissions, smoke testing, rollout, and rollback.
 
 Do not implement all phases in one agent turn or create implementation PRs automatically from this planning PR.
+
+### UI contract unification
+
+The task UI offers **Task agent harness (default)** and **Inherit global default**, but `null` currently means inherit global (cannot explicitly select task agent when a concrete global override exists). Either expose only inherit + concrete harnesses, or define a **distinct explicit task-agent sentinel** and validate it. Keep approval, opt-ins, settings revisions, and legacy workflows independent.
 
 ## Principal code touchpoints to verify during implementation
 
@@ -251,6 +359,21 @@ Do not implement all phases in one agent turn or create implementation PRs autom
 - Concurrent tasks for one PR are coalesced; restart and timeout recovery do not duplicate writes.
 - Missing credentials, insufficient permissions, rate limits, incomplete CI reads, and worker failures surface actionable blockers without token leakage.
 - Fork PRs are skipped in V1.
+
+### Architecture review test cases
+
+- Complete review-with-findings → repair/push → new-head review → approval loop; clean comment-only verdict with no repair; same-login comment-only publication; duplicate/restart delivery.
+- No-progress behavior: a completed repair without a new head must not trigger endless re-review/repair on that head.
+- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+- Review ownership: competing claims, concurrent review/repair launches, same-head polling after submission, restart, failed launch, and disable/re-enable.
+- Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
+- Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.
+- Isolation: malicious repository instructions, attempts to access unrelated paths/env/credentials, broker authorization/cancellation, process-tree cleanup.
+- Separate reviewer credentials: simultaneous calls with different identities, missing/expired/rotated token, same-author, permission denial.
+- CI policy: missing policy surfaces clear configuration state; terminal-failed/skipped/missing/stale attempts distinguished; policy attempt identity in invalidation.
+- Rollout: server-level kill switch gates scheduling/publication; dry-run/activation, backfill for existing heads, safe stop of queued/in-flight writes.
+- Capacity: reviewer admission integrates with existing inference capacity/model-slot coordination; capacity waits consume no iteration.
+- End-to-end regression: blocking review → actual repair → changed head/settled CI → approved review → existing auto-merge/auto-finish, including independent opt-ins and all negative gates.
 
 Use deterministic fake GitHub/harness runners and synthetic diffs in unit/integration tests. Do not perform live reviews, merges, pushes, or production changes in tests.
 

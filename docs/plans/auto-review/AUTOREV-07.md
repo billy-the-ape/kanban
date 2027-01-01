@@ -11,13 +11,17 @@ Expose auto-review in the task PR settings/panel and task create-edit controls, 
 Add:
 
 - **Enable auto review**, default **on** for every task, including existing cards without the new field. Tasks without an eligible selected PR produce no review work. Explicit disable cancels future work.
-- Harness choice: **Task agent harness (default)** / **Inherit global default** or a concrete available override, persisted as `autoReviewHarnessOverride`. There is no hard-coded Mistral Vibe default.
-- Iteration choice: inherit or explicit override, persisted as `autoReviewMaxIterationsOverride`; validate 1–64 server-side.
+- Harness choice: **Task agent harness (default)** / **Inherit global default** or a concrete available override, persisted as `autoReviewHarnessOverride`. There is no hard-coded Mistral Vibe default. **UI contract**: either expose only inherit + concrete harnesses, or define a distinct explicit task-agent sentinel and validate it (null currently means inherit global, which cannot explicitly select task agent when a concrete global override exists).
+- Iteration choice: inherit or explicit override, persisted as `autoReviewMaxIterationsOverride`; validate 1–64 server-side. The durable run dedupe key is a stable fingerprint, not the iteration count.
 - **Reviewer can approve PR** tri-state: explicit true/false or **Inherit global default**, persisted as `autoReviewCanApproveOverride: boolean | null`. Approval remains default off.
 
 Require an unambiguous selected Automation PR and eligible task before scheduling. Disable must remain possible even when other preconditions are invalid. Changing/unlinking the selected PR starts a new episode; disabling cancels future work and invalidates stale in-flight results where safe.
 
 Include the controls in task create/edit flows using the same server-owned field semantics. Do not inherit task-agent autonomous/write approval flags. Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly select an override.
+
+## Review ownership
+
+Auto-review needs an **independent stable review claimant**, separate from the existing repair-owner selection. Define how same-PR cards with conflicting overrides are resolved and retain canonical PR/head-ref fencing. Define eligibility for active writer, paused, deleted, and terminal tasks.
 
 ## Status and blockers
 
@@ -48,11 +52,13 @@ Follow existing accessible UI patterns and keep mobile layouts usable.
 1. Enable persists per task and defaults on; disabling cancels future work; tasks without an eligible selected PR produce no work.
 2. Global inheritance, explicit harness/iteration/approval overrides, and reset-to-inherit round-trip correctly.
 3. With no harness selected, the UI and server resolve the selected task agent harness rather than a hard-coded Vibe default.
-4. Unavailable harness produces a blocker without fallback; missing/ambiguous PR selection produces a clear not-ready state and no work.
-5. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
-6. Cap notification is not duplicated after restart; manual review remains available.
-7. Existing comment, auto-merge, and merge-completion controls are unchanged.
-8. No new browser poller, raw secret, or large reviewer payload is introduced.
+4. UI contract: either only inherit + concrete harnesses are exposed, or a distinct explicit task-agent sentinel is defined and validated.
+5. Unavailable harness produces a blocker without fallback; missing/ambiguous PR selection produces a clear not-ready state and no work.
+6. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
+7. Cap notification is not duplicated after restart; manual review remains available. Raising the cap extends remaining budget without zeroing prior usage.
+8. Review ownership: same-PR cards with conflicting overrides are resolved deterministically; eligibility for active writer/paused/deleted/terminal tasks is defined.
+9. Existing comment, auto-merge, and merge-completion controls are unchanged.
+10. No new browser poller, raw secret, or large reviewer payload is introduced.
 
 ## Deployment and rollback
 

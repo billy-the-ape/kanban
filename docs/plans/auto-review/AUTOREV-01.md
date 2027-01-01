@@ -20,12 +20,14 @@ Use the field names from the full plan where possible:
 - Task: `autoPrReviewEnabled` (recommended distinct name; default true when absent), `autoReviewHarnessOverride`, `autoReviewMaxIterationsOverride`, and `autoReviewCanApproveOverride`.
 - Global runtime config: nullable `autoReviewHarnessId`, `autoReviewMaxIterations`, `autoReviewCanApprove`, and `autoReviewPromptTemplate`. Null or absent `autoReviewHarnessId` means the task-agent default, not Vibe.
 - Task override semantics: null/absent means inherit the global value. If neither global nor task override is set, resolve the effective harness from the task's selected agent harness. Approval defaults to false globally and per task unless explicitly overridden.
-- Iteration limit: positive integer, default 8, server-enforced maximum 64. Do not reuse B-6 `reviewPolicy.maxRepairRounds`.
+- **UI contract**: the task UI offers "Task agent harness (default)" and "Inherit global default", but `null` currently means inherit global (cannot explicitly select task agent when a concrete global override exists). Either expose only inherit + concrete harnesses, or define a **distinct explicit task-agent sentinel** and validate it.
+- Iteration limit: positive integer, default 8, server-enforced maximum 64. Do not reuse B-6 `reviewPolicy.maxRepairRounds`. The durable run dedupe key must be a **stable logical review fingerprint** (PR + head + base/merge-base + effective policy/harness/model/assets/prompt revisions/access scope), **not** the mutable iteration count. Keep attempt/launch counters separate. Scope the cap to the auto-review-enabled episode; raising the cap extends remaining budget without zeroing prior usage. Define whether conflict repair consumes this budget.
 - Effective settings must resolve server-side at launch when auto-review is enabled and the task is eligible: explicit task override, otherwise explicit global override, otherwise the selected task agent harness. An unavailable or unsafe harness produces a visible blocker; never silently fall back to Vibe or another harness.
 - Add a separate server-owned `RuntimeReviewHarnessCatalog` contract. Do not treat task-agent `agentId`, Cline provider, autonomous mode, or write/auto-approve capabilities as reviewer capabilities. The selected task agent's `agentId` may choose the default harness identity only; reviewer privileges remain read-only and audited.
 - A harness is available only when its binary is installed, its adapter is launch-supported, and its read-only/exact-head diff/file-read/bounded-output capabilities have been audited. The Vibe adapter is optional and arrives in AUTOREV-04; it is not a hard-coded default or usable unless selected and audited.
 - Changing the task agent does not automatically rewrite saved auto-review harness settings. The user may explicitly select an override; no automatic synchronization is required.
 - Include the shipped `autoReviewPromptTemplate` and its default in runtime config. Its supported variables are `{{pr_url}}`, `{{repository}}`, `{{head_branch}}`, `{{base_branch}}`, `{{head_sha}}`, `{{base_sha}}`, and `{{ci_summary}}`. Unknown tokens remain untouched; missing required values block a run.
+- Add a **separate reviewer credential provider/env setting** (e.g. `KANBAN_AUTO_REVIEW_GH_TOKEN`) with per-invocation token selection (no process-global mutation), identity/permission verification, expiration/rotation, and binding of publication/read-back to the same expected actor/access scope. Start with a distinct scoped reviewer PAT; only advertise App tokens once their bot identity and refresh path are actually implemented.
 
 Define the durable run/receipt and verdict schemas in AUTOREV-03 through AUTOREV-05 rather than overloading this settings PR with the full runtime state machine.
 
@@ -52,11 +54,13 @@ Tests: relevant config, prompt, board-mutation, workspace-state, `test/runtime/p
 2. Tasks without an eligible selected PR produce no review work; explicit disable cancels future work.
 3. With no global or task harness override, the effective harness is the selected task agent harness when its reviewer adapter is available and audited.
 4. Explicit global/task overrides and reset-to-inherit validate and persist correctly; task-agent changes do not automatically rewrite saved settings.
-5. Iteration values outside 1–64 are rejected at the API and config layers.
+5. Iteration values outside 1–64 are rejected at the API and config layers. The durable run dedupe key is a stable fingerprint, not the iteration count.
 6. Task-agent autonomous/write flags cannot become reviewer-harness capabilities.
 7. Stale settings writes and whole-board saves cannot overwrite newer server-owned values.
 8. Unavailable harnesses produce a blocker rather than a silent fallback to Vibe or another harness.
-9. No GitHub request, worker launch, merge, or task completion occurs in this PR.
+9. UI contract: either only inherit + concrete harnesses are exposed, or a distinct explicit task-agent sentinel is defined and validated.
+10. Separate reviewer credential provider is defined with per-invocation token selection, identity verification, expiration/rotation, and actor/scope binding.
+11. No GitHub request, worker launch, merge, or task completion occurs in this PR.
 
 ## Deployment and rollback
 

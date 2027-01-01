@@ -41,18 +41,36 @@ Only Kanban submits through `gh api` using the service environment:
 ## Write protocol and identity
 
 1. Accept a validated candidate and acquire the server-owned reservation; re-read live task/PR/head/policy immediately before writing.
-2. Persist a small attempt journal before the GitHub write. Use a bounded noninteractive request and never log tokens or raw secrets.
-3. Submit `COMMENT` or `APPROVED` with the exact expected head. After success, error, or timeout, read GitHub back before deciding state or retrying.
-4. Persist the outcome before releasing the reservation. After an ambiguous timeout, reconcile remote state first; never blindly submit twice.
-5. Record the published review identity through the existing publication-attribution mechanisms so Kanban’s own automated comments are excluded from repair feedback.
+2. Persist a small attempt journal **before** the GitHub write. Journal a **stable unique publication ID/marker** (Kanban-generated and included in the review body), candidate digest, repo/PR/head/base, actor and event. Use a bounded noninteractive request and never log tokens or raw secrets.
+3. Submit `COMMENT` or `APPROVED` with the exact expected head and explicit `commit_id`. After success, error, or timeout, read GitHub back before deciding state or retrying.
+4. Persist the outcome before releasing the reservation. After an ambiguous timeout, reconcile fully paginated remote reviews by marker + expected actor/head/state; if absence cannot be established, stop for operator attention. Never blindly submit twice.
+5. Distinguish API request `APPROVE` from read-back state `APPROVED` throughout. A head/base/policy change between final read and POST cannot be atomically prevented by local fencing alone—verify afterward, record stale/ambiguous outcomes, and **never allow such a receipt to authorize local auto-merge**.
+6. Record the published review identity through the existing publication-attribution mechanisms so Kanban’s own automated comments are excluded from repair feedback. Separate provenance for implementation-agent responses vs auto-review publication: route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path exactly once; keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair.
 
-Comment-only operation uses the existing service `GH_TOKEN` / `GITHUB_TOKEN` fallback with least-privilege contents read and pull-request write plus required check/status reads. Approval-enabled deployment requires a separate scoped reviewer identity (GitHub App installation token or PAT) in the same service environment; a GitHub App ID alone is insufficient. Never give either credential to the reviewer harness.
+## Separate reviewer credentials
+
+The existing adapter resolves scope using `gh api user` and hashes the process-global `GH_TOKEN`/`GITHUB_TOKEN`. Specify a **separate reviewer credential provider/env setting** (e.g. `KANBAN_AUTO_REVIEW_GH_TOKEN`) with:
+
+- Per-invocation token selection (no process-global mutation).
+- Identity/permission verification appropriate to supported credential types.
+- Expiration/rotation handling.
+- Binding of publication/read-back to the same expected actor/access scope.
+
+Start with a **distinct scoped reviewer PAT** if App identity/refresh support would overcomplicate V1; only advertise App tokens once their bot identity and refresh path are actually implemented. Keep merge/read/implementation credentials separate and never expose them to review processes.
+
+Comment-only operation uses the existing service `GH_TOKEN` / `GITHUB_TOKEN` fallback with least-privilege contents read and pull-request write plus required check/status reads. Approval-enabled deployment requires a separate scoped reviewer identity. Never give either credential to the reviewer harness.
+
+Test simultaneous calls with different identities, missing/expired/rotated token, same-author, and permission denial.
 
 ## Expected files and tests
 
 Add focused validation/render/publication modules and extend `github-gh-adapter.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, runtime wiring, and API contracts as needed.
 
 Tests: synthetic diffs and malicious paths/anchors, Markdown and exact-head links, policy matrix, identity/permission cases, fake `gh` responses, timeout/restart/idempotency, and publication attribution. No live reviews in automated tests.
+
+## Merge gating
+
+When auto-review is enabled, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge: unresolved current review/blocking findings prevent merge until a fresh valid outcome or explicit operator override/disable. Include known auto-review approvals in eligibility only if their durable receipt is valid for the current base/head/policy and not stale. Preserve normal human-review/auto-merge behavior when auto-review is disabled. A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 
 ## Acceptance tests
 
@@ -63,6 +81,10 @@ Tests: synthetic diffs and malicious paths/anchors, Markdown and exact-head link
 5. Markdown/collapsible links point to the reviewed head; CI is not mislabeled as reviewer verification.
 6. Concurrent observations, restart, and timeout recovery do not duplicate writes.
 7. Missing credentials, insufficient permission, rate limits, and worker failures produce redacted actionable blockers.
+8. Separate reviewer credentials: simultaneous calls with different identities, missing/expired/rotated token, same-author, and permission denial are tested.
+9. Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.
+10. Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+11. Review → repair provenance: actionable reviewer findings route to auto-handle-comments exactly once; clean/advisory summaries and stale findings do not; no-progress behavior prevents endless re-review/repair.
 
 ## Deployment and rollback
 

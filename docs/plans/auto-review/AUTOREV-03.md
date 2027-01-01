@@ -16,9 +16,13 @@ Extend the existing PR tracking coordinator/consumer registry to observe PRs lin
 - Failed CI does not itself block an advisory review. Supply only sanitized CI context. CI results never substitute for reviewer analysis or approval.
 - Reuse the existing CI policy/evidence primitives where appropriate, including `auto-merge-evidence.ts` and `github-gh-adapter.ts`, but do not require auto-merge opt-in or an approval for an advisory review. If the current code lacks an explicit monitored-check contract, add a small versioned, nonempty, fail-closed policy rather than inventing an empty-pass fallback.
 
+### Effective CI policy semantics
+
+Specify whether auto-review inherits required checks without needing auto-merge arming, and how advisory-only repos configure monitored checks when they have no merge policy. Missing policy must surface a clear configuration state (do not infer an empty pass); distinguish terminal-failed/skipped/missing/stale attempts and explicit no-CI policy if supported. Include policy/effective CI attempt identity in invalidation semantics and avoid rerunning a completed review simply on polling.
+
 ## Durable run identity and receipts
 
-Key one durable run by repository, canonical PR, exact head SHA, effective harness, harness/adapter/asset revision, prompt revision, effective approval policy, and iteration count. Include base SHA and access scope where needed for safe reconciliation.
+Key one durable run by a **stable logical review fingerprint**: repository + canonical PR + exact head SHA + base/merge-base SHA + effective harness + harness/adapter/asset revision + prompt revision + effective approval policy + access scope. The fingerprint must **not** be the mutable iteration count—incrementing the budget must not make an already-submitted same-head run look new. Keep attempt/launch counters separate from the fingerprint.
 
 Resolve the effective harness using AUTOREV-01: explicit override first, otherwise the selected task agent harness when unselected. Do not hard-code Vibe or silently fall back when that harness is unavailable. Include the effective harness in the run identity so a changed selection cannot reuse an old verdict.
 
@@ -28,7 +32,18 @@ Persist small versioned receipts with states:
 
 Use revision-checked atomic updates through the existing record store. Coalesce one in-flight review per PR/head and bound runtime-wide worker and GitHub reads. Add a server-only `auto_review` reservation operation; browsers must not reserve or release it. Never hold the registry mutex during network or worker execution.
 
+Reserve the slot and persist launch intent **atomically immediately before** actual review/repair dispatch. Distinguish queued work from a started attempt, and reconcile crash windows conservatively.
+
 On startup or timeout, reconcile durable state and GitHub before retrying. A crash after a possible write must never cause a blind duplicate review. Release reservations only after the durable outcome is persisted.
+
+## Review ownership
+
+Auto-review needs an **independent stable review claimant**, separate from the existing repair-owner selection (`pr-owner-selection.ts` only considers `autoAddressComments=true`). The review claimant must:
+
+- Work when comments automation is off, without assigning a repair owner or bypassing ambiguous ownership.
+- Resolve same-PR cards with conflicting overrides deterministically.
+- Retain canonical PR/head-ref fencing so only one claimant holds a given PR/head.
+- Define eligibility for active writer, paused, deleted, and terminal tasks.
 
 ## Shared iteration budget
 
@@ -38,14 +53,28 @@ On startup or timeout, reconcile durable state and GitHub before retrying. A cra
 - Default 8, maximum 64. The ninth required launch sets `iteration_limit_reached` / `needs_attention` and stops both automatic review and automatic repair for that episode.
 - Reset only through explicit operator resume/reset, selecting a new PR, or raising the limit. Ordinary edits, polling, and restarts do not reset it.
 - Persist a notification marker so the cap produces one task-panel/activity notification and, when enabled and permitted, one browser notification—not duplicates after restart.
+- Define whether conflict repair consumes this budget; scope the cap to the auto-review-enabled episode so legacy comment-only tasks are not unexpectedly throttled. Raising the cap extends the remaining budget without zeroing prior usage.
 - Exclude Kanban’s own automated review comments from feedback that would schedule another repair.
+
+### Review → repair loop provenance
+
+Separate provenance for implementation-agent responses vs auto-review publication. Route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path **exactly once** (including body-only findings); keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair. Respect `autoAddressComments` and the existing repair-owner gates; no second repair dispatcher. Define **no-progress behavior**: a completed repair without a new head must not trigger endless re-review/repair on that head.
+
+### Exact-head evidence protocol
+
+A moving PR diff endpoint is not immutable just because the metadata reports a head SHA. Specify a concrete protocol:
+
+- **Pinned snapshot**: pin base SHA, head SHA, and merge-base SHA. Fetch a complete paginated changed-file manifest before reading any diff.
+- **Consistency checks**: verify diff retrieval completeness before and after reads. Handle binary files, omitted/truncated patches, unsupported content, symlinks/submodules, and source limits without silently approving.
+- **Deleted/renamed files**: provide base-side content for deleted/renamed files, or explicitly mark the review incomplete.
+- **Coverage validation**: validate coverage against the server's manifest and successfully delivered evidence, not merely model-supplied `coverageComplete` or claimed file reads.
 
 ## Implementation steps
 
 1. Inspect `pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, and the existing auto-merge consumer/executor patterns.
 2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility.
-3. Add bounded exact-head diff/CI evidence collection and Kanban-mediated file reads through the existing adapter and coordinator read coalescing.
-4. Add durable run identity, receipt store methods, reservation kind, in-flight fencing, restart reconciliation, and bounded worker handoff interfaces.
+3. Add bounded exact-head diff/CI evidence collection and Kanban-mediated file reads through the existing adapter and coordinator read coalescing, following the exact-head evidence protocol above.
+4. Add durable run identity (stable fingerprint), receipt store methods, reservation kind, in-flight fencing, restart reconciliation, and bounded worker handoff interfaces.
 5. Integrate shared iteration accounting with comment repair and conflict repair without changing B-6 `reviewPolicy.maxRepairRounds`.
 6. Add explicit resume/reset handling and persistent cap-notification state.
 7. Wire the consumer into `runtime-server.ts` with lazy accessors and no second scheduler.
@@ -60,13 +89,16 @@ Tests: `test/runtime/pr-tracking/` coordinator, registry, record-store, reservat
 
 1. Explicitly disabled tasks, tasks without an eligible selected PR, and fork/draft/unsupported PRs produce no review work.
 2. Eligible tasks with auto-review left at its default-on value schedule review work.
-3. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context.
+3. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context. Missing policy surfaces a clear configuration state.
 4. A head change during observation or execution marks the old run stale and prevents submission.
 5. Duplicate task observations and restarts coalesce without duplicate workers or writes.
-6. Review and comment repair share the budget across head changes; the ninth launch is blocked.
-7. Cap notification survives restart without duplication; explicit reset is required.
-8. Kanban’s own automated review comments do not schedule repair.
-9. No real GitHub write or local reviewer execution occurs in this PR.
+6. Review and comment repair share the budget across head changes; the ninth launch is blocked. Conflict repair budget consumption is explicitly defined.
+7. Cap notification survives restart without duplication; explicit reset is required. Raising the cap extends remaining budget without zeroing prior usage.
+8. Kanban’s own automated review comments do not schedule repair. Actionable reviewer findings route to auto-handle-comments exactly once; clean/advisory summaries and stale findings do not.
+9. No-progress behavior: a completed repair without a new head does not trigger endless re-review/repair.
+10. Review ownership: competing claims, concurrent launches, same-head polling after submission, restart, failed launch, and disable/re-enable are handled correctly.
+11. Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
+12. No real GitHub write or local reviewer execution occurs in this PR.
 
 ## Deployment and rollback
 

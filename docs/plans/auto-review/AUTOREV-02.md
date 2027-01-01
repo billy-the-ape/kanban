@@ -10,11 +10,15 @@ Expose the new global settings in **Settings > General** and add an **Auto revie
 
 Add accessible controls for:
 
-- **Default auto-review harness:** offer **Task agent harness (default)** plus concrete available harnesses from the server-owned reviewer catalog. There is no hard-coded Vibe default. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness.
-- **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared PR-automation episode budget, not B-6 `reviewPolicy.maxRepairRounds`.
+- **Default auto-review harness:** offer **Task agent harness (default)** plus concrete available harnesses from the server-owned reviewer catalog. There is no hard-coded Vibe default. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness. **UI contract**: either expose only inherit + concrete harnesses, or define a distinct explicit task-agent sentinel and validate it (null currently means inherit global, which cannot explicitly select task agent when a concrete global override exists).
+- **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared PR-automation episode budget, not B-6 `reviewPolicy.maxRepairRounds`. The durable run dedupe key is a stable fingerprint, not the iteration count.
 - **Reviewer can approve PR:** default off. Explain that approval also requires a complete current-head verdict and a known, distinct, authorized non-author identity. This checkbox does not enable `REQUEST_CHANGES`, merging, or task completion.
 
 Include these settings in unsaved-change tracking and save only fields the operator actually changed. Support reset-to-default behavior and surface server validation errors inline. Do not put credentials in the UI or browser storage.
+
+## Effective CI policy configuration
+
+Specify how advisory-only repos configure monitored checks when they have no merge policy. Missing policy must surface a clear configuration state (do not infer an empty pass); distinguish terminal-failed/skipped/missing/stale attempts and explicit no-CI policy if supported. Include policy/effective CI attempt identity in invalidation semantics.
 
 ## Git Prompts variant
 
