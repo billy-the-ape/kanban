@@ -4,7 +4,7 @@
 
 ## Deliverable
 
-Add the server-owned data contracts and persistence for PR auto-review (default on), global defaults, task overrides, reviewer-harness selection, iteration limits, approval permission, and the auto-review prompt template. This PR starts no worker, performs no GitHub writes, and enables nothing automatically.
+Add the server-owned data contracts and persistence for PR auto-review (default on), global defaults, task overrides, reviewer-harness selection, iteration limits, approval permission, the auto-review prompt template, and the server-level rollout/kill switch. This PR starts no worker, performs no GitHub writes, and enables nothing automatically; the switch defaults to off/dry-run.
 
 ## Naming and compatibility
 
@@ -18,7 +18,8 @@ Add the server-owned data contracts and persistence for PR auto-review (default 
 Use the field names from the full plan where possible:
 
 - Task: `autoPrReviewEnabled` (recommended distinct name; default true when absent), `autoReviewHarnessOverride`, `autoReviewMaxIterationsOverride`, and `autoReviewCanApproveOverride`.
-- Global runtime config: nullable `autoReviewHarnessId`, `autoReviewMaxIterations`, `autoReviewCanApprove`, and `autoReviewPromptTemplate`. Null or absent `autoReviewHarnessId` means the task-agent default, not Vibe.
+- Global runtime config: nullable `autoReviewHarnessId`, `autoReviewMaxIterations`, `autoReviewCanApprove`, `autoReviewPromptTemplate`, and a server-owned `autoReviewRollout`/`autoReviewKillSwitch` contract. Null or absent `autoReviewHarnessId` means the task-agent default, not Vibe.
+- The rollout switch defaults to **off/dry-run**. Per-card auto-review may default on, but AUTOREV-03 scheduling and AUTOREV-05 publication require explicit operator activation. Define dry-run, activation, backfill for existing heads, and safe stopping of queued/in-flight writes.
 - Task override semantics: null/absent means inherit the global value. If neither global nor task override is set, resolve the effective harness from the task's selected agent harness. Approval defaults to false globally and per task unless explicitly overridden.
 - **UI contract**: the task UI offers "Task agent harness (default)" and "Inherit global default", but `null` currently means inherit global (cannot explicitly select task agent when a concrete global override exists). Either expose only inherit + concrete harnesses, or define a **distinct explicit task-agent sentinel** and validate it.
 - Iteration limit: positive integer, default 8, server-enforced maximum 64. Do not reuse B-6 `reviewPolicy.maxRepairRounds`. The durable run dedupe key must be a **stable logical review fingerprint** (PR + head + base/merge-base + effective policy/harness/model/assets/prompt revisions/access scope), **not** the mutable iteration count. Keep attempt/launch counters separate. Scope the cap to the auto-review-enabled episode; raising the cap extends remaining budget without zeroing prior usage. Define whether conflict repair consumes this budget.
@@ -37,7 +38,7 @@ Define the durable run/receipt and verdict schemas in AUTOREV-03 through AUTOREV
 2. Add Zod schemas and TypeScript types for the new task/global settings, effective-settings resolution, and validation errors. Preserve legacy board/config parsing.
 3. Extend the dedicated PR settings mutation and `settingsRevision` CAS. Auto-review defaults on, but scheduling still requires an unambiguous selected Automation PR and an eligible task; disabling must always be accepted so future work can be stopped.
 4. Preserve server-owned fields during `saveWorkspaceState`; new cards must not accept client-forged automation settings.
-5. Extend global config load/save/update paths with normalization, validation, comparison, and atomic persistence. Unrelated saves must preserve existing auto-review values.
+5. Extend global config load/save/update paths with normalization, validation, comparison, and atomic persistence. Unrelated saves must preserve existing auto-review values. Persist the rollout switch with an off/dry-run default and explicit activation semantics.
 6. Add the separate reviewer catalog contract and availability/capability types. Do not copy the task-agent launch privilege model.
 7. Add the default auto-review prompt template and config response fields needed by AUTOREV-02.
 8. Add focused tests for schemas, defaults, task-agent default resolution, inheritance, validation, CAS conflicts, old configurations, and unrelated-save preservation.
@@ -60,10 +61,11 @@ Tests: relevant config, prompt, board-mutation, workspace-state, `test/runtime/p
 8. Unavailable harnesses produce a blocker rather than a silent fallback to Vibe or another harness.
 9. UI contract: either only inherit + concrete harnesses are exposed, or a distinct explicit task-agent sentinel is defined and validated.
 10. Separate reviewer credential provider is defined with per-invocation token selection, identity verification, expiration/rotation, and actor/scope binding.
-11. No GitHub request, worker launch, merge, or task completion occurs in this PR.
+11. The rollout switch persists off/dry-run by default; activation, backfill, and queued/in-flight stop semantics are defined for AUTOREV-03 and AUTOREV-05.
+12. No GitHub request, worker launch, merge, task completion, or automatic rollout activation occurs in this PR.
 
 ## Deployment and rollback
 
-No runtime execution, credential change, environment variable, service restart, or data migration is required. Default-on changes future behavior for existing eligible tasks when the implementation is deployed, so per-task disable must remain available. Roll back by reverting the additive schemas/settings; existing boards remain usable. AUTOREV-02 exposes the global controls; later PRs implement execution and the task panel.
+No runtime execution, credential change, environment variable, service restart, data migration, or rollout activation is required. Default-on per-card settings do not schedule or publish while the server switch is off/dry-run, so per-task disable must remain available. Roll back by reverting the additive schemas/settings; existing boards remain usable. AUTOREV-02 exposes the global controls; later PRs implement execution and the task panel.
 
 **PR description checklist:** settings/defaults, API changes, compatibility and migration notes, exact test commands/results, confirmation that no runtime action is enabled, and rollback.

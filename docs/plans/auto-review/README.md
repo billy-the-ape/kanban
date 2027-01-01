@@ -36,8 +36,9 @@ Validated TRPC mutation and task/PR reservation
 Existing PR tracking coordinator observes exact head + CI
         |
         v
-One durable run keyed by repository, PR, head SHA, effective harness,
-harness/asset revision, prompt revision, approval policy, and iteration count
+One durable run keyed by the stable review fingerprint described below:
+repository, PR, head/base SHAs, effective harness, harness/asset revision,
+prompt revision, approval policy, and access scope (never iteration count)
         |
         v
 Exact-head diff + Kanban-mediated file reads + pinned trusted assets
@@ -77,7 +78,13 @@ There already is a repository-scoped versioned `AutoMergePolicyStore` and exact-
 
 ### Rollout and capacity
 
-Default-on per-card can remain as intended, but gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped; otherwise later phases may schedule or publish on existing tasks before operators can control it. Explicitly specify:
+Default-on per-card can remain as intended, but gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped; otherwise later phases may schedule or publish on existing tasks before operators can control it. Phase ownership is explicit:
+
+- **AUTOREV-01** owns the server-owned switch contract and persistence. Its default is **off/dry-run**, even though each eligible card's auto-review setting defaults on.
+- **AUTOREV-03** may only schedule work when the switch is active; **AUTOREV-05** may only publish when it is active.
+- **AUTOREV-08** owns the operator activation/backfill/stop procedure and its verification; activation is an explicit operator action, never an automatic side effect of deployment.
+
+Specify:
 
 - Dry-run/activation behavior.
 - Backfill behavior for existing heads.
@@ -103,7 +110,7 @@ Mirror the task agent override pattern without sharing its privilege model:
 - Auto-review itself defaults to **on** for every task, including existing cards without the new field; explicit `false` disables it. Tasks without an eligible selected PR remain inactive.
 - Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly select an override. No automatic synchronization is required.
 - The effective task selection is validated server-side at launch. An unavailable, uninstalled, unsupported, or unsafe harness produces a visible blocker; Kanban never silently falls back to a different harness or to Vibe.
-- Include the effective harness, adapter/asset revision, prompt revision, approval policy, and iteration count in the durable run identity so changing settings cannot be mistaken for an already-completed review of the same configuration.
+- Include the effective harness, adapter/asset revision, prompt revision, approval policy, base/head SHAs, and access scope in the durable run identity so changing settings cannot be mistaken for an already-completed review of the same configuration. Keep iteration/launch counters separate as described in **Review ownership and run identity** below.
 
 ## Reviewer evidence: exact-head diff and file reads
 
@@ -309,7 +316,7 @@ The eight AUTOREV documents are the **authoritative dependency graph**. Each pha
 2. **AUTOREV-02 — Global settings and Git Prompts UI:** expose global defaults in Settings > General and add an Auto review variant to the Git Prompts editor.
 3. **AUTOREV-03 — Exact-head observation and durable orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, shared iteration accounting, reservations, receipts, cap notifications, restart recovery, and bounded polling.
 4. **AUTOREV-04 — API-mediated local reviewer and harness adapters:** audited harness adapters with the task-agent default when unselected, pinned assets, direct `llama-swap`, exact-head diff and API-mediated file reads, no checkout, scrubbed environment, enforceable isolation, and read-only execution. Vibe is an optional adapter, not a hard-coded default.
-5. **AUTOREV-05 — Verdict validation and Kanban-only publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, publication journaling, and handoff to the existing auto-merge and merge-completion consumers.
+5. **AUTOREV-05 — Verdict validation and Kanban-only publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, and publication journaling. Handoff to auto-merge and merge-completion, including fail-closed merge gating, is AUTOREV-06.
 6. **AUTOREV-06 — Approval, CI, auto-merge, and merge-completion handoff:** connect a validated current-head auto-review approval to the existing deterministic auto-merge and merge-completion consumers with fail-closed merge gating.
 7. **AUTOREV-07 — Task PR panel controls and operator status:** expose auto-review in the task PR settings/panel and task create-edit controls, with server-owned state and understandable blockers.
 8. **AUTOREV-08 — Cross-cutting verification, operator runbook, and rollout:** complete deterministic verification for the whole chain and add an operator runbook covering prerequisites, permissions, smoke testing, rollout, and rollback.

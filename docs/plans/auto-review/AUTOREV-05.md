@@ -28,6 +28,7 @@ Preserve Markdown rather than flattening it into prose. Add collapsible **Change
 
 Only Kanban submits through `gh api` using the service environment:
 
+- Publication requires AUTOREV-01's server rollout switch to be active; off/dry-run blocks the write, and AUTOREV-08 owns explicit operator activation.
 - With effective `autoReviewCanApprove` off, always submit `COMMENT`, even when there are no blocking issues.
 - With approval on, submit `APPROVED` only when all conditions hold:
   1. the normalized verdict explicitly says there are no blocking issues;
@@ -40,12 +41,12 @@ Only Kanban submits through `gh api` using the service environment:
 
 ## Write protocol and identity
 
-1. Accept a validated candidate and acquire the server-owned reservation; re-read live task/PR/head/policy immediately before writing.
+1. Accept a validated candidate and acquire the server-owned reservation; re-read live task/PR/head/policy and the rollout switch immediately before writing.
 2. Persist a small attempt journal **before** the GitHub write. Journal a **stable unique publication ID/marker** (Kanban-generated and included in the review body), candidate digest, repo/PR/head/base, actor and event. Use a bounded noninteractive request and never log tokens or raw secrets.
 3. Submit `COMMENT` or `APPROVED` with the exact expected head and explicit `commit_id`. After success, error, or timeout, read GitHub back before deciding state or retrying.
 4. Persist the outcome before releasing the reservation. After an ambiguous timeout, reconcile fully paginated remote reviews by marker + expected actor/head/state; if absence cannot be established, stop for operator attention. Never blindly submit twice.
 5. Distinguish API request `APPROVE` from read-back state `APPROVED` throughout. A head/base/policy change between final read and POST cannot be atomically prevented by local fencing alone—verify afterward, record stale/ambiguous outcomes, and **never allow such a receipt to authorize local auto-merge**.
-6. Record the published review identity through the existing publication-attribution mechanisms so Kanban’s own automated comments are excluded from repair feedback. Separate provenance for implementation-agent responses vs auto-review publication: route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path exactly once; keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair.
+6. Record the published review identity through the existing publication-attribution mechanisms so Kanban’s own automated comments are excluded from repair feedback. **AUTOREV-05 owns** publication attribution, self-comment exclusion, exactly-once routing, and no-progress behavior; AUTOREV-03 only provides a stubbed routing interface. Separate provenance for implementation-agent responses vs auto-review publication: route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path exactly once; keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair. A completed repair without a new head must not trigger endless re-review/repair.
 
 ## Separate reviewer credentials
 
@@ -64,13 +65,9 @@ Test simultaneous calls with different identities, missing/expired/rotated token
 
 ## Expected files and tests
 
-Add focused validation/render/publication modules and extend `github-gh-adapter.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, runtime wiring, and API contracts as needed.
+Add focused validation/render/publication modules and extend `github-gh-adapter.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, `comment-automation-service.ts`, `github-pr-client.ts`, runtime wiring, and API contracts as needed for the routing boundary described above.
 
 Tests: synthetic diffs and malicious paths/anchors, Markdown and exact-head links, policy matrix, identity/permission cases, fake `gh` responses, timeout/restart/idempotency, and publication attribution. No live reviews in automated tests.
-
-## Merge gating
-
-When auto-review is enabled, it participates as a **local, fail-closed prerequisite** to Kanban auto-merge: unresolved current review/blocking findings prevent merge until a fresh valid outcome or explicit operator override/disable. Include known auto-review approvals in eligibility only if their durable receipt is valid for the current base/head/policy and not stale. Preserve normal human-review/auto-merge behavior when auto-review is disabled. A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 
 ## Acceptance tests
 
@@ -83,7 +80,7 @@ When auto-review is enabled, it participates as a **local, fail-closed prerequis
 7. Missing credentials, insufficient permission, rate limits, and worker failures produce redacted actionable blockers.
 8. Separate reviewer credentials: simultaneous calls with different identities, missing/expired/rotated token, same-author, and permission denial are tested.
 9. Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.
-10. Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome.
+10. Rollout gate: off/dry-run blocks publication; explicit activation, backfill, and safe stopping of queued/in-flight writes follow the AUTOREV-01 contract.
 11. Review → repair provenance: actionable reviewer findings route to auto-handle-comments exactly once; clean/advisory summaries and stale findings do not; no-progress behavior prevents endless re-review/repair.
 
 ## Deployment and rollback

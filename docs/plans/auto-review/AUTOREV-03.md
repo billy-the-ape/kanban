@@ -4,7 +4,7 @@
 
 ## Deliverable
 
-Extend the existing PR tracking coordinator/consumer registry to observe PRs linked to tasks with auto-review enabled by default, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry.
+Extend the existing PR tracking coordinator/consumer registry to observe PRs linked to tasks with auto-review enabled by default, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry. All scheduling is gated by AUTOREV-01's server rollout switch, which defaults to off/dry-run.
 
 ## V1 eligibility and evidence
 
@@ -19,6 +19,10 @@ Extend the existing PR tracking coordinator/consumer registry to observe PRs lin
 ### Effective CI policy semantics
 
 Specify whether auto-review inherits required checks without needing auto-merge arming, and how advisory-only repos configure monitored checks when they have no merge policy. Missing policy must surface a clear configuration state (do not infer an empty pass); distinguish terminal-failed/skipped/missing/stale attempts and explicit no-CI policy if supported. Include policy/effective CI attempt identity in invalidation semantics and avoid rerunning a completed review simply on polling.
+
+### Rollout gate
+
+AUTOREV-01 owns the server-owned rollout/kill-switch contract and its off/dry-run default. AUTOREV-03 must not schedule actual review work unless an operator activates that switch. Define dry-run, backfill for existing heads, and safe stopping of queued work. AUTOREV-05 applies the same gate before publication, and AUTOREV-08 owns the explicit operator activation/backfill/stop procedure and verification.
 
 ## Durable run identity and receipts
 
@@ -54,11 +58,10 @@ Auto-review needs an **independent stable review claimant**, separate from the e
 - Reset only through explicit operator resume/reset, selecting a new PR, or raising the limit. Ordinary edits, polling, and restarts do not reset it.
 - Persist a notification marker so the cap produces one task-panel/activity notification and, when enabled and permitted, one browser notification—not duplicates after restart.
 - Define whether conflict repair consumes this budget; scope the cap to the auto-review-enabled episode so legacy comment-only tasks are not unexpectedly throttled. Raising the cap extends the remaining budget without zeroing prior usage.
-- Exclude Kanban’s own automated review comments from feedback that would schedule another repair.
 
-### Review → repair loop provenance
+### Routing interface boundary
 
-Separate provenance for implementation-agent responses vs auto-review publication. Route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path **exactly once** (including body-only findings); keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair. Respect `autoAddressComments` and the existing repair-owner gates; no second repair dispatcher. Define **no-progress behavior**: a completed repair without a new head must not trigger endless re-review/repair on that head.
+AUTOREV-03 owns budget accounting and a **stubbed review/repair routing interface** only. It does not implement publication attribution, self-comment exclusion, validated-verdict consumption, exactly-once routing, or no-progress repair behavior. AUTOREV-05 owns those behaviors and their tests because it receives validated verdicts and writes publication attribution; the full contract remains specified in the README and AUTOREV-05.
 
 ### Exact-head evidence protocol
 
@@ -72,7 +75,7 @@ A moving PR diff endpoint is not immutable just because the metadata reports a h
 ## Implementation steps
 
 1. Inspect `pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, and the existing auto-merge consumer/executor patterns.
-2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility.
+2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility, gated by the rollout switch.
 3. Add bounded exact-head diff/CI evidence collection and Kanban-mediated file reads through the existing adapter and coordinator read coalescing, following the exact-head evidence protocol above.
 4. Add durable run identity (stable fingerprint), receipt store methods, reservation kind, in-flight fencing, restart reconciliation, and bounded worker handoff interfaces.
 5. Integrate shared iteration accounting with comment repair and conflict repair without changing B-6 `reviewPolicy.maxRepairRounds`.
@@ -81,27 +84,27 @@ A moving PR diff endpoint is not immutable just because the metadata reports a h
 
 ## Expected files and tests
 
-Primary files: `src/core/api-contract.ts`, `src/pr-tracking/pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, `github-gh-adapter.ts`, and `src/server/runtime-server.ts`; add a focused auto-review orchestration module rather than enlarging the coordinator indiscriminately.
+Primary files: `src/core/api-contract.ts`, `src/pr-tracking/pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `github-gh-adapter.ts`, and `src/server/runtime-server.ts`; add a focused auto-review orchestration module rather than enlarging the coordinator indiscriminately. AUTOREV-05 owns changes to `pr-publication-attribution.ts` and the comment-routing path.
 
 Tests: `test/runtime/pr-tracking/` coordinator, registry, record-store, reservation, publication-attribution, API, and new auto-review orchestration suites. Use fake timers/adapters and temporary state roots.
 
 ## Acceptance tests
 
 1. Explicitly disabled tasks, tasks without an eligible selected PR, and fork/draft/unsupported PRs produce no review work.
-2. Eligible tasks with auto-review left at its default-on value schedule review work.
+2. Eligible tasks with auto-review left at its default-on value schedule review work only when the rollout switch is active; off/dry-run schedules no actual work.
 3. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context. Missing policy surfaces a clear configuration state.
 4. A head change during observation or execution marks the old run stale and prevents submission.
 5. Duplicate task observations and restarts coalesce without duplicate workers or writes.
 6. Review and comment repair share the budget across head changes; the ninth launch is blocked. Conflict repair budget consumption is explicitly defined.
 7. Cap notification survives restart without duplication; explicit reset is required. Raising the cap extends remaining budget without zeroing prior usage.
-8. Kanban’s own automated review comments do not schedule repair. Actionable reviewer findings route to auto-handle-comments exactly once; clean/advisory summaries and stale findings do not.
-9. No-progress behavior: a completed repair without a new head does not trigger endless re-review/repair.
+8. AUTOREV-03 exposes only a stubbed routing interface; publication attribution, self-comment exclusion, exactly-once routing, and no-progress behavior are owned and tested by AUTOREV-05.
+9. Rollout gate: off/dry-run blocks scheduling; activation, backfill for existing heads, and queued-work stopping follow the AUTOREV-01 contract.
 10. Review ownership: competing claims, concurrent launches, same-head polling after submission, restart, failed launch, and disable/re-enable are handled correctly.
 11. Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
-12. No real GitHub write or local reviewer execution occurs in this PR.
+12. No real GitHub write, local reviewer execution, or automatic rollout activation occurs in this PR.
 
 ## Deployment and rollback
 
-The new receipts are additive and optional for old records; no manual migration is needed. Auto-review is on by default and can be disabled per task. Rolling back the implementation disables future scheduling; persisted receipts remain for diagnostics.
+The new receipts are additive and optional for old records; no manual migration is needed. Per-card auto-review is on by default and can be disabled per task, but actual scheduling remains off/dry-run until the server switch is activated. Rolling back the implementation disables future scheduling; persisted receipts remain for diagnostics.
 
 **PR description checklist:** consumer/read-demand changes, durable receipt/reservation behavior, iteration semantics, tests and results, no-worker/no-write statement, migration and rollback.

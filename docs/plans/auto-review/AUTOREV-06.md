@@ -4,7 +4,7 @@
 
 ## Deliverable
 
-Connect a validated current-head auto-review approval to the **existing deterministic auto-merge and merge-completion consumers**. Do not create a second merge policy, merge executor, or task-completion rule.
+Connect a validated current-head auto-review approval to the **existing deterministic auto-merge and merge-completion consumers**. AUTOREV-05 supplies the validated publication receipt only; this PR owns the eligibility/executor changes and merge-gating tests. Do not create a second merge policy, merge executor, or task-completion rule.
 
 ## Required chain
 

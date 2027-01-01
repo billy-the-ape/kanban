@@ -60,13 +60,13 @@ Add a concise runbook, such as `docs/auto-review.md`, covering:
 5. Document optional host settings `KANBAN_AUTO_REVIEW_VIBE_BIN`, `KANBAN_AUTO_REVIEW_ASSETS_REF`, `KANBAN_AUTO_REVIEW_STATE_ROOT`, `KANBAN_AUTO_REVIEW_COMPLETIONS_URL`, and `KANBAN_AUTO_REVIEW_MODEL` as operator configuration, not task settings. Vibe-specific variables are used only when Vibe is selected; the state root is optional isolated harness state, not a repository checkout.
 6. Configure global defaults and per-task inheritance/overrides; when unselected, use the selected task agent harness. Auto-review is on by default for eligible tasks; approval remains off until deliberately enabled. Provide an explicit per-task disable path.
 7. Configure an explicit nonempty monitored CI policy for full automation; never treat an empty check list as passing. Missing policy surfaces a clear configuration state.
-8. Gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped. Specify dry-run/activation, backfill for existing heads, and safe stop of queued/in-flight writes.
+8. Use AUTOREV-01's **server-level rollout/kill switch**, defaulting to off/dry-run. AUTOREV-03 gates scheduling and AUTOREV-05 gates publication; AUTOREV-08 provides the explicit operator activation step, backfill for existing heads, and safe stop of queued/in-flight writes until all prerequisites and task-panel/status/disable controls are shipped.
 9. Smoke test first in comment-only mode on a disposable repository/PR, then test approval and the full auto-merge/auto-finish chain only with explicit operator approval. Include negative cases for stale head, incomplete CI, invalid verdict, self-approval, iteration cap, restart, denied merge, invalid file paths, and oversized/missing file evidence.
 10. Roll out selectively. Auto-review is on by default for eligible tasks, so operators must be able to disable auto-review for a task and/or approval; code rollback cannot undo published reviews or merges.
 
 ## Acceptance criteria
 
-- Every README required safety/test case has a deterministic test or an explicitly documented reason it is covered elsewhere.
+- Every README required safety/test case has a deterministic test or an explicitly documented reason it is covered elsewhere. Phase ownership matches the README: AUTOREV-01 owns the rollout switch, AUTOREV-03 scheduling, AUTOREV-05 publication/routing, AUTOREV-06 merge gating, and AUTOREV-08 activation/verification.
 - The runbook lets an operator deploy comment-only and approval-enabled modes without guessing credentials, asset pins, CI policy, or rollback.
 - No automated test performs a live review, merge, push, or production change.
 - The PR description contains feature summary, settings/env vars and permissions, migrations, rollback, exact test commands/results, and operator smoke-test instructions.
