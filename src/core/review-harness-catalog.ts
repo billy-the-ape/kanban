@@ -33,8 +33,13 @@ import type {
  * because they appear in the task agent catalog.
  */
 const REVIEW_HARNESS_AUDITED_CAPABILITIES: Record<string, RuntimeReviewHarnessCapability[]> = {
-	// Pi adapter arrives in AUTOREV-04. Until then, no harness is audited.
+	// AUTOREV-04: Pi adapter exists but read-only tool restriction is NOT
+	// enforced (--no-approve is a project-trust flag, not a tool restriction).
+	// Until a real read-only mode is implemented and audited against the
+	// actual binary, Pi is NOT marked audited — the catalog fails closed
+	// with a visible blocker rather than overclaiming safety capabilities.
 	// pi: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
+	// Vibe adapter is optional and arrives separately; it is NOT a default.
 	// vibe: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
 };
 
@@ -85,10 +90,14 @@ export function getRuntimeReviewHarnessCatalog(): RuntimeReviewHarnessCatalog {
 
 		let blocker: string | null = null;
 		if (!available) {
-			if (!installed) {
-				blocker = `${label} is not installed (expected \`${binary}\` on PATH).`;
-			} else if (!audited) {
+			// Check !audited BEFORE !installed so the audit reason wins on
+			// every host, making tests host-independent. A harness that is
+			// both not installed and not audited reports the audit gap
+			// (the safety-relevant blocker), not the installation gap.
+			if (!audited) {
 				blocker = `${label} has no audited read-only reviewer adapter yet.`;
+			} else if (!installed) {
+				blocker = `${label} is not installed (expected \`${binary}\` on PATH).`;
 			}
 		}
 

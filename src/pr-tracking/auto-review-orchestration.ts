@@ -98,7 +98,7 @@ export interface AutoReviewLaunchInput {
 }
 
 export interface AutoReviewWorkerLauncher {
-	launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string }>;
+	launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string; verdict?: unknown }>;
 }
 
 /** Production V1 stub: no local reviewer execution exists in this phase. */
