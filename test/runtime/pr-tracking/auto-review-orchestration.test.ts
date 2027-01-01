@@ -618,6 +618,20 @@ describe("shared activated-episode iteration budget", () => {
 		expect(notifications).toHaveLength(1);
 	});
 
+	it("off and dry-run leave automatic repair unchanged after episode activation", async () => {
+		const { launcher } = makeLauncher(true);
+		const { store, orchestrator, global, notifications } = setup({ launcher, maxIterations: 1 });
+		await seedRecord(store);
+		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
+		expect((await loadRecord(store)).autoReview?.episode?.launchesUsed).toBe(1);
+		global.autoReviewRolloutMode = "off";
+		await expect(orchestrator.checkAndConsumeRepairIteration(PR_KEY, TASK)).resolves.toEqual({ allowed: true });
+		global.autoReviewRolloutMode = "dry-run";
+		await expect(orchestrator.checkAndConsumeRepairIteration(PR_KEY, TASK)).resolves.toEqual({ allowed: true });
+		expect((await loadRecord(store)).autoReview?.episode?.launchesUsed).toBe(1);
+		expect(notifications).toHaveLength(0);
+	});
+
 	it("explicit reset zeroes usage, clears the marker, and requeues capped runs", async () => {
 		const { launcher, inputs } = makeLauncher(true);
 		let currentHead = HEAD;
@@ -672,7 +686,12 @@ describe("rollout transitions and competing claims", () => {
 		await orchestrator.onRolloutModeChanged("off", "active");
 		expect(refreshes).toHaveLength(1);
 		await seedQueuedRun(store);
-		await orchestrator.onRolloutModeChanged("active", "off");
+		const restoreConflict = conflictOnce(store);
+		try {
+			await orchestrator.onRolloutModeChanged("active", "off");
+		} finally {
+			restoreConflict();
+		}
 		expect((await loadRecord(store)).autoReview?.runs[0]).toMatchObject({
 			state: "stale",
 			reason: "rollout_deactivated",

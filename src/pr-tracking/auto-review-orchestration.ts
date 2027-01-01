@@ -630,6 +630,12 @@ export class AutoReviewOrchestrator {
 		task: { workspaceId: string; taskId: string },
 	): Promise<{ allowed: boolean }> {
 		const global = await this.deps.loadGlobalSettings().catch(() => null);
+		// AUTOREV-03: off, dry-run, and an unreadable rollout mode leave
+		// legacy comment repair unchanged. Do not consume or stop the shared
+		// budget unless scheduling is explicitly active.
+		if (global?.autoReviewRolloutMode !== "active") {
+			return { allowed: true };
+		}
 		const found = await this.deps.getTaskCard(task.workspaceId, task.taskId).catch(() => null);
 		let cap = global?.autoReviewMaxIterations ?? AUTO_REVIEW_DEFAULT_MAX_ITERATIONS;
 		if (global && found) {
@@ -1038,7 +1044,7 @@ export class AutoReviewOrchestrator {
 			if (!autoReview || !autoReview.runs.some((run) => run.state === "queued")) {
 				continue;
 			}
-			await this.deps.store.updateRecord(record.canonicalPrKey, record.revision, (current) => {
+			await this.updateRecordWithRetry(record.canonicalPrKey, (current) => {
 				const currentAuto = current.autoReview;
 				if (!currentAuto || !currentAuto.runs.some((run) => run.state === "queued")) {
 					return null;
