@@ -717,4 +717,20 @@ describe("sendPreparedVibeRepair", () => {
 		expect(prepare).not.toHaveBeenCalled();
 		expect(terminal.writes).toEqual([]);
 	});
+
+	it("accepts a resumed Vibe session parked with reviewReason attention", async () => {
+		const terminal = createPiManager();
+		const { prepare } = createPreparation();
+		// Simulate a Vibe session resumed from trash: awaiting_review with
+		// reviewReason "attention" (what session-manager sets on resumeFromTrash).
+		terminal.emit({
+			agentId: "vibe",
+			externalSessionId: "ses_vibe",
+			state: "awaiting_review",
+			reviewReason: "attention",
+		});
+		const response = await sendPreparedVibeRepair({ manager: terminal.manager, taskId: "pi-task", prepare });
+		expect(response.ok).toBe(true);
+		expect(terminal.writes).toHaveLength(2);
+	});
 });

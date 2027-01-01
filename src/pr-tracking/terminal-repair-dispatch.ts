@@ -207,24 +207,28 @@ async function sendPreparedTerminalRepair(
 	const agentName = agentId === "pi" ? "Pi" : agentId === "opencode" ? "OpenCode" : "Vibe";
 	const isReady = (summary: RuntimeTaskSessionSummary | null) => {
 		if (agentId === "pi") return isReadyPi(summary, manager, taskId);
+		// A resumed session (resumeFromTrash) is parked as awaiting_review with
+		// reviewReason "attention", not "hook". Both reasons mean the session is
+		// idle with a live process and can accept a pasted repair prompt.
+		const idleReviewReason = summary?.reviewReason === "hook" || summary?.reviewReason === "attention";
 		if (agentId === "opencode") {
 			return (
 				summary?.agentId === "opencode" &&
 				manager.hasActiveProcess(taskId) &&
 				summary.state === "awaiting_review" &&
-				summary.reviewReason === "hook" &&
+				idleReviewReason &&
 				Boolean(summary.externalSessionId) &&
 				!manager
 					.getLaunchArgs(taskId)
 					?.some((arg, index, args) => arg === "--agent=plan" || (arg === "--agent" && args[index + 1] === "plan"))
 			);
 		}
-		// Vibe: ready when in awaiting_review with a hook reason and a live process
+		// Vibe: ready when in awaiting_review with an idle reason and a live process
 		return (
 			summary?.agentId === "vibe" &&
 			manager.hasActiveProcess(taskId) &&
 			summary.state === "awaiting_review" &&
-			summary.reviewReason === "hook" &&
+			idleReviewReason &&
 			Boolean(summary.externalSessionId)
 		);
 	};
