@@ -190,7 +190,7 @@ function AgentTerminalPanelLayout({
 				prompt: "",
 				baseRef: card.baseRef,
 				resumeFromTrash: true,
-				agentId: summary.agentId,
+				agentId: "vibe",
 				updateBaseRefBeforeStart: false,
 			});
 			if (!payload.ok || !payload.summary) {
