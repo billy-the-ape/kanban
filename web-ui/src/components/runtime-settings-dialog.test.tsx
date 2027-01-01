@@ -481,7 +481,7 @@ describe("RuntimeSettingsDialog", () => {
 		expect(document.body.textContent).toContain("Model concurrency limit must be an integer between 1 and 64");
 	});
 
-	it("saves the task agent system prompt from the general settings", async () => {
+	it("saves the task agent system prompt from the Prompts section System variant", async () => {
 		saveConfigMock.mockClear();
 		await act(async () => {
 			root.render(
@@ -493,11 +493,21 @@ describe("RuntimeSettingsDialog", () => {
 				/>,
 			);
 		});
-		const textarea = document.querySelector<HTMLTextAreaElement>("#task-agent-system-prompt");
-		expect(textarea).toBeInstanceOf(HTMLTextAreaElement);
-		expect(document.body.textContent).toContain("Task Agent System Prompt");
+		// The Prompts section has a variant selector; switch to "System".
+		const variantSelect = Array.from(document.querySelectorAll("select")).find((sel) =>
+			Array.from(sel.querySelectorAll("option")).some((opt) => opt.value === "system"),
+		) as HTMLSelectElement | undefined;
+		expect(variantSelect).toBeTruthy();
 		await act(async () => {
-			if (!textarea) throw new Error("Missing task agent system prompt field");
+			if (!variantSelect) throw new Error("Missing variant select");
+			Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(variantSelect, "system");
+			variantSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+		expect(textarea).toBeInstanceOf(HTMLTextAreaElement);
+		expect(document.body.textContent).toContain("Prompts");
+		await act(async () => {
+			if (!textarea) throw new Error("Missing prompt textarea");
 			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
 				textarea,
 				"Always run tests.",
@@ -514,7 +524,7 @@ describe("RuntimeSettingsDialog", () => {
 		);
 	});
 
-	// ── AUTOREV-02: global auto-review settings and Git Prompts UI ──────────
+	// ── AUTOREV-02: global auto-review settings and Prompts UI ──────────────
 
 	const autoReviewConfig = {
 		...savedClineOauthConfig,
@@ -663,7 +673,7 @@ describe("RuntimeSettingsDialog", () => {
 		expect(helperText).toContain("does not enable REQUEST_CHANGES, merging, or task completion");
 	});
 
-	it("shows Auto review variant in Git Prompts with all documented variables", async () => {
+	it("shows Auto review variant in Prompts with all documented variables", async () => {
 		await act(async () => {
 			root.render(
 				<RuntimeSettingsDialog
