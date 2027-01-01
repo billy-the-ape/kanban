@@ -791,6 +791,19 @@ function mergeServerOwnedPrSettings(clientBoard: RuntimeBoardData, persistedBoar
 				if (mergedCard.armedAutoMergePolicyRevision === undefined) {
 					delete mergedCard.armedAutoMergePolicyRevision;
 				}
+				// AUTOREV-01: server-owned auto-review settings.
+				if (mergedCard.autoPrReviewEnabled === undefined) {
+					delete mergedCard.autoPrReviewEnabled;
+				}
+				if (mergedCard.autoReviewHarnessOverride === undefined) {
+					delete mergedCard.autoReviewHarnessOverride;
+				}
+				if (mergedCard.autoReviewMaxIterationsOverride === undefined) {
+					delete mergedCard.autoReviewMaxIterationsOverride;
+				}
+				if (mergedCard.autoReviewCanApproveOverride === undefined) {
+					delete mergedCard.autoReviewCanApproveOverride;
+				}
 				return mergedCard;
 			}),
 		})),
@@ -819,6 +832,10 @@ function mergeServerOwnedPrCardFields(
 	| "settingsRevision"
 	| "autoMergeWhenApproved"
 	| "armedAutoMergePolicyRevision"
+	| "autoPrReviewEnabled"
+	| "autoReviewHarnessOverride"
+	| "autoReviewMaxIterationsOverride"
+	| "autoReviewCanApproveOverride"
 > {
 	if (persisted) {
 		return {
@@ -828,6 +845,10 @@ function mergeServerOwnedPrCardFields(
 			settingsRevision: persisted.settingsRevision,
 			autoMergeWhenApproved: persisted.autoMergeWhenApproved,
 			armedAutoMergePolicyRevision: persisted.armedAutoMergePolicyRevision,
+			autoPrReviewEnabled: persisted.autoPrReviewEnabled,
+			autoReviewHarnessOverride: persisted.autoReviewHarnessOverride,
+			autoReviewMaxIterationsOverride: persisted.autoReviewMaxIterationsOverride,
+			autoReviewCanApproveOverride: persisted.autoReviewCanApproveOverride,
 		};
 	}
 	return {
@@ -839,6 +860,12 @@ function mergeServerOwnedPrCardFields(
 		autoMergeWhenApproved:
 			typeof clientCard.autoMergeWhenApproved === "boolean" ? clientCard.autoMergeWhenApproved : undefined,
 		armedAutoMergePolicyRevision: undefined,
+		// AUTOREV-01: new cards never accept client-forged auto-review settings.
+		// The dedicated settings mutation is the only write path.
+		autoPrReviewEnabled: undefined,
+		autoReviewHarnessOverride: undefined,
+		autoReviewMaxIterationsOverride: undefined,
+		autoReviewCanApproveOverride: undefined,
 	};
 }
 

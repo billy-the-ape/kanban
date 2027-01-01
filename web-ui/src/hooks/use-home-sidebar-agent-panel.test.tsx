@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { selectNewestTaskSessionSummary } from "@/hooks/home-sidebar-agent-panel-session-summary";
 import { useHomeSidebarAgentPanel } from "@/hooks/use-home-sidebar-agent-panel";
 import { agentDefinitionTestDefaults } from "@/runtime/agent-definition-test-defaults";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type { RuntimeConfigResponse, RuntimeTaskSessionSummary } from "@/runtime/types";
 
 const startTaskSessionMutateMock = vi.hoisted(() => vi.fn());
@@ -136,6 +137,7 @@ function createRuntimeConfig(overrides: Partial<RuntimeConfigResponse> = {}): Ru
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 		...overrides,
 	};
 }

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { type UseGitActionsResult, useGitActions } from "@/hooks/use-git-actions";
 import { agentDefinitionTestDefaults } from "@/runtime/agent-definition-test-defaults";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type {
 	RuntimeAgentId,
 	RuntimeConfigResponse,
@@ -154,6 +155,7 @@ function createRuntimeConfig(selectedAgentId: RuntimeConfigResponse["selectedAge
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 	};
 }
 

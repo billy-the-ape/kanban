@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useRuntimeSettingsClineController } from "@/hooks/use-runtime-settings-cline-controller";
 import { agentDefinitionTestDefaults } from "@/runtime/agent-definition-test-defaults";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type {
 	RuntimeClineProviderModel,
 	RuntimeClineReasoningEffort,
@@ -137,6 +138,7 @@ function createRuntimeConfigResponse(
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 	};
 }
 

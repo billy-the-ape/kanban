@@ -1226,6 +1226,14 @@ export interface RuntimeTaskPrSettingsInput {
 	 * a server-resolved repository CI policy revision.
 	 */
 	autoMergeWhenApproved?: boolean;
+	/** AUTOREV-01: undefined = keep current; explicit boolean overwrites. Default on. */
+	autoPrReviewEnabled?: boolean;
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; string = set concrete harness. */
+	autoReviewHarnessOverride?: string | null;
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; 1–64 = set override. */
+	autoReviewMaxIterationsOverride?: number | null;
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; boolean = set override. */
+	autoReviewCanApproveOverride?: boolean | null;
 	/** Must equal the card's current settingsRevision (absent reads as 0). */
 	expectedSettingsRevision?: number;
 }
@@ -1261,6 +1269,14 @@ export interface RuntimeUpdateTaskPrSettingsResult {
 	autoAddressComments: boolean;
 	autoFinishOnMerge: boolean;
 	autoMergeWhenApproved: boolean;
+	/** AUTOREV-01: effective auto-review enabled (default true when absent). */
+	autoPrReviewEnabled: boolean;
+	/** AUTOREV-01: task harness override (null = inherit global). */
+	autoReviewHarnessOverride: string | null;
+	/** AUTOREV-01: task iteration override (null = inherit global). */
+	autoReviewMaxIterationsOverride: number | null;
+	/** AUTOREV-01: task approve override (null = inherit global). */
+	autoReviewCanApproveOverride: boolean | null;
 	/** The repository policy revision the opt-in is armed against (null = not armed). */
 	armedAutoMergePolicyRevision: number | null;
 	selectedAutomationPrKey: string | null;
@@ -1295,6 +1311,10 @@ export function updateTaskPrSettings(
 		autoAddressComments: task.autoAddressComments === true,
 		autoFinishOnMerge: task.autoFinishOnMerge === true,
 		autoMergeWhenApproved: task.autoMergeWhenApproved !== false,
+		autoPrReviewEnabled: task.autoPrReviewEnabled !== false,
+		autoReviewHarnessOverride: task.autoReviewHarnessOverride ?? null,
+		autoReviewMaxIterationsOverride: task.autoReviewMaxIterationsOverride ?? null,
+		autoReviewCanApproveOverride: task.autoReviewCanApproveOverride ?? null,
 		armedAutoMergePolicyRevision: task.armedAutoMergePolicyRevision ?? null,
 		selectedAutomationPrKey: task.selectedAutomationPrKey ?? null,
 	});
@@ -1308,6 +1328,10 @@ export function updateTaskPrSettings(
 			autoAddressComments: false,
 			autoFinishOnMerge: false,
 			autoMergeWhenApproved: false,
+			autoPrReviewEnabled: true,
+			autoReviewHarnessOverride: null,
+			autoReviewMaxIterationsOverride: null,
+			autoReviewCanApproveOverride: null,
 			armedAutoMergePolicyRevision: null,
 			selectedAutomationPrKey: null,
 		};
@@ -1320,7 +1344,11 @@ export function updateTaskPrSettings(
 	if (
 		input.autoAddressComments === undefined &&
 		input.autoFinishOnMerge === undefined &&
-		input.autoMergeWhenApproved === undefined
+		input.autoMergeWhenApproved === undefined &&
+		input.autoPrReviewEnabled === undefined &&
+		input.autoReviewHarnessOverride === undefined &&
+		input.autoReviewMaxIterationsOverride === undefined &&
+		input.autoReviewCanApproveOverride === undefined
 	) {
 		return base(task);
 	}
@@ -1354,7 +1382,15 @@ export function updateTaskPrSettings(
 	// AM-1: re-enabling while already armed at the current policy revision —
 	// or disabling an already-unarmed card — with no other settings changes
 	// is a no-op: the stored values and the settings revision are untouched.
-	if (autoMerge === undefined && input.autoAddressComments === undefined && input.autoFinishOnMerge === undefined) {
+	if (
+		autoMerge === undefined &&
+		input.autoAddressComments === undefined &&
+		input.autoFinishOnMerge === undefined &&
+		input.autoPrReviewEnabled === undefined &&
+		input.autoReviewHarnessOverride === undefined &&
+		input.autoReviewMaxIterationsOverride === undefined &&
+		input.autoReviewCanApproveOverride === undefined
+	) {
 		return base(task);
 	}
 
@@ -1369,6 +1405,24 @@ export function updateTaskPrSettings(
 		// stored values untouched.
 		...(autoMerge === undefined ? {} : { autoMergeWhenApproved: autoMerge }),
 		...(autoMerge === true && armRevision !== null ? { armedAutoMergePolicyRevision: armRevision } : {}),
+		// AUTOREV-01: auto-review settings. undefined = keep current;
+		// null = reset to inherit global; explicit value = set override.
+		...(input.autoPrReviewEnabled === undefined ? {} : { autoPrReviewEnabled: input.autoPrReviewEnabled }),
+		...(input.autoReviewHarnessOverride === undefined
+			? {}
+			: input.autoReviewHarnessOverride === null
+				? { autoReviewHarnessOverride: undefined }
+				: { autoReviewHarnessOverride: input.autoReviewHarnessOverride }),
+		...(input.autoReviewMaxIterationsOverride === undefined
+			? {}
+			: input.autoReviewMaxIterationsOverride === null
+				? { autoReviewMaxIterationsOverride: undefined }
+				: { autoReviewMaxIterationsOverride: input.autoReviewMaxIterationsOverride }),
+		...(input.autoReviewCanApproveOverride === undefined
+			? {}
+			: input.autoReviewCanApproveOverride === null
+				? { autoReviewCanApproveOverride: undefined }
+				: { autoReviewCanApproveOverride: input.autoReviewCanApproveOverride }),
 		settingsRevision: currentRevision + 1,
 		updatedAt: now,
 	};
@@ -1384,6 +1438,10 @@ export function updateTaskPrSettings(
 		autoAddressComments: nextTask.autoAddressComments === true,
 		autoFinishOnMerge: nextTask.autoFinishOnMerge === true,
 		autoMergeWhenApproved: nextTask.autoMergeWhenApproved !== false,
+		autoPrReviewEnabled: nextTask.autoPrReviewEnabled !== false,
+		autoReviewHarnessOverride: nextTask.autoReviewHarnessOverride ?? null,
+		autoReviewMaxIterationsOverride: nextTask.autoReviewMaxIterationsOverride ?? null,
+		autoReviewCanApproveOverride: nextTask.autoReviewCanApproveOverride ?? null,
 		armedAutoMergePolicyRevision: nextTask.armedAutoMergePolicyRevision ?? null,
 		selectedAutomationPrKey: nextTask.selectedAutomationPrKey ?? null,
 	};

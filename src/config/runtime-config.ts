@@ -48,6 +48,16 @@ interface RuntimeGlobalConfigFileShape {
 	gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave;
 	/** B-9: stored in save-shape (partial); normalized to the full policy on read. */
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicySave;
+	/** AUTOREV-01: global default auto-review harness; null/absent = task-agent default. */
+	autoReviewHarnessId?: string | null;
+	/** AUTOREV-01: global max review/repair iterations (default 8, max 64). */
+	autoReviewMaxIterations?: number;
+	/** AUTOREV-01: global "Reviewer can approve PR" (default false). */
+	autoReviewCanApprove?: boolean;
+	/** AUTOREV-01: auto-review prompt template. */
+	autoReviewPromptTemplate?: string;
+	/** AUTOREV-01: server-level rollout switch; default "off". */
+	autoReviewRolloutMode?: "off" | "dry-run" | "active";
 }
 
 interface RuntimeProjectConfigFileShape {
@@ -94,6 +104,17 @@ export interface RuntimeConfigState {
 	 * feature stays disabled for this project (every project that predates ER-01).
 	 */
 	previewProfile?: RuntimePreviewProfile | null;
+	/** AUTOREV-01: global default auto-review harness; null = task-agent default. */
+	autoReviewHarnessId: string | null;
+	/** AUTOREV-01: global max review/repair iterations (default 8). */
+	autoReviewMaxIterations: number;
+	/** AUTOREV-01: global "Reviewer can approve PR" (default false). */
+	autoReviewCanApprove: boolean;
+	/** AUTOREV-01: auto-review prompt template and its shipped default. */
+	autoReviewPromptTemplate: string;
+	autoReviewPromptTemplateDefault: string;
+	/** AUTOREV-01: server-level rollout switch; default "off". */
+	autoReviewRolloutMode: "off" | "dry-run" | "active";
 }
 
 export interface RuntimeConfigUpdateInput {
@@ -122,6 +143,16 @@ export interface RuntimeConfigUpdateInput {
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicySave | null;
 	/** ER-01: `null` removes the project preview profile entirely. */
 	previewProfile?: RuntimePreviewProfileSave | null;
+	/** AUTOREV-01: global default auto-review harness; null = task-agent default, undefined = unchanged. */
+	autoReviewHarnessId?: string | null;
+	/** AUTOREV-01: global max iterations (1–64); undefined = unchanged. */
+	autoReviewMaxIterations?: number;
+	/** AUTOREV-01: global "Reviewer can approve PR"; undefined = unchanged. */
+	autoReviewCanApprove?: boolean;
+	/** AUTOREV-01: auto-review prompt template; undefined = unchanged. */
+	autoReviewPromptTemplate?: string;
+	/** AUTOREV-01: server-level rollout mode transition; undefined = unchanged. */
+	autoReviewRolloutMode?: "off" | "dry-run" | "active";
 }
 
 const CONFIG_FILENAME = "config.json";
@@ -293,6 +324,33 @@ been committed and pushed successfully.
 
 ${PR_CI_HANDOFF_GUIDANCE}`;
 
+/**
+ * AUTOREV-01: the default auto-review prompt template. Supported variables:
+ * {{pr_url}}, {{repository}}, {{head_branch}}, {{base_branch}}, {{head_sha}},
+ * {{base_sha}}, {{ci_summary}}. Unknown tokens remain untouched; missing
+ * required values block a run. The reviewer is local and read-only: it
+ * cannot edit files, push, merge, approve, or run repository code. Only
+ * Kanban submits GitHub reviews.
+ */
+export const DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE = `Perform a read-only code review of the pull request:
+
+PR: {{pr_url}}
+Repository: {{repository}}
+Head branch: '{{head_branch}}'
+Base branch: '{{base_branch}}'
+Head SHA: {{head_sha}}
+Base SHA: {{base_sha}}
+CI summary: {{ci_summary}}
+
+You are a read-only reviewer. You cannot edit files, push, merge, approve,
+or run repository code. Review the exact head SHA diff and any requested
+full files. Return structured findings with file paths and added-line anchors.
+
+Focus on correctness, security, and maintainability. Do not infer that CI
+passed merely because a check list is empty; CI results are context only.
+If evidence is missing, truncated, or unreadable, report the review as
+incomplete rather than approving.`;
+
 export function pickBestInstalledAgentIdFromDetected(detectedCommands: readonly string[]): RuntimeAgentId | null {
 	const detected = new Set(detectedCommands);
 	for (const agentId of AUTO_SELECT_AGENT_PRIORITY) {
@@ -388,6 +446,53 @@ function normalizeShortcutLabel(value: unknown): string | null {
 	}
 	const normalized = value.trim();
 	return normalized.length > 0 ? normalized : null;
+}
+
+// ── AUTOREV-01: auto-review config normalization ──────────────────────────
+
+const DEFAULT_AUTO_REVIEW_MAX_ITERATIONS = 8;
+const DEFAULT_AUTO_REVIEW_CAN_APPROVE = false;
+const DEFAULT_AUTO_REVIEW_ROLLOUT_MODE: "off" | "dry-run" | "active" = "off";
+const AUTO_REVIEW_MAX_ITERATIONS_LIMIT = 64;
+
+/** Normalize a harness id: non-empty string or null (task-agent default). */
+function normalizeAutoReviewHarnessId(value: unknown): string | null {
+	if (typeof value !== "string") {
+		return null;
+	}
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Normalize max iterations: integer 1–64, default 8. */
+function normalizeAutoReviewMaxIterations(value: unknown): number {
+	if (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= 1 &&
+		value <= AUTO_REVIEW_MAX_ITERATIONS_LIMIT
+	) {
+		return value;
+	}
+	return DEFAULT_AUTO_REVIEW_MAX_ITERATIONS;
+}
+
+/** Validate max iterations input (throws on out-of-range). */
+function validateAutoReviewMaxIterations(value: number | undefined): void {
+	if (
+		value !== undefined &&
+		(typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > AUTO_REVIEW_MAX_ITERATIONS_LIMIT)
+	) {
+		throw new Error(`autoReviewMaxIterations must be an integer between 1 and ${AUTO_REVIEW_MAX_ITERATIONS_LIMIT}.`);
+	}
+}
+
+/** Normalize rollout mode: off/dry-run/active, default off. */
+function normalizeAutoReviewRolloutMode(value: unknown): "off" | "dry-run" | "active" {
+	if (value === "off" || value === "dry-run" || value === "active") {
+		return value;
+	}
+	return DEFAULT_AUTO_REVIEW_ROLLOUT_MODE;
 }
 
 function normalizeClineConcurrencyLimit(value: unknown): number | null {
@@ -1207,6 +1312,15 @@ function toRuntimeConfigState({
 		gitDeliveryPolicy: normalizeGitDeliveryPolicy(globalConfig?.gitDeliveryPolicy),
 		taskDispatchPolicy: normalizeTaskDispatchPolicy(globalConfig?.taskDispatchPolicy),
 		previewProfile: normalizePreviewProfile(projectConfig?.preview),
+		autoReviewHarnessId: normalizeAutoReviewHarnessId(globalConfig?.autoReviewHarnessId),
+		autoReviewMaxIterations: normalizeAutoReviewMaxIterations(globalConfig?.autoReviewMaxIterations),
+		autoReviewCanApprove: normalizeBoolean(globalConfig?.autoReviewCanApprove, DEFAULT_AUTO_REVIEW_CAN_APPROVE),
+		autoReviewPromptTemplate: normalizePromptTemplate(
+			globalConfig?.autoReviewPromptTemplate,
+			DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		),
+		autoReviewPromptTemplateDefault: DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		autoReviewRolloutMode: normalizeAutoReviewRolloutMode(globalConfig?.autoReviewRolloutMode),
 	};
 }
 
@@ -1243,6 +1357,16 @@ async function writeRuntimeGlobalConfigFile(
 		gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
 		/** B-9: `null` clears the stored task dispatch policy; `undefined` preserves the existing one. */
 		taskDispatchPolicy?: RuntimeTaskDispatchPolicySave | null;
+		/** AUTOREV-01: global default auto-review harness; null = task-agent default, undefined = preserve. */
+		autoReviewHarnessId?: string | null;
+		/** AUTOREV-01: global max iterations; undefined = preserve. */
+		autoReviewMaxIterations?: number;
+		/** AUTOREV-01: global "Reviewer can approve PR"; undefined = preserve. */
+		autoReviewCanApprove?: boolean;
+		/** AUTOREV-01: auto-review prompt template; undefined = preserve. */
+		autoReviewPromptTemplate?: string;
+		/** AUTOREV-01: rollout mode; undefined = preserve. */
+		autoReviewRolloutMode?: "off" | "dry-run" | "active";
 	},
 ): Promise<void> {
 	const existing = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(configPath);
@@ -1378,6 +1502,43 @@ async function writeRuntimeGlobalConfigFile(
 		}
 	} else if (existing?.taskDispatchPolicy) {
 		payload.taskDispatchPolicy = normalizeTaskDispatchPolicy(existing.taskDispatchPolicy);
+	}
+
+	// AUTOREV-01: auto-review global settings.
+	if (config.autoReviewHarnessId !== undefined) {
+		const normalized = normalizeAutoReviewHarnessId(config.autoReviewHarnessId);
+		if (normalized !== null) {
+			payload.autoReviewHarnessId = normalized;
+		}
+		// null explicitly clears the override (task-agent default).
+	} else if (existing?.autoReviewHarnessId) {
+		payload.autoReviewHarnessId = normalizeAutoReviewHarnessId(existing.autoReviewHarnessId);
+	}
+	if (config.autoReviewMaxIterations !== undefined) {
+		payload.autoReviewMaxIterations = normalizeAutoReviewMaxIterations(config.autoReviewMaxIterations);
+	} else if (existing?.autoReviewMaxIterations !== undefined) {
+		payload.autoReviewMaxIterations = normalizeAutoReviewMaxIterations(existing.autoReviewMaxIterations);
+	}
+	if (config.autoReviewCanApprove !== undefined) {
+		payload.autoReviewCanApprove = config.autoReviewCanApprove;
+	} else if (existing?.autoReviewCanApprove !== undefined) {
+		payload.autoReviewCanApprove = existing.autoReviewCanApprove;
+	}
+	if (config.autoReviewPromptTemplate !== undefined) {
+		payload.autoReviewPromptTemplate = normalizePromptTemplate(
+			config.autoReviewPromptTemplate,
+			DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		);
+	} else if (existing?.autoReviewPromptTemplate) {
+		payload.autoReviewPromptTemplate = normalizePromptTemplate(
+			existing.autoReviewPromptTemplate,
+			DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		);
+	}
+	if (config.autoReviewRolloutMode !== undefined) {
+		payload.autoReviewRolloutMode = normalizeAutoReviewRolloutMode(config.autoReviewRolloutMode);
+	} else if (existing?.autoReviewRolloutMode) {
+		payload.autoReviewRolloutMode = normalizeAutoReviewRolloutMode(existing.autoReviewRolloutMode);
 	}
 
 	await lockedFileSystem.writeJsonFileAtomic(configPath, payload, {
@@ -1530,6 +1691,11 @@ function createRuntimeConfigStateFromValues(input: {
 	gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
 	taskDispatchPolicy?: RuntimeTaskDispatchPolicySave | null;
 	previewProfile?: RuntimePreviewProfile | null;
+	autoReviewHarnessId?: string | null;
+	autoReviewMaxIterations?: number;
+	autoReviewCanApprove?: boolean;
+	autoReviewPromptTemplate?: string;
+	autoReviewRolloutMode?: "off" | "dry-run" | "active";
 }): RuntimeConfigState {
 	return {
 		globalConfigPath: input.globalConfigPath,
@@ -1559,6 +1725,15 @@ function createRuntimeConfigStateFromValues(input: {
 		gitDeliveryPolicy: normalizeGitDeliveryPolicy(input.gitDeliveryPolicy),
 		taskDispatchPolicy: normalizeTaskDispatchPolicy(input.taskDispatchPolicy),
 		previewProfile: input.previewProfile ?? null,
+		autoReviewHarnessId: normalizeAutoReviewHarnessId(input.autoReviewHarnessId),
+		autoReviewMaxIterations: normalizeAutoReviewMaxIterations(input.autoReviewMaxIterations),
+		autoReviewCanApprove: normalizeBoolean(input.autoReviewCanApprove, DEFAULT_AUTO_REVIEW_CAN_APPROVE),
+		autoReviewPromptTemplate: normalizePromptTemplate(
+			input.autoReviewPromptTemplate,
+			DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		),
+		autoReviewPromptTemplateDefault: DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE,
+		autoReviewRolloutMode: normalizeAutoReviewRolloutMode(input.autoReviewRolloutMode),
 	};
 }
 
@@ -1654,6 +1829,12 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		reviewPolicy: current.reviewPolicy,
 		verification: current.verification,
 		gitDeliveryPolicy: current.gitDeliveryPolicy,
+		taskDispatchPolicy: current.taskDispatchPolicy,
+		autoReviewHarnessId: current.autoReviewHarnessId,
+		autoReviewMaxIterations: current.autoReviewMaxIterations,
+		autoReviewCanApprove: current.autoReviewCanApprove,
+		autoReviewPromptTemplate: current.autoReviewPromptTemplate,
+		autoReviewRolloutMode: current.autoReviewRolloutMode,
 	});
 }
 
@@ -1700,6 +1881,11 @@ export async function saveRuntimeConfig(
 		gitDeliveryPolicy?: RuntimeGitDeliveryPolicySave | null;
 		/** ER-01: omission preserves the stored project preview profile as-is. */
 		previewProfile?: RuntimePreviewProfile | null;
+		autoReviewHarnessId?: string | null;
+		autoReviewMaxIterations?: number;
+		autoReviewCanApprove?: boolean;
+		autoReviewPromptTemplate?: string;
+		autoReviewRolloutMode?: "off" | "dry-run" | "active";
 	},
 ): Promise<RuntimeConfigState> {
 	validateClineConcurrencyLimit(config.clineConcurrencyLimit);
@@ -1707,6 +1893,7 @@ export async function saveRuntimeConfig(
 	validateReviewPolicy(config.reviewPolicy);
 	validateVerificationConfig(config.verification);
 	validateGitDeliveryPolicy(config.gitDeliveryPolicy);
+	validateAutoReviewMaxIterations(config.autoReviewMaxIterations);
 	const { globalConfigPath, projectConfigPath } = resolveRuntimeConfigPaths(cwd);
 	return await lockedFileSystem.withLocks(getRuntimeConfigLockRequests(cwd), async () => {
 		const taskAgentSystemPrompt =
@@ -1729,6 +1916,11 @@ export async function saveRuntimeConfig(
 			reviewPolicy: config.reviewPolicy,
 			verification: config.verification,
 			gitDeliveryPolicy: config.gitDeliveryPolicy,
+			autoReviewHarnessId: config.autoReviewHarnessId,
+			autoReviewMaxIterations: config.autoReviewMaxIterations,
+			autoReviewCanApprove: config.autoReviewCanApprove,
+			autoReviewPromptTemplate: config.autoReviewPromptTemplate,
+			autoReviewRolloutMode: config.autoReviewRolloutMode,
 		});
 		const preservedStored =
 			config.previewProfile === undefined ? await readStoredPreviewProfileForPreservation(projectConfigPath) : null;
@@ -1760,6 +1952,11 @@ export async function saveRuntimeConfig(
 			gitDeliveryPolicy: config.gitDeliveryPolicy,
 			conflictPromptTemplate: config.conflictPromptTemplate,
 			taskAgentSystemPrompt,
+			autoReviewHarnessId: config.autoReviewHarnessId,
+			autoReviewMaxIterations: config.autoReviewMaxIterations,
+			autoReviewCanApprove: config.autoReviewCanApprove,
+			autoReviewPromptTemplate: config.autoReviewPromptTemplate,
+			autoReviewRolloutMode: config.autoReviewRolloutMode,
 		});
 	});
 }
@@ -1771,6 +1968,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 	validateVerificationConfig(updates.verification);
 	validateGitDeliveryPolicy(updates.gitDeliveryPolicy);
 	validateTaskDispatchPolicy(updates.taskDispatchPolicy);
+	validateAutoReviewMaxIterations(updates.autoReviewMaxIterations);
 	const { globalConfigPath, projectConfigPath } = resolveRuntimeConfigPaths(cwd);
 	return await lockedFileSystem.withLocks(getRuntimeConfigLockRequests(cwd), async () => {
 		const current = await loadRuntimeConfigLocked(cwd);
@@ -1824,6 +2022,22 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			taskDispatchPolicy:
 				mergedTaskDispatchPolicy === undefined ? current.taskDispatchPolicy : mergedTaskDispatchPolicy,
 			previewProfile: mergedPreviewProfile ?? null,
+			autoReviewHarnessId:
+				updates.autoReviewHarnessId === undefined ? current.autoReviewHarnessId : updates.autoReviewHarnessId,
+			autoReviewMaxIterations:
+				updates.autoReviewMaxIterations === undefined
+					? current.autoReviewMaxIterations
+					: normalizeAutoReviewMaxIterations(updates.autoReviewMaxIterations),
+			autoReviewCanApprove:
+				updates.autoReviewCanApprove === undefined ? current.autoReviewCanApprove : updates.autoReviewCanApprove,
+			autoReviewPromptTemplate:
+				updates.autoReviewPromptTemplate === undefined
+					? current.autoReviewPromptTemplate
+					: normalizePromptTemplate(updates.autoReviewPromptTemplate, DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE),
+			autoReviewRolloutMode:
+				updates.autoReviewRolloutMode === undefined
+					? current.autoReviewRolloutMode
+					: normalizeAutoReviewRolloutMode(updates.autoReviewRolloutMode),
 		};
 		validateTaskDispatchRequiresDelivery(updates, nextConfig);
 
@@ -1843,7 +2057,12 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			!areRuntimeVerificationConfigsEqual(nextConfig.verification, current.verification) ||
 			!areRuntimeGitDeliveryPoliciesEqual(nextConfig.gitDeliveryPolicy, current.gitDeliveryPolicy) ||
 			!areRuntimeTaskDispatchPoliciesEqual(nextConfig.taskDispatchPolicy, current.taskDispatchPolicy) ||
-			!areRuntimePreviewProfilesEqual(nextConfig.previewProfile, current.previewProfile);
+			!areRuntimePreviewProfilesEqual(nextConfig.previewProfile, current.previewProfile) ||
+			nextConfig.autoReviewHarnessId !== current.autoReviewHarnessId ||
+			nextConfig.autoReviewMaxIterations !== current.autoReviewMaxIterations ||
+			nextConfig.autoReviewCanApprove !== current.autoReviewCanApprove ||
+			nextConfig.autoReviewPromptTemplate !== current.autoReviewPromptTemplate ||
+			nextConfig.autoReviewRolloutMode !== current.autoReviewRolloutMode;
 
 		if (!hasChanges) {
 			return current;
@@ -1864,6 +2083,11 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			verification: updates.verification === undefined ? undefined : mergedVerification,
 			gitDeliveryPolicy: updates.gitDeliveryPolicy === undefined ? undefined : mergedGitDeliveryPolicy,
 			taskDispatchPolicy: updates.taskDispatchPolicy === undefined ? undefined : mergedTaskDispatchPolicy,
+			autoReviewHarnessId: updates.autoReviewHarnessId,
+			autoReviewMaxIterations: updates.autoReviewMaxIterations,
+			autoReviewCanApprove: updates.autoReviewCanApprove,
+			autoReviewPromptTemplate: updates.autoReviewPromptTemplate,
+			autoReviewRolloutMode: updates.autoReviewRolloutMode,
 		});
 		// An omitted update keeps the stored bytes when this build could not normalize them
 		// faithfully; see `readStoredPreviewProfileForPreservation`.
@@ -1896,6 +2120,11 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			gitDeliveryPolicy: nextConfig.gitDeliveryPolicy,
 			taskDispatchPolicy: nextConfig.taskDispatchPolicy,
 			previewProfile: nextConfig.previewProfile ?? null,
+			autoReviewHarnessId: nextConfig.autoReviewHarnessId,
+			autoReviewMaxIterations: nextConfig.autoReviewMaxIterations,
+			autoReviewCanApprove: nextConfig.autoReviewCanApprove,
+			autoReviewPromptTemplate: nextConfig.autoReviewPromptTemplate,
+			autoReviewRolloutMode: nextConfig.autoReviewRolloutMode,
 		});
 	});
 }
@@ -1910,6 +2139,7 @@ export async function updateGlobalRuntimeConfig(
 	validateVerificationConfig(updates.verification);
 	validateGitDeliveryPolicy(updates.gitDeliveryPolicy);
 	validateTaskDispatchPolicy(updates.taskDispatchPolicy);
+	validateAutoReviewMaxIterations(updates.autoReviewMaxIterations);
 	const globalConfigPath = getRuntimeGlobalConfigPath();
 	return await lockedFileSystem.withLocks(
 		[
@@ -1958,6 +2188,22 @@ export async function updateGlobalRuntimeConfig(
 					mergedGitDeliveryPolicy === undefined ? current.gitDeliveryPolicy : mergedGitDeliveryPolicy,
 				taskDispatchPolicy:
 					mergedTaskDispatchPolicy === undefined ? current.taskDispatchPolicy : mergedTaskDispatchPolicy,
+				autoReviewHarnessId:
+					updates.autoReviewHarnessId === undefined ? current.autoReviewHarnessId : updates.autoReviewHarnessId,
+				autoReviewMaxIterations:
+					updates.autoReviewMaxIterations === undefined
+						? current.autoReviewMaxIterations
+						: normalizeAutoReviewMaxIterations(updates.autoReviewMaxIterations),
+				autoReviewCanApprove:
+					updates.autoReviewCanApprove === undefined ? current.autoReviewCanApprove : updates.autoReviewCanApprove,
+				autoReviewPromptTemplate:
+					updates.autoReviewPromptTemplate === undefined
+						? current.autoReviewPromptTemplate
+						: normalizePromptTemplate(updates.autoReviewPromptTemplate, DEFAULT_AUTO_REVIEW_PROMPT_TEMPLATE),
+				autoReviewRolloutMode:
+					updates.autoReviewRolloutMode === undefined
+						? current.autoReviewRolloutMode
+						: normalizeAutoReviewRolloutMode(updates.autoReviewRolloutMode),
 			};
 			validateTaskDispatchRequiresDelivery(updates, nextConfig);
 
@@ -1975,7 +2221,12 @@ export async function updateGlobalRuntimeConfig(
 				!areRuntimeReviewPoliciesEqual(nextConfig.reviewPolicy, current.reviewPolicy) ||
 				!areRuntimeVerificationConfigsEqual(nextConfig.verification, current.verification) ||
 				!areRuntimeGitDeliveryPoliciesEqual(nextConfig.gitDeliveryPolicy, current.gitDeliveryPolicy) ||
-				!areRuntimeTaskDispatchPoliciesEqual(nextConfig.taskDispatchPolicy, current.taskDispatchPolicy);
+				!areRuntimeTaskDispatchPoliciesEqual(nextConfig.taskDispatchPolicy, current.taskDispatchPolicy) ||
+				nextConfig.autoReviewHarnessId !== current.autoReviewHarnessId ||
+				nextConfig.autoReviewMaxIterations !== current.autoReviewMaxIterations ||
+				nextConfig.autoReviewCanApprove !== current.autoReviewCanApprove ||
+				nextConfig.autoReviewPromptTemplate !== current.autoReviewPromptTemplate ||
+				nextConfig.autoReviewRolloutMode !== current.autoReviewRolloutMode;
 
 			if (!hasChanges) {
 				return current;
@@ -1996,6 +2247,11 @@ export async function updateGlobalRuntimeConfig(
 				verification: updates.verification === undefined ? undefined : mergedVerification,
 				gitDeliveryPolicy: updates.gitDeliveryPolicy === undefined ? undefined : mergedGitDeliveryPolicy,
 				taskDispatchPolicy: updates.taskDispatchPolicy === undefined ? undefined : mergedTaskDispatchPolicy,
+				autoReviewHarnessId: updates.autoReviewHarnessId,
+				autoReviewMaxIterations: updates.autoReviewMaxIterations,
+				autoReviewCanApprove: updates.autoReviewCanApprove,
+				autoReviewPromptTemplate: updates.autoReviewPromptTemplate,
+				autoReviewRolloutMode: updates.autoReviewRolloutMode,
 			});
 
 			return createRuntimeConfigStateFromValues({
@@ -2019,6 +2275,11 @@ export async function updateGlobalRuntimeConfig(
 				verification: nextConfig.verification,
 				gitDeliveryPolicy: nextConfig.gitDeliveryPolicy,
 				taskDispatchPolicy: nextConfig.taskDispatchPolicy,
+				autoReviewHarnessId: nextConfig.autoReviewHarnessId,
+				autoReviewMaxIterations: nextConfig.autoReviewMaxIterations,
+				autoReviewCanApprove: nextConfig.autoReviewCanApprove,
+				autoReviewPromptTemplate: nextConfig.autoReviewPromptTemplate,
+				autoReviewRolloutMode: nextConfig.autoReviewRolloutMode,
 			});
 		},
 	);
