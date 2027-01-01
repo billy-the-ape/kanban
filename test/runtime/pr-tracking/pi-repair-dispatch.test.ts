@@ -662,6 +662,47 @@ describe("sendPreparedOpenCodeRepair", () => {
 		expect(terminal.writes).toHaveLength(2);
 	});
 
+	it("accepts a resumed OpenCode session parked with reviewReason attention", async () => {
+		const terminal = createPiManager();
+		const { prepare } = createPreparation();
+		terminal.emit({
+			agentId: "opencode",
+			externalSessionId: "ses_opencode",
+			state: "awaiting_review",
+			reviewReason: "attention",
+			latestHookActivity: null,
+		});
+		const response = await sendPreparedOpenCodeRepair({ manager: terminal.manager, taskId: "pi-task", prepare });
+		expect(response.ok).toBe(true);
+		expect(terminal.writes).toHaveLength(2);
+	});
+
+	it.each(["permission.asked", "permission_prompt"])(
+		"refuses an OpenCode permission park with notificationType %s",
+		async (notificationType) => {
+			const terminal = createPiManager();
+			const { prepare } = createPreparation();
+			terminal.emit({
+				agentId: "opencode",
+				externalSessionId: "ses_opencode",
+				state: "awaiting_review",
+				reviewReason: "attention",
+				latestHookActivity: {
+					...piActivity("PermissionRequest", notificationType),
+					source: "opencode",
+				},
+			});
+			const response = await sendPreparedOpenCodeRepair({
+				manager: terminal.manager,
+				taskId: "pi-task",
+				prepare,
+			});
+			expect(response.ok).toBe(false);
+			expect(prepare).not.toHaveBeenCalled();
+			expect(terminal.writes).toEqual([]);
+		},
+	);
+
 	it("leaves the prompt untouched in a plan session", async () => {
 		const terminal = createPiManager(["--agent", "plan"]);
 		const { prepare } = createPreparation();
@@ -716,5 +757,21 @@ describe("sendPreparedVibeRepair", () => {
 		expect(response.ok).toBe(false);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(terminal.writes).toEqual([]);
+	});
+
+	it("accepts a resumed Vibe session parked with reviewReason attention", async () => {
+		const terminal = createPiManager();
+		const { prepare } = createPreparation();
+		// Simulate a Vibe session resumed from trash: awaiting_review with
+		// reviewReason "attention" (what session-manager sets on resumeFromTrash).
+		terminal.emit({
+			agentId: "vibe",
+			externalSessionId: "ses_vibe",
+			state: "awaiting_review",
+			reviewReason: "attention",
+		});
+		const response = await sendPreparedVibeRepair({ manager: terminal.manager, taskId: "pi-task", prepare });
+		expect(response.ok).toBe(true);
+		expect(terminal.writes).toHaveLength(2);
 	});
 });

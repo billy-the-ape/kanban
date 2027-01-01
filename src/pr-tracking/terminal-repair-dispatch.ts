@@ -207,24 +207,32 @@ async function sendPreparedTerminalRepair(
 	const agentName = agentId === "pi" ? "Pi" : agentId === "opencode" ? "OpenCode" : "Vibe";
 	const isReady = (summary: RuntimeTaskSessionSummary | null) => {
 		if (agentId === "pi") return isReadyPi(summary, manager, taskId);
+		// A trash resume parks as awaiting_review/attention with no hook activity.
+		// OpenCode permission parks use the same reason but must not receive a pasted prompt.
+		const notificationType = summary?.latestHookActivity?.notificationType;
+		const idleReviewReason =
+			summary?.reviewReason === "hook" ||
+			(summary?.reviewReason === "attention" &&
+				notificationType !== "permission.asked" &&
+				notificationType !== "permission_prompt");
 		if (agentId === "opencode") {
 			return (
 				summary?.agentId === "opencode" &&
 				manager.hasActiveProcess(taskId) &&
 				summary.state === "awaiting_review" &&
-				summary.reviewReason === "hook" &&
+				idleReviewReason &&
 				Boolean(summary.externalSessionId) &&
 				!manager
 					.getLaunchArgs(taskId)
 					?.some((arg, index, args) => arg === "--agent=plan" || (arg === "--agent" && args[index + 1] === "plan"))
 			);
 		}
-		// Vibe: ready when in awaiting_review with a hook reason and a live process
+		// Vibe: ready when in awaiting_review with an idle reason and a live process
 		return (
 			summary?.agentId === "vibe" &&
 			manager.hasActiveProcess(taskId) &&
 			summary.state === "awaiting_review" &&
-			summary.reviewReason === "hook" &&
+			idleReviewReason &&
 			Boolean(summary.externalSessionId)
 		);
 	};
