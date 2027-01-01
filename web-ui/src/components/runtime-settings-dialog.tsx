@@ -109,10 +109,11 @@ const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: PromptTemplateVariant; label: s
 	{ value: "commit", label: "Commit" },
 	{ value: "pr", label: "Make PR" },
 	{ value: "conflict", label: "Resolve conflicts" },
+	{ value: "autoReview", label: "Auto review" },
 ];
 
-/** The template editor variant selector (PCR-2 adds the third template). */
-export type PromptTemplateVariant = TaskGitAction | "conflict";
+/** The template editor variant selector (PCR-2 adds conflict; AUTOREV-02 adds autoReview). */
+export type PromptTemplateVariant = TaskGitAction | "conflict" | "autoReview";
 
 interface PromptVariableDoc {
 	token: string;
@@ -140,6 +141,18 @@ const PROMPT_VARIABLES_BY_VARIANT: Record<PromptTemplateVariant, PromptVariableD
 		{
 			token: "{{base_ref}}",
 			description: "this task card's base ref, which may differ from the PR base (optional; the PR base wins)",
+		},
+	],
+	autoReview: [
+		{ token: "{{pr_url}}", description: "the tracked pull request's URL (required)" },
+		{ token: "{{repository}}", description: "the PR repository as owner/repo (required)" },
+		{ token: "{{head_branch}}", description: "the PR head branch reported by the provider (required)" },
+		{ token: "{{base_branch}}", description: "the PR base branch reported by the provider (required)" },
+		{ token: "{{head_sha}}", description: "the exact PR head commit SHA under review (required)" },
+		{ token: "{{base_sha}}", description: "the PR base commit SHA (required)" },
+		{
+			token: "{{ci_summary}}",
+			description: "sanitized CI check summary for context only (optional; omitted cleanly)",
 		},
 	],
 };
@@ -451,7 +464,13 @@ export function RuntimeSettingsDialog({
 	const [commitPromptTemplate, setCommitPromptTemplate] = useState("");
 	const [openPrPromptTemplate, setOpenPrPromptTemplate] = useState("");
 	const [conflictPromptTemplate, setConflictPromptTemplate] = useState("");
+	const [autoReviewPromptTemplate, setAutoReviewPromptTemplate] = useState("");
 	const [taskAgentSystemPrompt, setTaskAgentSystemPrompt] = useState("");
+	// AUTOREV-02: global auto-review settings. `autoReviewHarnessId` null means
+	// "Task agent harness (default)" — never a hard-coded Vibe fallback.
+	const [autoReviewHarnessId, setAutoReviewHarnessId] = useState<string | null>(null);
+	const [autoReviewMaxIterations, setAutoReviewMaxIterations] = useState("8");
+	const [autoReviewCanApprove, setAutoReviewCanApprove] = useState(false);
 	const [selectedPromptVariant, setSelectedPromptVariant] = useState<PromptTemplateVariant>("commit");
 	const [copiedVariableToken, setCopiedVariableToken] = useState<string | null>(null);
 	const [saveError, setSaveError] = useState<string | null>(null);
@@ -466,6 +485,7 @@ export function RuntimeSettingsDialog({
 	const commitPromptTemplateDefault = config?.commitPromptTemplateDefault ?? "";
 	const openPrPromptTemplateDefault = config?.openPrPromptTemplateDefault ?? "";
 	const conflictPromptTemplateDefault = config?.conflictPromptTemplateDefault ?? "";
+	const autoReviewPromptTemplateDefault = config?.autoReviewPromptTemplateDefault ?? "";
 	const isCommitPromptAtDefault =
 		normalizeTemplateForComparison(commitPromptTemplate) ===
 		normalizeTemplateForComparison(commitPromptTemplateDefault);
@@ -475,30 +495,41 @@ export function RuntimeSettingsDialog({
 	const isConflictPromptAtDefault =
 		normalizeTemplateForComparison(conflictPromptTemplate) ===
 		normalizeTemplateForComparison(conflictPromptTemplateDefault);
+	const isAutoReviewPromptAtDefault =
+		normalizeTemplateForComparison(autoReviewPromptTemplate) ===
+		normalizeTemplateForComparison(autoReviewPromptTemplateDefault);
 	const selectedPromptValue =
 		selectedPromptVariant === "commit"
 			? commitPromptTemplate
 			: selectedPromptVariant === "pr"
 				? openPrPromptTemplate
-				: conflictPromptTemplate;
+				: selectedPromptVariant === "conflict"
+					? conflictPromptTemplate
+					: autoReviewPromptTemplate;
 	const selectedPromptDefaultValue =
 		selectedPromptVariant === "commit"
 			? commitPromptTemplateDefault
 			: selectedPromptVariant === "pr"
 				? openPrPromptTemplateDefault
-				: conflictPromptTemplateDefault;
+				: selectedPromptVariant === "conflict"
+					? conflictPromptTemplateDefault
+					: autoReviewPromptTemplateDefault;
 	const isSelectedPromptAtDefault =
 		selectedPromptVariant === "commit"
 			? isCommitPromptAtDefault
 			: selectedPromptVariant === "pr"
 				? isOpenPrPromptAtDefault
-				: isConflictPromptAtDefault;
+				: selectedPromptVariant === "conflict"
+					? isConflictPromptAtDefault
+					: isAutoReviewPromptAtDefault;
 	const selectedPromptPlaceholder =
 		selectedPromptVariant === "commit"
 			? "Commit prompt template"
 			: selectedPromptVariant === "pr"
 				? "PR prompt template"
-				: "Conflict repair prompt template";
+				: selectedPromptVariant === "conflict"
+					? "Conflict repair prompt template"
+					: "Auto review prompt template";
 	const bypassPermissionsCheckboxId = "runtime-settings-bypass-permissions";
 	const refreshNotificationPermission = useCallback(() => {
 		setNotificationPermission(getBrowserNotificationPermission());
@@ -548,7 +579,11 @@ export function RuntimeSettingsDialog({
 	const initialCommitPromptTemplate = config?.commitPromptTemplate ?? "";
 	const initialOpenPrPromptTemplate = config?.openPrPromptTemplate ?? "";
 	const initialConflictPromptTemplate = config?.conflictPromptTemplate ?? "";
+	const initialAutoReviewPromptTemplate = config?.autoReviewPromptTemplate ?? "";
 	const initialTaskAgentSystemPrompt = config?.taskAgentSystemPrompt ?? "";
+	const initialAutoReviewHarnessId = config?.autoReviewHarnessId ?? null;
+	const initialAutoReviewMaxIterations = config?.autoReviewMaxIterations?.toString() ?? "8";
+	const initialAutoReviewCanApprove = config?.autoReviewCanApprove ?? false;
 	const clineSettings = useRuntimeSettingsClineController({
 		open,
 		workspaceId,
@@ -605,12 +640,35 @@ export function RuntimeSettingsDialog({
 		) {
 			return true;
 		}
-		return (
+		if (
 			normalizeTemplateForComparison(conflictPromptTemplate) !==
-				normalizeTemplateForComparison(initialConflictPromptTemplate) ||
+			normalizeTemplateForComparison(initialConflictPromptTemplate)
+		) {
+			return true;
+		}
+		if (
+			normalizeTemplateForComparison(autoReviewPromptTemplate) !==
+			normalizeTemplateForComparison(initialAutoReviewPromptTemplate)
+		) {
+			return true;
+		}
+		if (
 			normalizeTemplateForComparison(taskAgentSystemPrompt) !==
-				normalizeTemplateForComparison(initialTaskAgentSystemPrompt)
-		);
+			normalizeTemplateForComparison(initialTaskAgentSystemPrompt)
+		) {
+			return true;
+		}
+		// AUTOREV-02: global auto-review settings unsaved-change tracking.
+		if (autoReviewHarnessId !== initialAutoReviewHarnessId) {
+			return true;
+		}
+		if (autoReviewMaxIterations.trim() !== initialAutoReviewMaxIterations) {
+			return true;
+		}
+		if (autoReviewCanApprove !== initialAutoReviewCanApprove) {
+			return true;
+		}
+		return false;
 	}, [
 		agentAutonomousModeEnabled,
 		clineMcpSettings.hasUnsavedChanges,
@@ -621,6 +679,10 @@ export function RuntimeSettingsDialog({
 		config,
 		draftThemeId,
 		initialAgentAutonomousModeEnabled,
+		initialAutoReviewCanApprove,
+		initialAutoReviewHarnessId,
+		initialAutoReviewMaxIterations,
+		initialAutoReviewPromptTemplate,
 		initialCommitPromptTemplate,
 		initialConflictPromptTemplate,
 		initialOpenPrPromptTemplate,
@@ -630,6 +692,10 @@ export function RuntimeSettingsDialog({
 		initialTaskAgentSystemPrompt,
 		initialThemeId,
 		conflictPromptTemplate,
+		autoReviewCanApprove,
+		autoReviewHarnessId,
+		autoReviewMaxIterations,
+		autoReviewPromptTemplate,
 		openPrPromptTemplate,
 		readyForReviewNotificationsEnabled,
 		selectedAgentId,
@@ -651,7 +717,11 @@ export function RuntimeSettingsDialog({
 		setCommitPromptTemplate(config?.commitPromptTemplate ?? "");
 		setOpenPrPromptTemplate(config?.openPrPromptTemplate ?? "");
 		setConflictPromptTemplate(config?.conflictPromptTemplate ?? "");
+		setAutoReviewPromptTemplate(config?.autoReviewPromptTemplate ?? "");
 		setTaskAgentSystemPrompt(config?.taskAgentSystemPrompt ?? "");
+		setAutoReviewHarnessId(config?.autoReviewHarnessId ?? null);
+		setAutoReviewMaxIterations(config?.autoReviewMaxIterations?.toString() ?? "8");
+		setAutoReviewCanApprove(config?.autoReviewCanApprove ?? false);
 		setSaveError(null);
 	}, [
 		config?.clineConcurrencyLimit,
@@ -659,6 +729,10 @@ export function RuntimeSettingsDialog({
 		config?.commitPromptTemplate,
 		config?.openPrPromptTemplate,
 		config?.conflictPromptTemplate,
+		config?.autoReviewPromptTemplate,
+		config?.autoReviewHarnessId,
+		config?.autoReviewMaxIterations,
+		config?.autoReviewCanApprove,
 		config?.taskAgentSystemPrompt,
 		config?.readyForReviewNotificationsEnabled,
 		config?.reliableCompletion?.enabled,
@@ -793,7 +867,11 @@ export function RuntimeSettingsDialog({
 			setOpenPrPromptTemplate(value);
 			return;
 		}
-		setConflictPromptTemplate(value);
+		if (selectedPromptVariant === "conflict") {
+			setConflictPromptTemplate(value);
+			return;
+		}
+		setAutoReviewPromptTemplate(value);
 	};
 
 	const handleResetSelectedPrompt = () => {
@@ -831,6 +909,16 @@ export function RuntimeSettingsDialog({
 			setSaveError("Model concurrency limit must be an integer between 1 and 64, or empty for automatic.");
 			return;
 		}
+		// AUTOREV-02: validate max review/repair iterations (1–64, default 8).
+		const autoReviewMaxIterationsValue = Number(autoReviewMaxIterations.trim());
+		if (
+			!Number.isInteger(autoReviewMaxIterationsValue) ||
+			autoReviewMaxIterationsValue < 1 ||
+			autoReviewMaxIterationsValue > 64
+		) {
+			setSaveError("Max review/repair iterations must be an integer between 1 and 64.");
+			return;
+		}
 		// B-2.9: an invalid context budget draft blocks the whole save.
 		if (selectedAgentId === "cline" && clineSettings.contextBudgetError) {
 			setSaveError(clineSettings.contextBudgetError);
@@ -859,6 +947,16 @@ export function RuntimeSettingsDialog({
 			commitPromptTemplate,
 			openPrPromptTemplate,
 			conflictPromptTemplate,
+			// AUTOREV-02: only send auto-review fields the operator actually changed.
+			...(normalizeTemplateForComparison(autoReviewPromptTemplate) !==
+			normalizeTemplateForComparison(initialAutoReviewPromptTemplate)
+				? { autoReviewPromptTemplate }
+				: {}),
+			...(autoReviewHarnessId !== initialAutoReviewHarnessId ? { autoReviewHarnessId } : {}),
+			...(autoReviewMaxIterations.trim() !== initialAutoReviewMaxIterations
+				? { autoReviewMaxIterations: autoReviewMaxIterationsValue }
+				: {}),
+			...(autoReviewCanApprove !== initialAutoReviewCanApprove ? { autoReviewCanApprove } : {}),
 			taskAgentSystemPrompt,
 			// B-10.6: send the reliable completion master switch only when the
 			// operator toggled it; the runtime expands it into the underlying
@@ -1076,6 +1174,84 @@ export function RuntimeSettingsDialog({
 						) : null}
 					</div>
 
+					{/* ---- Auto review (AUTOREV-02) ---- */}
+					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
+						<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary m-0 mb-2">
+							Auto review
+						</h6>
+						<label
+							htmlFor="auto-review-harness"
+							className="block text-text-primary font-semibold text-[12px] mb-2"
+						>
+							Default auto-review harness
+						</label>
+						<NativeSelect
+							id="auto-review-harness"
+							value={autoReviewHarnessId ?? ""}
+							onChange={(event) => setAutoReviewHarnessId(event.target.value === "" ? null : event.target.value)}
+							disabled={controlsDisabled}
+							fill
+						>
+							<option value="">Task agent harness (default)</option>
+							{(config?.reviewHarnessCatalog?.harnesses ?? []).map((harness) => (
+								<option key={harness.id} value={harness.id} disabled={!harness.available}>
+									{harness.label}
+									{harness.available ? "" : ` — unavailable: ${harness.blocker ?? "not available"}`}
+								</option>
+							))}
+						</NativeSelect>
+						<p className="text-text-secondary text-[12px] mt-2 mb-0">
+							When no harness is explicitly selected, the task's selected agent harness is used. Kanban never
+							silently substitutes another harness; an unavailable or unaudited harness produces a visible
+							blocker. There is no hard-coded Vibe default.
+						</p>
+
+						<label
+							htmlFor="auto-review-max-iterations"
+							className="block text-text-primary font-semibold text-[12px] mt-4 mb-2"
+						>
+							Max review/repair iterations
+						</label>
+						<input
+							id="auto-review-max-iterations"
+							value={autoReviewMaxIterations}
+							onChange={(event) => setAutoReviewMaxIterations(event.target.value)}
+							placeholder="8"
+							inputMode="numeric"
+							disabled={controlsDisabled}
+							className="h-8 w-full rounded-md border border-border bg-surface-2 px-2 text-[13px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none"
+						/>
+						<p className="text-text-secondary text-[12px] mt-2 mb-0">
+							Shared budget (1–64, default 8) for an activated auto-review episode only — one iteration is one
+							actual review or repair worker launch. This is separate from the B-6 reviewPolicy.maxRepairRounds
+							lifecycle policy; legacy comment-only episodes are unchanged.
+						</p>
+
+						<label
+							htmlFor="auto-review-can-approve"
+							className="flex items-center gap-2 text-[13px] text-text-primary mt-4 cursor-pointer"
+						>
+							<RadixCheckbox.Root
+								id="auto-review-can-approve"
+								aria-label="Reviewer can approve PR"
+								checked={autoReviewCanApprove}
+								disabled={controlsDisabled}
+								onCheckedChange={(checked) => setAutoReviewCanApprove(checked === true)}
+								className="flex h-4 w-4 cursor-pointer items-center justify-center rounded border border-border bg-surface-2 data-[state=checked]:bg-accent data-[state=checked]:border-accent disabled:cursor-default disabled:opacity-40"
+							>
+								<RadixCheckbox.Indicator>
+									<Check size={12} className="text-white" />
+								</RadixCheckbox.Indicator>
+							</RadixCheckbox.Root>
+							<span>Reviewer can approve PR</span>
+						</label>
+						<p className="text-text-secondary text-[12px] ml-6 mt-1 mb-0">
+							Default off. Approval also requires a complete current-head verdict and a known, distinct,
+							authorized non-author identity. This checkbox does not enable REQUEST_CHANGES, merging, or task
+							completion.
+						</p>
+					</div>
+
 					{/* ---- Cline ---- */}
 					{selectedAgentId === "cline" ? (
 						<>
@@ -1118,8 +1294,9 @@ export function RuntimeSettingsDialog({
 					</div>
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
 						<p className="text-text-secondary text-[13px] mt-0 mb-2">
-							Modify the prompts sent to the agent when using Commit or Make PR on tasks in Review, or Resolve
-							conflicts on a pull request that no longer merges cleanly.
+							Modify the prompts sent to the agent when using Commit or Make PR on tasks in Review, Resolve
+							conflicts on a pull request that no longer merges cleanly, or Auto review on an activated
+							auto-review episode.
 						</p>
 						<div className="flex items-center justify-between gap-2 mb-2">
 							<NativeSelect

@@ -76,7 +76,7 @@ vi.mock("@radix-ui/react-select", () => ({
 }));
 
 const resetLayoutCustomizationsMock = vi.hoisted(() => vi.fn());
-const saveConfigMock = vi.hoisted(() => vi.fn(async () => true));
+const saveConfigMock = vi.hoisted(() => vi.fn(async (_nextConfig: Record<string, unknown>) => true));
 const clineSetupSectionOnSavedRef = vi.hoisted(() => ({
 	onSaved: null as null | (() => void),
 }));
@@ -512,5 +512,223 @@ describe("RuntimeSettingsDialog", () => {
 		expect(saveConfigMock).toHaveBeenCalledWith(
 			expect.objectContaining({ taskAgentSystemPrompt: "Always run tests." }),
 		);
+	});
+
+	// ── AUTOREV-02: global auto-review settings and Git Prompts UI ──────────
+
+	const autoReviewConfig = {
+		...savedClineOauthConfig,
+		autoReviewHarnessId: null,
+		autoReviewMaxIterations: 8,
+		autoReviewCanApprove: false,
+		autoReviewPromptTemplate: "Review the PR: {{pr_url}}",
+		autoReviewPromptTemplateDefault: "Default auto-review template",
+		autoReviewRolloutMode: "off" as const,
+		reviewHarnessCatalog: {
+			harnesses: [
+				{
+					id: "pi",
+					label: "Pi",
+					binary: "pi",
+					available: true,
+					capabilities: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
+					blocker: null,
+				},
+				{
+					id: "vibe",
+					label: "Mistral Vibe",
+					binary: "vibe",
+					available: false,
+					capabilities: [],
+					blocker: "Mistral Vibe has no audited read-only reviewer adapter yet.",
+				},
+			],
+		},
+	} as unknown as RuntimeConfigResponse;
+
+	it("shows Task agent harness (default) when no global harness is selected", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const select = document.querySelector<HTMLSelectElement>("#auto-review-harness");
+		expect(select).toBeInstanceOf(HTMLSelectElement);
+		expect(select?.value).toBe("");
+		const defaultOption = Array.from(select?.querySelectorAll("option") ?? []).find(
+			(opt) => opt.textContent === "Task agent harness (default)",
+		);
+		expect(defaultOption).toBeTruthy();
+		expect(document.body.textContent).toContain("Default auto-review harness");
+	});
+
+	it("marks unavailable harnesses as disabled with their blocker", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const select = document.querySelector<HTMLSelectElement>("#auto-review-harness");
+		const vibeOption = Array.from(select?.querySelectorAll("option") ?? []).find((opt) =>
+			opt.textContent?.includes("Mistral Vibe"),
+		) as HTMLOptionElement | undefined;
+		expect(vibeOption).toBeTruthy();
+		expect(vibeOption?.disabled).toBe(true);
+		expect(vibeOption?.textContent).toContain("unavailable");
+	});
+
+	it("validates max review/repair iterations 1-64 before saving", async () => {
+		saveConfigMock.mockClear();
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const input = document.querySelector<HTMLInputElement>("#auto-review-max-iterations");
+		expect(input).toBeInstanceOf(HTMLInputElement);
+		await act(async () => {
+			if (!input) throw new Error("Missing max iterations field");
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "0");
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		await act(async () => {
+			findButtonByText(document.body, "Save")?.click();
+		});
+		expect(saveConfigMock).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("Max review/repair iterations must be an integer between 1 and 64");
+	});
+
+	it("saves only changed auto-review fields", async () => {
+		saveConfigMock.mockClear();
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		// Change only the max iterations field.
+		const input = document.querySelector<HTMLInputElement>("#auto-review-max-iterations");
+		await act(async () => {
+			if (!input) throw new Error("Missing max iterations field");
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "12");
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		const save = findButtonByText(document.body, "Save");
+		expect(save?.disabled).toBe(false);
+		await act(async () => {
+			save?.click();
+		});
+		expect(saveConfigMock).toHaveBeenCalledWith(expect.objectContaining({ autoReviewMaxIterations: 12 }));
+		const callArg = saveConfigMock.mock.calls[0]?.[0];
+		expect(callArg?.autoReviewHarnessId).toBeUndefined();
+		expect(callArg?.autoReviewCanApprove).toBeUndefined();
+		expect(callArg?.autoReviewPromptTemplate).toBeUndefined();
+	});
+
+	it("approval checkbox defaults off and helper text does not imply merge or completion", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const checkbox = document.querySelector<HTMLButtonElement>("#auto-review-can-approve");
+		expect(checkbox).toBeInstanceOf(HTMLButtonElement);
+		expect(checkbox?.getAttribute("data-state")).toBe("unchecked");
+		const helperText = document.body.textContent;
+		expect(helperText).toContain("Reviewer can approve PR");
+		expect(helperText).toContain("does not enable REQUEST_CHANGES, merging, or task completion");
+	});
+
+	it("shows Auto review variant in Git Prompts with all documented variables", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const autoReviewOption = Array.from(document.querySelectorAll("option")).find(
+			(opt) => opt.value === "autoReview",
+		) as HTMLOptionElement | undefined;
+		expect(autoReviewOption).toBeTruthy();
+		expect(autoReviewOption?.textContent).toBe("Auto review");
+	});
+
+	it("documents all auto-review prompt variables with copyable tokens", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		// Switch to the autoReview variant.
+		const variantSelect = Array.from(document.querySelectorAll("select")).find((sel) =>
+			Array.from(sel.querySelectorAll("option")).some((opt) => opt.value === "autoReview"),
+		) as HTMLSelectElement | undefined;
+		expect(variantSelect).toBeTruthy();
+		await act(async () => {
+			if (!variantSelect) throw new Error("Missing variant select");
+			Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(variantSelect, "autoReview");
+			variantSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const bodyText = document.body.textContent;
+		for (const token of [
+			"{{pr_url}}",
+			"{{repository}}",
+			"{{head_branch}}",
+			"{{base_branch}}",
+			"{{head_sha}}",
+			"{{base_sha}}",
+			"{{ci_summary}}",
+		]) {
+			expect(bodyText).toContain(token);
+		}
+	});
+
+	it("no hard-coded Vibe default appears in the auto-review harness helper text", async () => {
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={autoReviewConfig}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+		const bodyText = document.body.textContent;
+		expect(bodyText).toContain("There is no hard-coded Vibe default");
+		expect(bodyText).toContain("Kanban never silently substitutes another harness");
 	});
 });
