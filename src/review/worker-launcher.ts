@@ -56,7 +56,9 @@ export function renderAutoReviewPrompt(
 	}
 	let rendered = template;
 	for (const [key, value] of Object.entries(variables)) {
-		rendered = rendered.replaceAll(`{{${key}}}`, value);
+		// Use a function replacer so `$&`, `$'`, `` $` ``, `$$` in values
+		// are treated literally (git refs can legally contain these).
+		rendered = rendered.replaceAll(`{{${key}}}`, () => value);
 	}
 	return { ok: true, prompt: rendered };
 }
@@ -65,13 +67,25 @@ export function renderAutoReviewPrompt(
  * Fetch the exact-head diff through the read-only GitHub adapter.
  * Uses the compare endpoint: GET /repos/{owner}/{repo}/compare/{base}...{head}
  * Reconstructs a unified diff from per-file patches.
+ *
+ * Validates coverage against the server manifest: every manifest file with
+ * `hasPatch: true` must have a corresponding patch in the compare response.
+ * Files without patches (binary, oversized) are flagged — the reviewer is
+ * told the diff may be incomplete. Returns a blocker when coverage cannot
+ * be established, never a silent partial diff.
  */
 async function fetchExactHeadDiff(
 	adapter: GitHubGhAdapter,
 	repository: string,
 	baseSha: string,
 	headSha: string,
-): Promise<{ ok: true; diffText: string } | { ok: false; error: string }> {
+	manifestFiles: ReadonlyArray<{
+		filename: string;
+		previousFilename: string | null;
+		hasPatch: boolean;
+		status: string;
+	}>,
+): Promise<{ ok: true; diffText: string; incomplete: string[] } | { ok: false; error: string }> {
 	const endpoint = `repos/${repository}/compare/${baseSha}...${headSha}`;
 	const outcome = await adapter.callRest(endpoint);
 	if (outcome.kind !== "json") {
@@ -82,18 +96,44 @@ async function fetchExactHeadDiff(
 	if (!Array.isArray(files)) {
 		return { ok: false, error: "compare response missing files array" };
 	}
+
+	// Build a set of filenames that have patches in the compare response.
+	const patchedFiles = new Set<string>();
 	let diffText = "";
 	for (const file of files) {
 		const filename = file.filename;
 		const patch = file.patch;
-		if (typeof filename === "string" && typeof patch === "string") {
-			diffText += `diff --git a/${filename} b/${filename}\n${patch}\n`;
+		if (typeof filename === "string") {
+			if (typeof patch === "string") {
+				patchedFiles.add(filename);
+				diffText += `diff --git a/${filename} b/${filename}\n${patch}\n`;
+			}
 		}
 	}
+
+	// Coverage validation: every manifest file that should have a patch
+	// must appear in the compare response. Files with omitted patches
+	// (binary/oversized) are reported as incomplete.
+	const incomplete: string[] = [];
+	for (const manifestFile of manifestFiles) {
+		if (manifestFile.hasPatch && !patchedFiles.has(manifestFile.filename)) {
+			incomplete.push(manifestFile.filename);
+		}
+	}
+	// Also check for manifest files missing entirely from the compare
+	// response (compare caps at 300 files).
+	for (const manifestFile of manifestFiles) {
+		if (!files.some((f) => f.filename === manifestFile.filename)) {
+			if (!incomplete.includes(manifestFile.filename)) {
+				incomplete.push(manifestFile.filename);
+			}
+		}
+	}
+
 	if (Buffer.byteLength(diffText, "utf8") > AUTO_REVIEW_MAX_DIFF_SIZE_BYTES) {
 		return { ok: false, error: `diff exceeds size bound (${AUTO_REVIEW_MAX_DIFF_SIZE_BYTES} bytes)` };
 	}
-	return { ok: true, diffText };
+	return { ok: true, diffText, incomplete };
 }
 
 /**
@@ -172,9 +212,19 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 				parsed.repository,
 				input.baseSha,
 				input.headSha,
+				input.files,
 			);
 			if (!diffResult.ok) {
 				return { launched: false, error: diffResult.error };
+			}
+			// If any manifest file's patch is missing from the compare
+			// response, the diff is incomplete — block rather than let the
+			// reviewer approve over partial evidence.
+			if (diffResult.incomplete.length > 0) {
+				return {
+					launched: false,
+					error: `diff incomplete: missing patches for ${diffResult.incomplete.join(", ")}`,
+				};
 			}
 
 			// 6. Render the prompt template.

@@ -277,14 +277,15 @@ describe("host configuration", () => {
 });
 
 describe("review harness catalog", () => {
-	it("marks Pi as audited with read-only capabilities", () => {
+	it("does not mark Pi as audited (read-only not enforced)", () => {
 		const catalog = getRuntimeReviewHarnessCatalog();
 		const pi = catalog.harnesses.find((h) => h.id === "pi");
 		expect(pi).toBeDefined();
-		expect(pi?.capabilities).toContain("read-only-diff");
-		expect(pi?.capabilities).toContain("exact-head-file-read");
-		expect(pi?.capabilities).toContain("bounded-output");
-		expect(pi?.capabilities).toContain("structured-verdict");
+		// Pi is NOT audited: --no-approve is a trust flag, not a tool
+		// restriction. The catalog fails closed with a visible blocker.
+		expect(pi?.capabilities.length).toBe(0);
+		expect(pi?.available).toBe(false);
+		expect(pi?.blocker).toContain("no audited read-only reviewer adapter");
 	});
 
 	it("does not mark Vibe as audited by default", () => {
@@ -484,5 +485,41 @@ describe("file broker", () => {
 		);
 		expect(result.ok).toBe(true);
 		expect(calls[0]?.endpoint).toContain("ref=base-sha-456");
+	});
+});
+
+describe("stdin error handling", () => {
+	it("does not crash when child exits early with large stdin", async () => {
+		// Spawn a process that exits immediately, then write a large stdin.
+		// The stdin write should not cause an uncaught EPIPE exception.
+		const largeInput = "x".repeat(1024 * 1024); // 1 MiB
+		const result = await launchWorkerProcess("true", [], {
+			timeoutMs: 5000,
+			stdinInput: largeInput,
+		});
+		// The process exits with code 0; stdin write to closed pipe is
+		// handled silently by the error listener.
+		expect(result.ok).toBe(true);
+	});
+});
+
+describe("prompt rendering with special characters", () => {
+	it("treats $ patterns in values literally", () => {
+		// Git refs can contain $, ', ` etc. The function replacer must
+		// treat these literally, not as replacement patterns.
+		const template = "Branch: {{head_branch}}";
+		const result = renderAutoReviewPrompt(template, {
+			pr_url: "url",
+			repository: "repo",
+			head_branch: "a$'b`c$$d", // contains $&, $', $`, $$
+			base_branch: "main",
+			head_sha: "abc123",
+			base_sha: "def456",
+			ci_summary: "ci",
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.prompt).toBe("Branch: a$'b`c$$d");
+		}
 	});
 });

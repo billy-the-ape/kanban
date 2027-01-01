@@ -216,6 +216,12 @@ export async function launchWorkerProcess(
 			child.kill("SIGKILL");
 		});
 
+		// Attach an error handler on stdin BEFORE writing. If the child exits
+		// early (bad flags, missing binary, timeout kill), the write hits a
+		// closed pipe and Node emits EPIPE/ERR_STREAM_DESTROYED. Without a
+		// listener this is an uncaught exception that can crash the server.
+		child.stdin.on("error", () => undefined);
+
 		// Write stdin input if provided, then close stdin.
 		if (options.stdinInput !== undefined) {
 			child.stdin.write(options.stdinInput);

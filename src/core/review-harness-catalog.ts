@@ -33,8 +33,12 @@ import type {
  * because they appear in the task agent catalog.
  */
 const REVIEW_HARNESS_AUDITED_CAPABILITIES: Record<string, RuntimeReviewHarnessCapability[]> = {
-	// AUTOREV-04: Pi adapter is audited for read-only review.
-	pi: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
+	// AUTOREV-04: Pi adapter exists but read-only tool restriction is NOT
+	// enforced (--no-approve is a project-trust flag, not a tool restriction).
+	// Until a real read-only mode is implemented and audited against the
+	// actual binary, Pi is NOT marked audited — the catalog fails closed
+	// with a visible blocker rather than overclaiming safety capabilities.
+	// pi: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
 	// Vibe adapter is optional and arrives separately; it is NOT a default.
 	// vibe: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
 };
