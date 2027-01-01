@@ -117,7 +117,6 @@ const statusTagColors: Record<StatusTagStyle, string> = {
 function AgentTerminalPanelLayout({
 	taskId,
 	workspaceId,
-	baseRef,
 	summary,
 	onSummary,
 	onCommit,
@@ -174,13 +173,22 @@ function AgentTerminalPanelLayout({
 		setIsResumingVibe(true);
 		setVibeResumeError(null);
 		try {
+			const client = getRuntimeTrpcClient(workspaceId);
+			// The bottom terminal does not receive the card's baseRef. Read the
+			// authoritative card instead of sending the empty string rejected by
+			// parseTaskSessionStartRequest.
+			const state = await client.workspace.getState.query();
+			const card = state.board.columns.flatMap((column) => column.cards).find((entry) => entry.id === taskId);
+			if (!card) {
+				throw new Error(`Task "${taskId}" was not found on the workspace board.`);
+			}
 			// Reuse the existing exact-session resume path. In particular, do not
 			// send the card's original prompt: `--resume UUID` is a reconnection,
 			// not a new turn or a latest-session fallback.
-			const payload = await getRuntimeTrpcClient(workspaceId).runtime.startTaskSession.mutate({
+			const payload = await client.runtime.startTaskSession.mutate({
 				taskId,
 				prompt: "",
-				baseRef: baseRef ?? "",
+				baseRef: card.baseRef,
 				resumeFromTrash: true,
 				agentId: summary.agentId,
 				updateBaseRefBeforeStart: false,
