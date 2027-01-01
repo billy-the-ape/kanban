@@ -959,6 +959,8 @@ describe.sequential("runtime state stream integration", () => {
 				throw new Error("Expected seeded review card.");
 			}
 			reviewColumn.cards[0].baseRef = baseRef;
+			reviewColumn.cards[0].autoReviewEnabled = true;
+			reviewColumn.cards[0].autoReviewMode = "pr";
 			if (!trashColumn || !trashColumn.cards[0]) {
 				throw new Error("Expected seeded trash card.");
 			}
@@ -1016,6 +1018,7 @@ describe.sequential("runtime state stream integration", () => {
 				snapshot.workspaceMetadata?.taskWorkspaces.find((task) => task.taskId === taskId) ?? null;
 			expect(initialTaskMetadata).not.toBeNull();
 			expect(initialTaskMetadata?.changedFiles ?? 0).toBe(0);
+			expect(initialTaskMetadata?.hasCommittedChanges).toBe(false);
 			expect(snapshot.workspaceMetadata?.taskWorkspaces.some((task) => task.taskId === trashTaskId)).toBe(false);
 			const messagesAfterInitialSnapshot = await stream.collectFor(250);
 			expect(messagesAfterInitialSnapshot.some((message) => message.type === "workspace_metadata_updated")).toBe(
@@ -1042,6 +1045,24 @@ describe.sequential("runtime state stream integration", () => {
 			);
 			expect(updatedTaskMetadata?.changedFiles).toBeGreaterThan(0);
 			expect(updatedTaskMetadata?.stateVersion).toBeGreaterThan(initialTaskMetadata?.stateVersion ?? 0);
+
+			// A Vibe-style turn commits its own work before going idle. The metadata
+			// must keep reporting delivery-relevant changes even when git status is clean.
+			const committedHead = commitAll(prepared.path, "agent commits task work");
+			const committedMessage = await stream.waitForMessage(
+				(message) =>
+					message.type === "workspace_metadata_updated" &&
+					message.workspaceId === workspaceId &&
+					message.workspaceMetadata.taskWorkspaces.some(
+						(task) =>
+							task.taskId === taskId &&
+							task.headCommit === committedHead &&
+							task.changedFiles === 0 &&
+							task.hasCommittedChanges === true,
+					),
+				10_000,
+			);
+			expect(committedMessage.type).toBe("workspace_metadata_updated");
 		} finally {
 			if (stream) {
 				await stream.close();

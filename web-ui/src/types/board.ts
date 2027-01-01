@@ -110,6 +110,7 @@ export interface ReviewTaskWorkspaceSnapshot {
 	isDetached: boolean;
 	headCommit: string | null;
 	changedFiles: number | null;
+	hasCommittedChanges?: boolean | null;
 	additions: number | null;
 	deletions: number | null;
 }

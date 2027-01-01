@@ -5,6 +5,7 @@ import type {
 	RuntimeWorkspaceMetadata,
 } from "../core/api-contract";
 import { getGitSyncSummary, probeGitWorkspaceState } from "../workspace/git-sync";
+import { hasCommittedTaskChanges, resolveTaskChangeBaseline } from "../workspace/task-change-baseline";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 
 const WORKSPACE_METADATA_POLL_INTERVAL_MS = 1_000;
@@ -12,6 +13,7 @@ const WORKSPACE_METADATA_POLL_INTERVAL_MS = 1_000;
 interface TrackedTaskWorkspace {
 	taskId: string;
 	baseRef: string;
+	checkCommittedChanges: boolean;
 }
 
 interface CachedHomeGitMetadata {
@@ -69,6 +71,11 @@ function collectTrackedTasks(board: RuntimeBoardData): TrackedTaskWorkspace[] {
 			tracked.push({
 				taskId: card.id,
 				baseRef: card.baseRef,
+				checkCommittedChanges:
+					column.id === "review" &&
+					card.autoReviewEnabled === true &&
+					card.autoReviewMode === "pr" &&
+					(card.pullRequests?.length ?? 0) === 0,
 			});
 		}
 	}
@@ -103,6 +110,7 @@ function areTaskMetadataEqual(a: RuntimeTaskWorkspaceMetadata, b: RuntimeTaskWor
 		a.isDetached === b.isDetached &&
 		a.headCommit === b.headCommit &&
 		a.changedFiles === b.changedFiles &&
+		a.hasCommittedChanges === b.hasCommittedChanges &&
 		a.additions === b.additions &&
 		a.deletions === b.deletions &&
 		a.stateVersion === b.stateVersion
@@ -210,6 +218,7 @@ async function loadTaskWorkspaceMetadata(
 				isDetached: false,
 				headCommit: null,
 				changedFiles: null,
+				hasCommittedChanges: null,
 				additions: null,
 				deletions: null,
 				stateVersion: Date.now(),
@@ -220,15 +229,31 @@ async function loadTaskWorkspaceMetadata(
 
 	try {
 		const probe = await probeGitWorkspaceState(pathInfo.path);
+		// Only a clean, unlinked Auto-PR task needs the extra comparison. Include its
+		// baseline in the cache key: entering Review or resolving a legacy base can
+		// change eligibility without changing HEAD or the working tree.
+		const shouldCheck = task.checkCommittedChanges && probe.changedFiles === 0 && probe.headCommit !== null;
+		const baseline = shouldCheck
+			? await resolveTaskChangeBaseline({
+					cwd: pathInfo.path,
+					taskId: task.taskId,
+					baseRef: pathInfo.baseRef,
+					headCommit: probe.headCommit ?? undefined,
+				}).catch(() => null)
+			: null;
+		const stateToken = `${probe.stateToken}\n--\n${shouldCheck ? (baseline ?? "unknown-baseline") : "not-checked"}`;
 		if (
 			current &&
-			current.stateToken === probe.stateToken &&
+			current.stateToken === stateToken &&
+			(!baseline || current.data.hasCommittedChanges != null) &&
 			current.data.path === pathInfo.path &&
 			current.data.baseRef === pathInfo.baseRef
 		) {
 			return current;
 		}
 		const summary = await getGitSyncSummary(pathInfo.path, { probe });
+		const hasCommittedChanges =
+			baseline && probe.headCommit ? await hasCommittedTaskChanges(pathInfo.path, baseline, probe.headCommit) : null;
 		return {
 			data: {
 				taskId: task.taskId,
@@ -239,11 +264,12 @@ async function loadTaskWorkspaceMetadata(
 				isDetached: probe.headCommit !== null && probe.currentBranch === null,
 				headCommit: probe.headCommit,
 				changedFiles: summary.changedFiles,
+				hasCommittedChanges,
 				additions: summary.additions,
 				deletions: summary.deletions,
 				stateVersion: Date.now(),
 			},
-			stateToken: probe.stateToken,
+			stateToken,
 		};
 	} catch {
 		if (current) {
@@ -259,6 +285,7 @@ async function loadTaskWorkspaceMetadata(
 				isDetached: false,
 				headCommit: null,
 				changedFiles: null,
+				hasCommittedChanges: null,
 				additions: null,
 				deletions: null,
 				stateVersion: Date.now(),

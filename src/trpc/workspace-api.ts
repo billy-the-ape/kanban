@@ -53,10 +53,9 @@ import {
 import { readTaskDeliveryReceipt } from "../workspace/git-delivery";
 import { getCommitDiff, getGitLog, getGitRefs } from "../workspace/git-history";
 import { discardGitChanges, getGitSyncSummary, runGitCheckoutAction, runGitSyncAction } from "../workspace/git-sync";
-import { getGitStdout } from "../workspace/git-utils";
 import { searchWorkspaceFiles } from "../workspace/search-workspace-files";
+import { resolveTaskChangeBaseline } from "../workspace/task-change-baseline";
 import { acquireTaskGitActionPrompt, releaseTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
-import { readTaskInitialStartRecord } from "../workspace/task-initial-start";
 import {
 	findTasksEnteringReviewWithoutPullRequests,
 	fireReviewPullRequestLookup,
@@ -369,20 +368,11 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				});
 			}
 			if (paginated) {
-				const start = await readTaskInitialStartRecord(normalizedInput.taskId);
-				let baseline = start?.state === "prepared" ? start.baselineSha : null;
-				if (!baseline) {
-					// Older tasks may predate the persisted starting commit.
-					const options = { timeoutMs: 8_000 };
-					const base = await getGitStdout(
-						["rev-parse", "--verify", "--end-of-options", `${normalizedInput.baseRef}^{commit}`],
-						taskCwd,
-						options,
-					).catch(() => null);
-					baseline = base
-						? await getGitStdout(["merge-base", base, "HEAD"], taskCwd, options).catch(() => null)
-						: null;
-				}
+				const baseline = await resolveTaskChangeBaseline({
+					cwd: taskCwd,
+					taskId: normalizedInput.taskId,
+					baseRef: normalizedInput.baseRef,
+				});
 				return await getTaskChangesPage({ cwd: taskCwd, fromRef: baseline ?? "HEAD", ...pagination });
 			}
 			return await getWorkspaceChanges(taskCwd);
