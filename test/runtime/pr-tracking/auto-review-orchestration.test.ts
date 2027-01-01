@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
 	AutoMergePolicy,
 	GitHubPrMetadataSnapshot,
@@ -145,6 +145,19 @@ function makeLauncher(launched: boolean) {
 		},
 	};
 	return { inputs, launcher };
+}
+
+function conflictOnce(store: InMemoryPrRecordStore): () => void {
+	const original = store.updateRecord.bind(store);
+	let conflicts = 1;
+	const spy = vi.spyOn(store, "updateRecord").mockImplementation(async (canonicalPrKey, expectedRevision, mutate) => {
+		if (conflicts > 0) {
+			conflicts -= 1;
+			return { ok: false, reason: "conflict" as const };
+		}
+		return original(canonicalPrKey, expectedRevision, mutate);
+	});
+	return () => spy.mockRestore();
 }
 
 interface SetupOptions {
@@ -472,6 +485,32 @@ describe("coalescing, head changes, and restart recovery", () => {
 		expect(inputs).toHaveLength(1);
 	});
 
+	it("unreadable evidence does not invalidate an in-flight run or spend the budget twice", async () => {
+		const { launcher, inputs } = makeLauncher(true);
+		let evidence = makeEvidence();
+		const { store, orchestrator } = setup({ launcher, evidence: () => evidence });
+		await seedRecord(store);
+		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
+		evidence = {
+			...makeEvidence(),
+			headSha: null,
+			baseSha: null,
+			mergeBaseSha: null,
+			filesComplete: false,
+			ci: null,
+			complete: false,
+			reasons: ["network"],
+		};
+		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
+		const afterFailure = await loadRecord(store);
+		expect(afterFailure.autoReview?.runs.find((run) => run.headSha === HEAD)?.state).toBe("running");
+		expect(afterFailure.autoReview?.episode?.launchesUsed).toBe(1);
+		expect(inputs).toHaveLength(1);
+		evidence = makeEvidence();
+		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
+		expect(inputs).toHaveLength(1);
+	});
+
 	it("a head change marks the old run stale and launches the new head", async () => {
 		const { launcher, inputs } = makeLauncher(true);
 		let currentHead = HEAD;
@@ -494,7 +533,12 @@ describe("coalescing, head changes, and restart recovery", () => {
 		const { store, orchestrator } = setup({ launcher });
 		await seedRecord(store);
 		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
-		await orchestrator.reconcileOnStartup();
+		const restoreConflict = conflictOnce(store);
+		try {
+			await orchestrator.reconcileOnStartup();
+		} finally {
+			restoreConflict();
+		}
 		const afterRestart = await loadRecord(store);
 		expect(afterRestart.autoReview?.runs[0]).toMatchObject({
 			state: "needs_attention",
@@ -588,7 +632,12 @@ describe("shared activated-episode iteration budget", () => {
 		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata("head-b")));
 		expect(inputs).toHaveLength(1);
 		expect(notifications).toHaveLength(1);
-		await expect(orchestrator.resetEpisode(PR_KEY)).resolves.toEqual({ ok: true });
+		const restoreConflict = conflictOnce(store);
+		try {
+			await expect(orchestrator.resetEpisode(PR_KEY)).resolves.toEqual({ ok: true });
+		} finally {
+			restoreConflict();
+		}
 		const afterReset = await loadRecord(store);
 		expect(afterReset.autoReview?.episode).toMatchObject({ launchesUsed: 0, capNotifiedAt: null });
 		expect(afterReset.autoReview?.runs.some((run) => run.state === "queued")).toBe(true);

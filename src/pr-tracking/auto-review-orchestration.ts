@@ -375,6 +375,29 @@ export class AutoReviewOrchestrator {
 		);
 	}
 
+	private async updateRecordWithRetry(
+		prKey: string,
+		mutate: (record: GitHubPrTrackingRecord) => GitHubPrTrackingRecord | null,
+	): Promise<boolean> {
+		// Revision-checked CAS with bounded retries. A conflict reloads the
+		// durable record instead of ignoring the failed reconciliation write.
+		for (let attempt = 0; attempt < 3; attempt += 1) {
+			const loaded = await this.deps.store.loadRecord(prKey);
+			if (!loaded.ok) {
+				return false;
+			}
+			const result = await this.deps.store.updateRecord(prKey, loaded.record.revision, mutate);
+			if (result.ok) {
+				return true;
+			}
+			if (result.reason === "conflict") {
+				continue;
+			}
+			return false;
+		}
+		return false;
+	}
+
 	private async upsertRun(
 		prKey: string,
 		fingerprint: string,
@@ -448,6 +471,11 @@ export class AutoReviewOrchestrator {
 		prKey: string,
 		current: { headSha: string | null; baseSha: string | null; ciPolicyRevision: number | null },
 	): Promise<void> {
+		// Unreadable or short-circuited evidence may not carry a usable identity.
+		// Unknown identity must never invalidate durable in-flight runs.
+		if (current.headSha === null || current.baseSha === null) {
+			return;
+		}
 		await this.deps.store.updateRecord(prKey, undefined, (record) => {
 			const autoReview = record.autoReview;
 			if (!autoReview) {
@@ -461,7 +489,9 @@ export class AutoReviewOrchestrator {
 				const invalid =
 					run.headSha !== current.headSha ||
 					run.baseSha !== current.baseSha ||
-					(run.ciPolicy.state === "inherit" && run.ciPolicy.policyRevision !== current.ciPolicyRevision);
+					(run.ciPolicy.state === "inherit" &&
+						current.ciPolicyRevision !== null &&
+						run.ciPolicy.policyRevision !== current.ciPolicyRevision);
 				if (!invalid) {
 					return run;
 				}
@@ -948,23 +978,17 @@ export class AutoReviewOrchestrator {
 	async reconcileOnStartup(): Promise<void> {
 		const { records } = await this.deps.store.listRecords();
 		for (const record of records) {
-			const autoReview = record.autoReview;
-			if (!autoReview) {
-				continue;
-			}
-			const hasRunning = autoReview.runs.some((run) => run.state === "running");
-			const reservationHeld =
-				record.reservation.state === "reserved" && record.reservation.reservedOperation === "auto_review";
-			if (!hasRunning && !reservationHeld) {
-				continue;
-			}
-			await this.deps.store.updateRecord(record.canonicalPrKey, record.revision, (current) => {
+			await this.updateRecordWithRetry(record.canonicalPrKey, (current) => {
 				const currentAuto = current.autoReview;
 				if (!currentAuto) {
 					return null;
 				}
-				const clearReservation =
+				const hasRunning = currentAuto.runs.some((run) => run.state === "running");
+				const reservationHeld =
 					current.reservation.state === "reserved" && current.reservation.reservedOperation === "auto_review";
+				if (!hasRunning && !reservationHeld) {
+					return null;
+				}
 				return {
 					...current,
 					autoReview: {
@@ -980,17 +1004,15 @@ export class AutoReviewOrchestrator {
 								: run,
 						),
 					},
-					...(clearReservation
+					reservation: reservationHeld
 						? {
-								reservation: {
-									...current.reservation,
-									state: "none" as const,
-									reservedBy: null,
-									reservedOperation: null,
-									transferHandoff: null,
-								},
+								...current.reservation,
+								state: "none" as const,
+								reservedBy: null,
+								reservedOperation: null,
+								transferHandoff: null,
 							}
-						: {}),
+						: current.reservation,
 				};
 			});
 		}
@@ -1059,7 +1081,7 @@ export class AutoReviewOrchestrator {
 		if (!loaded.ok) {
 			return { ok: false, reason: "not_found" };
 		}
-		await this.deps.store.updateRecord(canonicalPrKey, loaded.record.revision, (current) => {
+		const updated = await this.updateRecordWithRetry(canonicalPrKey, (current) => {
 			const autoReview = current.autoReview;
 			if (!autoReview || !autoReview.episode) {
 				return null;
@@ -1077,6 +1099,9 @@ export class AutoReviewOrchestrator {
 				},
 			};
 		});
+		if (!updated) {
+			return { ok: false, reason: "reset_failed" };
+		}
 		const coordinator = this.deps.getCoordinator();
 		const subscriptions =
 			coordinator
