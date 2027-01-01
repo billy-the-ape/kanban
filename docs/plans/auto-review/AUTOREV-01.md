@@ -4,12 +4,12 @@
 
 ## Deliverable
 
-Add the server-owned data contracts and persistence for opt-in PR auto-review, global defaults, task overrides, reviewer-harness selection, iteration limits, approval permission, and the auto-review prompt template. This PR starts no worker, performs no GitHub writes, and enables nothing automatically.
+Add the server-owned data contracts and persistence for PR auto-review (default on), global defaults, task overrides, reviewer-harness selection, iteration limits, approval permission, and the auto-review prompt template. This PR starts no worker, performs no GitHub writes, and enables nothing automatically.
 
 ## Naming and compatibility
 
 - Kanban already has legacy `autoReviewEnabled` and `autoReviewMode` fields. **Do not reuse them** for this new PR automation. Use a distinct field such as `autoPrReviewEnabled?: boolean` for “Enable auto review”; inspect current code and choose a stable name before writing contracts.
-- Existing cards must remain valid without migration. Missing new fields mean auto-review off, approval off, iteration limit 8, and automatic selection of the task's selected agent harness when no auto-review harness is selected. Do not default to `vibe`.
+- Existing cards must remain valid without migration. Missing new fields mean auto-review **on**, approval off, iteration limit 8, and automatic selection of the task's selected agent harness when no auto-review harness is selected. Do not default to `vibe`. Explicit `false` disables auto-review.
 - Keep all task PR settings server-owned. Extend the existing `settingsRevision` compare-and-swap path and stale whole-board save shielding rather than adding an unrestricted board mutation.
 - In partial-update APIs, `undefined` means “leave unchanged” and `null` means “reset to inherit/default” where applicable. Do not conflate those cases.
 
@@ -17,13 +17,13 @@ Add the server-owned data contracts and persistence for opt-in PR auto-review, g
 
 Use the field names from the full plan where possible:
 
-- Task: `autoPrReviewEnabled` (recommended distinct name), `autoReviewHarnessOverride`, `autoReviewMaxIterationsOverride`, and `autoReviewCanApproveOverride`.
+- Task: `autoPrReviewEnabled` (recommended distinct name; default true when absent), `autoReviewHarnessOverride`, `autoReviewMaxIterationsOverride`, and `autoReviewCanApproveOverride`.
 - Global runtime config: nullable `autoReviewHarnessId`, `autoReviewMaxIterations`, `autoReviewCanApprove`, and `autoReviewPromptTemplate`. Null or absent `autoReviewHarnessId` means the task-agent default, not Vibe.
 - Task override semantics: null/absent means inherit the global value. If neither global nor task override is set, resolve the effective harness from the task's selected agent harness. Approval defaults to false globally and per task unless explicitly overridden.
 - Iteration limit: positive integer, default 8, server-enforced maximum 64. Do not reuse B-6 `reviewPolicy.maxRepairRounds`.
-- Effective settings must resolve server-side at launch: explicit task override, otherwise explicit global override, otherwise the selected task agent harness. An unavailable or unsafe harness produces a visible blocker; never silently fall back to Vibe or another harness.
+- Effective settings must resolve server-side at launch when auto-review is enabled and the task is eligible: explicit task override, otherwise explicit global override, otherwise the selected task agent harness. An unavailable or unsafe harness produces a visible blocker; never silently fall back to Vibe or another harness.
 - Add a separate server-owned `RuntimeReviewHarnessCatalog` contract. Do not treat task-agent `agentId`, Cline provider, autonomous mode, or write/auto-approve capabilities as reviewer capabilities. The selected task agent's `agentId` may choose the default harness identity only; reviewer privileges remain read-only and audited.
-- A harness is available only when its binary is installed, its adapter is launch-supported, and its read-only/exact-checkout/bounded-output capabilities have been audited. The Vibe adapter is optional and arrives in AUTOREV-04; it is not a hard-coded default or usable unless selected and audited.
+- A harness is available only when its binary is installed, its adapter is launch-supported, and its read-only/exact-head diff/file-read/bounded-output capabilities have been audited. The Vibe adapter is optional and arrives in AUTOREV-04; it is not a hard-coded default or usable unless selected and audited.
 - Changing the task agent does not automatically rewrite saved auto-review harness settings. The user may explicitly select an override; no automatic synchronization is required.
 - Include the shipped `autoReviewPromptTemplate` and its default in runtime config. Its supported variables are `{{pr_url}}`, `{{repository}}`, `{{head_branch}}`, `{{base_branch}}`, `{{head_sha}}`, `{{base_sha}}`, and `{{ci_summary}}`. Unknown tokens remain untouched; missing required values block a run.
 
@@ -33,7 +33,7 @@ Define the durable run/receipt and verdict schemas in AUTOREV-03 through AUTOREV
 
 1. Inspect `src/core/api-contract.ts`, `src/core/task-board-mutations.ts`, `src/state/workspace-state.ts`, `src/config/runtime-config.ts`, `src/trpc/runtime-api.ts`, `src/trpc/pr-tracking-api.ts`, and `src/server/runtime-server.ts`.
 2. Add Zod schemas and TypeScript types for the new task/global settings, effective-settings resolution, and validation errors. Preserve legacy board/config parsing.
-3. Extend the dedicated PR settings mutation and `settingsRevision` CAS. Enabling requires an unambiguous selected Automation PR and an eligible task; disabling must always be accepted so future work can be stopped.
+3. Extend the dedicated PR settings mutation and `settingsRevision` CAS. Auto-review defaults on, but scheduling still requires an unambiguous selected Automation PR and an eligible task; disabling must always be accepted so future work can be stopped.
 4. Preserve server-owned fields during `saveWorkspaceState`; new cards must not accept client-forged automation settings.
 5. Extend global config load/save/update paths with normalization, validation, comparison, and atomic persistence. Unrelated saves must preserve existing auto-review values.
 6. Add the separate reviewer catalog contract and availability/capability types. Do not copy the task-agent launch privilege model.
@@ -48,17 +48,18 @@ Tests: relevant config, prompt, board-mutation, workspace-state, `test/runtime/p
 
 ## Acceptance tests
 
-1. Old cards/configurations load with auto-review and approval off; the iteration default is 8 and no harness is hard-coded.
-2. With no global or task harness override, the effective harness is the selected task agent harness when its reviewer adapter is available and audited.
-3. Explicit global/task overrides and reset-to-inherit validate and persist correctly; task-agent changes do not automatically rewrite saved settings.
-4. Iteration values outside 1–64 are rejected at the API and config layers.
-5. Task-agent autonomous/write flags cannot become reviewer-harness capabilities.
-6. Stale settings writes and whole-board saves cannot overwrite newer server-owned values.
-7. Unavailable harnesses produce a blocker rather than a silent fallback to Vibe or another harness.
-8. No GitHub request, worker launch, merge, or task completion occurs in this PR.
+1. Old cards/configurations load with auto-review on and approval off; the iteration default is 8 and no harness is hard-coded.
+2. Tasks without an eligible selected PR produce no review work; explicit disable cancels future work.
+3. With no global or task harness override, the effective harness is the selected task agent harness when its reviewer adapter is available and audited.
+4. Explicit global/task overrides and reset-to-inherit validate and persist correctly; task-agent changes do not automatically rewrite saved settings.
+5. Iteration values outside 1–64 are rejected at the API and config layers.
+6. Task-agent autonomous/write flags cannot become reviewer-harness capabilities.
+7. Stale settings writes and whole-board saves cannot overwrite newer server-owned values.
+8. Unavailable harnesses produce a blocker rather than a silent fallback to Vibe or another harness.
+9. No GitHub request, worker launch, merge, or task completion occurs in this PR.
 
 ## Deployment and rollback
 
-No runtime execution, credential change, environment variable, service restart, or data migration is required. Roll back by reverting the additive schemas/settings; existing boards remain usable. AUTOREV-02 exposes the global controls; later PRs implement execution and the task panel.
+No runtime execution, credential change, environment variable, service restart, or data migration is required. Default-on changes future behavior for existing eligible tasks when the implementation is deployed, so per-task disable must remain available. Roll back by reverting the additive schemas/settings; existing boards remain usable. AUTOREV-02 exposes the global controls; later PRs implement execution and the task panel.
 
 **PR description checklist:** settings/defaults, API changes, compatibility and migration notes, exact test commands/results, confirmation that no runtime action is enabled, and rollback.

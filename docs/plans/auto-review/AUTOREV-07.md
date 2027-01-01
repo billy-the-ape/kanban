@@ -10,12 +10,12 @@ Expose auto-review in the task PR settings/panel and task create-edit controls, 
 
 Add:
 
-- **Enable auto review**, default off for every task.
+- **Enable auto review**, default **on** for every task, including existing cards without the new field. Tasks without an eligible selected PR produce no review work. Explicit disable cancels future work.
 - Harness choice: **Task agent harness (default)** / **Inherit global default** or a concrete available override, persisted as `autoReviewHarnessOverride`. There is no hard-coded Mistral Vibe default.
 - Iteration choice: inherit or explicit override, persisted as `autoReviewMaxIterationsOverride`; validate 1–64 server-side.
-- **Reviewer can approve PR** tri-state: explicit true/false or **Inherit global default**, persisted as `autoReviewCanApproveOverride: boolean | null`.
+- **Reviewer can approve PR** tri-state: explicit true/false or **Inherit global default**, persisted as `autoReviewCanApproveOverride: boolean | null`. Approval remains default off.
 
-Require an unambiguous selected Automation PR and eligible task. Disable must remain possible even when other preconditions are invalid. Changing/unlinking the selected PR starts a new episode; disabling cancels future work and invalidates stale in-flight results where safe.
+Require an unambiguous selected Automation PR and eligible task before scheduling. Disable must remain possible even when other preconditions are invalid. Changing/unlinking the selected PR starts a new episode; disabling cancels future work and invalidates stale in-flight results where safe.
 
 Include the controls in task create/edit flows using the same server-owned field semantics. Do not inherit task-agent autonomous/write approval flags. Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly select an override.
 
@@ -45,10 +45,10 @@ Follow existing accessible UI patterns and keep mobile layouts usable.
 
 ## Acceptance tests
 
-1. Enable persists per task and defaults off; disabling cancels future work.
+1. Enable persists per task and defaults on; disabling cancels future work; tasks without an eligible selected PR produce no work.
 2. Global inheritance, explicit harness/iteration/approval overrides, and reset-to-inherit round-trip correctly.
 3. With no harness selected, the UI and server resolve the selected task agent harness rather than a hard-coded Vibe default.
-4. Unavailable harness and ambiguous/missing PR selection show blockers without fallback.
+4. Unavailable harness produces a blocker without fallback; missing/ambiguous PR selection produces a clear not-ready state and no work.
 5. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
 6. Cap notification is not duplicated after restart; manual review remains available.
 7. Existing comment, auto-merge, and merge-completion controls are unchanged.

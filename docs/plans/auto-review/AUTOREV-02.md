@@ -4,7 +4,7 @@
 
 ## Deliverable
 
-Expose the new global settings in **Settings > General** and add an **Auto review** variant to the existing **Git Prompts** editor. This is a settings UI only; it does not launch a reviewer or submit a GitHub review.
+Expose the new global settings in **Settings > General** and add an **Auto review** variant to the existing **Git Prompts** editor. This is a settings UI only; it does not launch a reviewer or submit a GitHub review. Distinguish auto-review’s default-on state from approval’s default-off state.
 
 ## General settings controls
 
@@ -44,12 +44,13 @@ Follow repository UI conventions: Tailwind classes, existing primitives, Radix w
 ## Acceptance tests
 
 1. General controls load saved values, show **Task agent harness (default)** when unselected, validate 1–64, and save only changed fields.
-2. No hard-coded Vibe default or unavailable-Vibe assumption appears in the UI.
-3. Approval defaults off and its helper text does not imply merge or task completion.
-4. Auto review appears in Git Prompts with edit, reset-to-default, save validation, unsaved tracking, and copyable variable help.
-5. Every documented variable is covered; unknown tokens remain unchanged and missing required values produce a visible validation/run blocker.
-6. Existing commit/PR/conflict prompt behavior is unchanged.
-7. No worker, GitHub write, or task-panel runtime behavior is introduced.
+2. Auto-review default-on is not conflated with approval default-off.
+3. No hard-coded Vibe default or unavailable-Vibe assumption appears in the UI.
+4. Approval defaults off and its helper text does not imply merge or task completion.
+5. Auto review appears in Git Prompts with edit, reset-to-default, save validation, unsaved tracking, and copyable variable help.
+6. Every documented variable is covered; unknown tokens remain unchanged and missing required values produce a visible validation/run blocker.
+7. Existing commit/PR/conflict prompt behavior is unchanged.
+8. No worker, GitHub write, or task-panel runtime behavior is introduced.
 
 ## Deployment and rollback
 

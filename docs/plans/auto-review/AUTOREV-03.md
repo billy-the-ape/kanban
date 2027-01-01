@@ -4,13 +4,14 @@
 
 ## Deliverable
 
-Extend the existing PR tracking coordinator/consumer registry to observe opted-in PRs, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry.
+Extend the existing PR tracking coordinator/consumer registry to observe PRs linked to tasks with auto-review enabled by default, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry.
 
 ## V1 eligibility and evidence
 
 - Support only github.com, open, non-draft PRs linked to a task, initially restricted to non-fork branches in the same repository.
-- Require an unambiguous selected Automation PR and task ownership. Disable, unlink, or ineligible task state stops future work.
+- Require an unambiguous selected Automation PR and task ownership. Auto-review defaults on, but tasks without an eligible selected PR produce no review work. Explicit disable, unlink, or ineligible task state stops future work.
 - Review the exact current head SHA. A head/base/selection/policy change invalidates old work and prevents stale submission.
+- Supply the exact-head diff and monitored CI evidence to the reviewer. Requested full files are returned by Kanban’s read-only GitHub adapter at the same head SHA; no repository checkout is created.
 - Wait for configured monitored checks to reach terminal states. Missing, pending, incomplete, or unreadable evidence blocks submission; an empty check list is never proof of success.
 - Failed CI does not itself block an advisory review. Supply only sanitized CI context. CI results never substitute for reviewer analysis or approval.
 - Reuse the existing CI policy/evidence primitives where appropriate, including `auto-merge-evidence.ts` and `github-gh-adapter.ts`, but do not require auto-merge opt-in or an approval for an advisory review. If the current code lacks an explicit monitored-check contract, add a small versioned, nonempty, fail-closed policy rather than inventing an empty-pass fallback.
@@ -43,7 +44,7 @@ On startup or timeout, reconcile durable state and GitHub before retrying. A cra
 
 1. Inspect `pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, and the existing auto-merge consumer/executor patterns.
 2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility.
-3. Add bounded exact-head/CI evidence collection through the existing adapter and coordinator read coalescing.
+3. Add bounded exact-head diff/CI evidence collection and Kanban-mediated file reads through the existing adapter and coordinator read coalescing.
 4. Add durable run identity, receipt store methods, reservation kind, in-flight fencing, restart reconciliation, and bounded worker handoff interfaces.
 5. Integrate shared iteration accounting with comment repair and conflict repair without changing B-6 `reviewPolicy.maxRepairRounds`.
 6. Add explicit resume/reset handling and persistent cap-notification state.
@@ -57,17 +58,18 @@ Tests: `test/runtime/pr-tracking/` coordinator, registry, record-store, reservat
 
 ## Acceptance tests
 
-1. Disabled tasks and fork/draft/unsupported PRs produce no review work.
-2. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context.
-3. A head change during observation or execution marks the old run stale and prevents submission.
-4. Duplicate task observations and restarts coalesce without duplicate workers or writes.
-5. Review and comment repair share the budget across head changes; the ninth launch is blocked.
-6. Cap notification survives restart without duplication; explicit reset is required.
-7. Kanban’s own automated review comments do not schedule repair.
-8. No real GitHub write or local reviewer execution occurs in this PR.
+1. Explicitly disabled tasks, tasks without an eligible selected PR, and fork/draft/unsupported PRs produce no review work.
+2. Eligible tasks with auto-review left at its default-on value schedule review work.
+3. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context.
+4. A head change during observation or execution marks the old run stale and prevents submission.
+5. Duplicate task observations and restarts coalesce without duplicate workers or writes.
+6. Review and comment repair share the budget across head changes; the ninth launch is blocked.
+7. Cap notification survives restart without duplication; explicit reset is required.
+8. Kanban’s own automated review comments do not schedule repair.
+9. No real GitHub write or local reviewer execution occurs in this PR.
 
 ## Deployment and rollback
 
-The new receipts are additive and optional for old records; no manual migration is needed. Auto-review remains off by default. Rolling back disables future scheduling; persisted receipts remain for diagnostics.
+The new receipts are additive and optional for old records; no manual migration is needed. Auto-review is on by default and can be disabled per task. Rolling back the implementation disables future scheduling; persisted receipts remain for diagnostics.
 
 **PR description checklist:** consumer/read-demand changes, durable receipt/reservation behavior, iteration semantics, tests and results, no-worker/no-write statement, migration and rollback.
