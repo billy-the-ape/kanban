@@ -179,7 +179,7 @@ Harness selection, approval permission, and iteration limits are Kanban runtime/
 
 ## Output contract and GitHub submission
 
-Each harness adapter normalizes its result into a strict Kanban JSON verdict containing review state/body, an explicit no-blocking-issues decision, review-coverage completeness, findings, changed-file inspections, related-file inspections, and optional inline anchors. Kanban validates:
+Each harness adapter normalizes its result to a strict Kanban JSON verdict containing review state/body, an explicit no-blocking-issues decision, review-coverage completeness, findings, changed-file inspections, related-file inspections, and optional inline anchors. Kanban validates:
 
 - repository-relative paths and safe path normalization;
 - inline comments only on added lines in the actual head diff;
