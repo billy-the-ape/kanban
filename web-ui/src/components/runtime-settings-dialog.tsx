@@ -16,8 +16,8 @@ import {
 	CircleDot,
 	ExternalLink,
 	FolderOpen,
-	GitCommit,
 	Globe,
+	MessageCircleCode,
 	Palette,
 	Plus,
 	Settings,
@@ -106,6 +106,7 @@ function normalizeTemplateForComparison(value: string): string {
 }
 
 const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: PromptTemplateVariant; label: string }> = [
+	{ value: "system", label: "System" },
 	{ value: "commit", label: "Commit" },
 	{ value: "pr", label: "Make PR" },
 	{ value: "conflict", label: "Resolve conflicts" },
@@ -113,7 +114,7 @@ const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: PromptTemplateVariant; label: s
 ];
 
 /** The template editor variant selector (PCR-2 adds conflict; AUTOREV-02 adds autoReview). */
-export type PromptTemplateVariant = TaskGitAction | "conflict" | "autoReview";
+export type PromptTemplateVariant = TaskGitAction | "conflict" | "autoReview" | "system";
 
 interface PromptVariableDoc {
 	token: string;
@@ -126,6 +127,7 @@ interface PromptVariableDoc {
  * optional ones drop their whole line - never a rendered `null`.
  */
 const PROMPT_VARIABLES_BY_VARIANT: Record<PromptTemplateVariant, PromptVariableDoc[]> = {
+	system: [],
 	commit: [
 		{ token: TASK_GIT_BASE_REF_PROMPT_VARIABLE.token, description: TASK_GIT_BASE_REF_PROMPT_VARIABLE.description },
 	],
@@ -172,7 +174,7 @@ const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = [
 	"pi",
 ];
 
-type SettingsNavId = "general" | "cline" | "git-prompts" | "notifications" | "appearance" | "project" | "preview";
+type SettingsNavId = "general" | "cline" | "prompts" | "notifications" | "appearance" | "project" | "preview";
 
 const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	id: SettingsNavId;
@@ -182,7 +184,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 }> = [
 	{ id: "general", label: "General", icon: <SlidersHorizontal size={16} /> },
 	{ id: "cline", label: "Cline", icon: <Bot size={16} />, clineOnly: true },
-	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
+	{ id: "prompts", label: "Prompts", icon: <MessageCircleCode size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
 	{ id: "project", label: "Project", icon: <FolderOpen size={16} /> },
@@ -499,37 +501,46 @@ export function RuntimeSettingsDialog({
 		normalizeTemplateForComparison(autoReviewPromptTemplate) ===
 		normalizeTemplateForComparison(autoReviewPromptTemplateDefault);
 	const selectedPromptValue =
-		selectedPromptVariant === "commit"
-			? commitPromptTemplate
-			: selectedPromptVariant === "pr"
-				? openPrPromptTemplate
-				: selectedPromptVariant === "conflict"
-					? conflictPromptTemplate
-					: autoReviewPromptTemplate;
+		selectedPromptVariant === "system"
+			? taskAgentSystemPrompt
+			: selectedPromptVariant === "commit"
+				? commitPromptTemplate
+				: selectedPromptVariant === "pr"
+					? openPrPromptTemplate
+					: selectedPromptVariant === "conflict"
+						? conflictPromptTemplate
+						: autoReviewPromptTemplate;
 	const selectedPromptDefaultValue =
-		selectedPromptVariant === "commit"
-			? commitPromptTemplateDefault
-			: selectedPromptVariant === "pr"
-				? openPrPromptTemplateDefault
-				: selectedPromptVariant === "conflict"
-					? conflictPromptTemplateDefault
-					: autoReviewPromptTemplateDefault;
+		selectedPromptVariant === "system"
+			? (config?.taskAgentSystemPrompt ?? "")
+			: selectedPromptVariant === "commit"
+				? commitPromptTemplateDefault
+				: selectedPromptVariant === "pr"
+					? openPrPromptTemplateDefault
+					: selectedPromptVariant === "conflict"
+						? conflictPromptTemplateDefault
+						: autoReviewPromptTemplateDefault;
 	const isSelectedPromptAtDefault =
-		selectedPromptVariant === "commit"
-			? isCommitPromptAtDefault
-			: selectedPromptVariant === "pr"
-				? isOpenPrPromptAtDefault
-				: selectedPromptVariant === "conflict"
-					? isConflictPromptAtDefault
-					: isAutoReviewPromptAtDefault;
+		selectedPromptVariant === "system"
+			? normalizeTemplateForComparison(taskAgentSystemPrompt) ===
+				normalizeTemplateForComparison(config?.taskAgentSystemPrompt ?? "")
+			: selectedPromptVariant === "commit"
+				? isCommitPromptAtDefault
+				: selectedPromptVariant === "pr"
+					? isOpenPrPromptAtDefault
+					: selectedPromptVariant === "conflict"
+						? isConflictPromptAtDefault
+						: isAutoReviewPromptAtDefault;
 	const selectedPromptPlaceholder =
-		selectedPromptVariant === "commit"
-			? "Commit prompt template"
-			: selectedPromptVariant === "pr"
-				? "PR prompt template"
-				: selectedPromptVariant === "conflict"
-					? "Conflict repair prompt template"
-					: "Auto review prompt template";
+		selectedPromptVariant === "system"
+			? "System prompt"
+			: selectedPromptVariant === "commit"
+				? "Commit prompt template"
+				: selectedPromptVariant === "pr"
+					? "PR prompt template"
+					: selectedPromptVariant === "conflict"
+						? "Conflict repair prompt template"
+						: "Auto review prompt template";
 	const bypassPermissionsCheckboxId = "runtime-settings-bypass-permissions";
 	const refreshNotificationPermission = useCallback(() => {
 		setNotificationPermission(getBrowserNotificationPermission());
@@ -859,6 +870,10 @@ export function RuntimeSettingsDialog({
 	};
 
 	const handleSelectedPromptChange = (value: string) => {
+		if (selectedPromptVariant === "system") {
+			setTaskAgentSystemPrompt(value);
+			return;
+		}
 		if (selectedPromptVariant === "commit") {
 			setCommitPromptTemplate(value);
 			return;
@@ -1105,28 +1120,6 @@ export function RuntimeSettingsDialog({
 					</div>
 
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
-						<label
-							htmlFor="task-agent-system-prompt"
-							className="block text-text-primary font-semibold text-[12px] mb-2"
-						>
-							Task Agent System Prompt
-						</label>
-						<textarea
-							id="task-agent-system-prompt"
-							value={taskAgentSystemPrompt}
-							onChange={(event) => setTaskAgentSystemPrompt(event.target.value)}
-							placeholder="Optional instructions appended to every task agent's system prompt"
-							disabled={controlsDisabled}
-							rows={4}
-							className="w-full rounded-md border border-border bg-surface-2 px-2 py-1.5 text-[13px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none"
-						/>
-						<p className="text-text-secondary text-[12px] mt-2 mb-0">
-							Appended to the system prompt of every task agent session (Cline, Claude, Codex, Droid, Kiro, and
-							Pi) when the session starts. Leave blank to append nothing.
-						</p>
-					</div>
-
-					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
 						<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary m-0 mb-1">
 							Reliable completion
 						</h6>
@@ -1284,19 +1277,19 @@ export function RuntimeSettingsDialog({
 						</>
 					) : null}
 
-					{/* ---- Git Prompts ---- */}
-					<div data-settings-section="git-prompts" />
+					{/* ---- Prompts ---- */}
+					<div data-settings-section="prompts" />
 					<div className="sticky top-0 -mx-5 px-5 pt-4 pb-2 bg-surface-1 z-10">
 						<h2 className="flex items-center gap-2 text-base font-semibold text-text-primary m-0">
-							<GitCommit size={16} className="text-text-secondary" />
-							Git Prompts
+							<MessageCircleCode size={16} className="text-text-secondary" />
+							Prompts
 						</h2>
 					</div>
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
 						<p className="text-text-secondary text-[13px] mt-0 mb-2">
-							Modify the prompts sent to the agent when using Commit or Make PR on tasks in Review, Resolve
-							conflicts on a pull request that no longer merges cleanly, or Auto review on an activated
-							auto-review episode.
+							Modify the system prompt appended to every task agent session, or the prompts sent to the agent
+							when using Commit or Make PR on tasks in Review, Resolve conflicts on a pull request that no longer
+							merges cleanly, or Auto review on an activated auto-review episode.
 						</p>
 						<div className="flex items-center justify-between gap-2 mb-2">
 							<NativeSelect
@@ -1328,28 +1321,30 @@ export function RuntimeSettingsDialog({
 							disabled={controlsDisabled}
 							className="w-full rounded-md border border-border bg-surface-2 p-3 text-[13px] text-text-primary font-mono placeholder:text-text-tertiary focus:border-border-focus focus:outline-none resize-none disabled:opacity-40"
 						/>
-						<div className="flex flex-col gap-1">
-							<p className="text-text-secondary text-[13px] mt-2 mb-0">
-								Use these variables (unknown {"{{tokens}}"} are left untouched):
-							</p>
-							{PROMPT_VARIABLES_BY_VARIANT[selectedPromptVariant].map((variable) => (
-								<p
-									key={variable.token}
-									className="flex flex-wrap items-center gap-1 text-text-secondary text-[13px] m-0"
-								>
-									<InlineUtilityButton
-										text={copiedVariableToken === variable.token ? "Copied!" : variable.token}
-										monospace
-										widthCh={Math.max(variable.token.length, "Copied!".length) + 2}
-										onClick={() => {
-											handleCopyVariableToken(variable.token);
-										}}
-										disabled={controlsDisabled}
-									/>
-									<span>— {variable.description}</span>
+						{selectedPromptVariant !== "system" ? (
+							<div className="flex flex-col gap-1">
+								<p className="text-text-secondary text-[13px] mt-2 mb-0">
+									Use these variables (unknown {"{{tokens}}"} are left untouched):
 								</p>
-							))}
-						</div>
+								{PROMPT_VARIABLES_BY_VARIANT[selectedPromptVariant].map((variable) => (
+									<p
+										key={variable.token}
+										className="flex flex-wrap items-center gap-1 text-text-secondary text-[13px] m-0"
+									>
+										<InlineUtilityButton
+											text={copiedVariableToken === variable.token ? "Copied!" : variable.token}
+											monospace
+											widthCh={Math.max(variable.token.length, "Copied!".length) + 2}
+											onClick={() => {
+												handleCopyVariableToken(variable.token);
+											}}
+											disabled={controlsDisabled}
+										/>
+										<span>— {variable.description}</span>
+									</p>
+								))}
+							</div>
+						) : null}
 					</div>
 
 					{/* ---- Notifications ---- */}
