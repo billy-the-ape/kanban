@@ -97,7 +97,8 @@ function makeObservation(
 			feedback: null,
 			feedbackCompleteness: null,
 		},
-		installedConsumers: { comments: false, mergeCompletion: true, autoMerge: false },
+		installedConsumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
+		consumers: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 		now: NOW,
 	};
 }
@@ -623,7 +624,7 @@ describe("pr-merge-completion coordinator delivery", () => {
 			taskId: TASK.taskId,
 			canonicalPrKey: PR_KEY,
 			column: "review",
-			consumers: { comments: false, mergeCompletion: true, autoMerge: false },
+			consumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
 		};
 		expect((await coordinator.addSubscription(descriptor)).status).toBe("active");
 
@@ -659,7 +660,7 @@ describe("pr-merge-completion coordinator delivery", () => {
 			taskId: TASK.taskId,
 			canonicalPrKey: PR_KEY,
 			column: "review",
-			consumers: { comments: false, mergeCompletion: true, autoMerge: false },
+			consumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
 		};
 		expect((await coordinator.addSubscription(descriptor)).status).toBe("active");
 
@@ -703,7 +704,7 @@ describe("pr-merge-completion coordinator delivery", () => {
 			taskId: TASK.taskId,
 			canonicalPrKey: PR_KEY,
 			column: "review",
-			consumers: { comments: false, mergeCompletion: true, autoMerge: false },
+			consumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
 		};
 		expect((await coordinator.addSubscription(descriptor)).status).toBe("active");
 

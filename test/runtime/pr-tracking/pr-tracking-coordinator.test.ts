@@ -232,7 +232,7 @@ function descriptor(overrides: Partial<PrTrackingSubscriptionDescriptor> = {}): 
 		taskId: "task-1",
 		canonicalPrKey: "github|github.com|cline/kanban|49",
 		column: "in_progress",
-		consumers: { comments: true, mergeCompletion: false, autoMerge: false },
+		consumers: { comments: true, mergeCompletion: false, autoMerge: false, autoReview: false },
 		...overrides,
 	};
 }
@@ -507,7 +507,7 @@ describe("pr-tracking-coordinator", () => {
 				await coordinator.addSubscription(
 					descriptor({
 						taskId: "task-off",
-						consumers: { comments: false, mergeCompletion: false, autoMerge: false },
+						consumers: { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false },
 					}),
 				)
 			).status,
@@ -525,7 +525,9 @@ describe("pr-tracking-coordinator", () => {
 		expect(
 			(
 				await coordinator.addSubscription(
-					descriptor({ consumers: { comments: false, mergeCompletion: true, autoMerge: false } }),
+					descriptor({
+						consumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
+					}),
 				)
 			).status,
 		).toBe("active");
@@ -553,7 +555,9 @@ describe("pr-tracking-coordinator", () => {
 		expect(
 			(
 				await restarted.addSubscription(
-					descriptor({ consumers: { comments: false, mergeCompletion: true, autoMerge: false } }),
+					descriptor({
+						consumers: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
+					}),
 				)
 			).status,
 		).toBe("active");

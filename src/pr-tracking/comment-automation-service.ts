@@ -199,6 +199,20 @@ export interface PrCommentAutomationServiceDependencies {
 		scope: PrCommentAutomationWorkspaceScope,
 		taskId: string,
 	) => Promise<RuntimeAgentId | null>;
+	/**
+	 * AUTOREV-03: shared activated-episode iteration budget gate. Called
+	 * immediately before an automatic comment-repair launch intent is
+	 * persisted; within an activated auto-review episode the repair consumes
+	 * the shared budget, and at the cap automatic repair stops for the
+	 * episode. Legacy comment-only episodes are unchanged, and
+	 * operator-initiated conflict repair never calls this gate.
+	 */
+	autoReviewIterationGate?: {
+		checkAndConsume: (
+			canonicalPrKey: string,
+			task: { workspaceId: string; taskId: string },
+		) => Promise<{ allowed: boolean }>;
+	};
 	getGitHubAccessScopeId: () => Promise<string>;
 	ghClient: GitHubPrClient;
 	refreshGit?: typeof refreshCommentWorktree;
@@ -1363,6 +1377,31 @@ export class PrCommentAutomationService {
 				},
 			},
 		}));
+		// AUTOREV-03: within an activated auto-review episode, automatic comment
+		// repair shares the review/repair iteration budget. The gate runs
+		// immediately before the launch intent is persisted; at the cap both
+		// automatic review and automatic comment repair stop for the episode.
+		if (this.deps.autoReviewIterationGate) {
+			let gateAllowed = false;
+			try {
+				const gate = await this.deps.autoReviewIterationGate.checkAndConsume(sub.key, {
+					workspaceId: owner.workspaceId,
+					taskId: owner.taskId,
+				});
+				gateAllowed = gate.allowed;
+			} catch (error) {
+				// Fail closed: a gate failure must never exceed the shared cap.
+				this.deps.warn?.(`Auto-review iteration gate failed: ${String(error)}`);
+			}
+			if (!gateAllowed) {
+				sub.dispatchRetryAt = nowMs + DISPATCH_RETRY_MS;
+				return {
+					status: "held",
+					reason:
+						"Auto-review iteration limit reached; automatic repair stopped for this episode. Resume/reset the automation to continue.",
+				};
+			}
+		}
 		// Persist the attempted-at timestamp immediately before invoking the
 		// send so a crash in flight is never ambiguous. The attempt joins the
 		// durable safety-cap history (unique per dispatchId) in the same write.

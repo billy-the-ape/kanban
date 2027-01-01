@@ -74,6 +74,7 @@ describe("pr-track1 consumer registry demand rule", () => {
 			comments: false,
 			mergeCompletion: false,
 			autoMerge: false,
+			autoReview: false,
 		});
 		expect(registry.requiredReadSources().size).toBe(0);
 
@@ -102,8 +103,8 @@ describe("pr-track1 consumer registry demand rule", () => {
 });
 
 describe("pr-track1 lifecycle gate", () => {
-	const installedBoth = { comments: true, mergeCompletion: true, autoMerge: true };
-	const installedNone = { comments: false, mergeCompletion: false, autoMerge: false };
+	const installedBoth = { comments: true, mergeCompletion: true, autoMerge: true, autoReview: false };
+	const installedNone = { comments: false, mergeCompletion: false, autoMerge: false, autoReview: false };
 
 	it("gates legacy completion only when an installed enabled consumer owns the workflow", () => {
 		const card = makeCard({ autoAddressComments: true, autoFinishOnMerge: true, pullRequests: [LINK] });
@@ -122,7 +123,7 @@ describe("pr-track1 lifecycle gate", () => {
 		expect(
 			evaluatePrLifecycleGate({
 				card: makeCard({ autoAddressComments: true, pullRequests: [LINK] }),
-				installed: { comments: false, mergeCompletion: true, autoMerge: false },
+				installed: { comments: false, mergeCompletion: true, autoMerge: false, autoReview: false },
 			}),
 		).toEqual({ legacyCompletionGated: false, mergeFinishesInReview: false });
 	});
@@ -138,7 +139,7 @@ describe("pr-track1 lifecycle gate", () => {
 });
 
 describe("pr-track1 task-derived subscription demand", () => {
-	const bothInstalled = { comments: true, mergeCompletion: true, autoMerge: true };
+	const bothInstalled = { comments: true, mergeCompletion: true, autoMerge: true, autoReview: false };
 
 	it("demands only for active cards with a resolvable PR and an installed enabled checkbox", () => {
 		const active = makeCard({ id: "t-active", autoAddressComments: true, pullRequests: [LINK] });
@@ -167,7 +168,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 			workspaceId: "ws-1",
 			taskId: "t-active",
 			canonicalPrKey: PR_KEY,
-			consumers: { comments: true, mergeCompletion: false, autoMerge: false },
+			consumers: { comments: true, mergeCompletion: false, autoMerge: false, autoReview: false },
 		});
 	});
 
@@ -175,10 +176,20 @@ describe("pr-track1 task-derived subscription demand", () => {
 		const card = makeCard({ id: "t-uninstalled", autoFinishOnMerge: true, pullRequests: [LINK] });
 		const boards = [makeBoard("ws-1", [{ columnId: "review", card }])];
 		expect(
-			computeTaskSubscriptionDemand(boards, { comments: false, mergeCompletion: false, autoMerge: false }),
+			computeTaskSubscriptionDemand(boards, {
+				comments: false,
+				mergeCompletion: false,
+				autoMerge: false,
+				autoReview: false,
+			}),
 		).toEqual([]);
 		expect(
-			computeTaskSubscriptionDemand(boards, { comments: true, mergeCompletion: false, autoMerge: false }),
+			computeTaskSubscriptionDemand(boards, {
+				comments: true,
+				mergeCompletion: false,
+				autoMerge: false,
+				autoReview: false,
+			}),
 		).toEqual([]);
 	});
 
@@ -210,7 +221,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 		expect(demands[0]).toMatchObject({
 			workspaceId: "ws-cline",
 			taskId: "t-cline",
-			consumers: { comments: true, mergeCompletion: false, autoMerge: false },
+			consumers: { comments: true, mergeCompletion: false, autoMerge: false, autoReview: false },
 		});
 
 		// An explicit per-card Cline counts even in a non-Cline workspace.
@@ -245,7 +256,9 @@ describe("pr-track1 task-derived subscription demand", () => {
 		const demands = computeTaskSubscriptionDemand(boards, bothInstalled, commentsAgents);
 		expect(demands).toHaveLength(2);
 		expect(demands.map((demand) => demand.taskId).sort()).toEqual(["t-pi", "t-unset-pi"]);
-		expect(demands[0]).toMatchObject({ consumers: { comments: true, mergeCompletion: false, autoMerge: false } });
+		expect(demands[0]).toMatchObject({
+			consumers: { comments: true, mergeCompletion: false, autoMerge: false, autoReview: false },
+		});
 	});
 
 	it("keeps the checkbox-alone rule when no agent info is available", () => {
@@ -267,7 +280,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 			taskId: string;
 			canonicalPrKey: string;
 			column: string;
-			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean };
+			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean; autoReview: boolean };
 		}> = [];
 		const controller: PrSubscriptionController = {
 			async addSubscription(descriptor) {
@@ -339,7 +352,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 			taskId: string;
 			canonicalPrKey: string;
 			column: string;
-			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean };
+			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean; autoReview: boolean };
 		}> = [];
 		const controller: PrSubscriptionController = {
 			async addSubscription(descriptor) {
@@ -401,7 +414,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 			taskId: string;
 			canonicalPrKey: string;
 			column: string;
-			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean };
+			consumers: { comments: boolean; mergeCompletion: boolean; autoMerge: boolean; autoReview: boolean };
 		}> = [];
 		const controller: PrSubscriptionController = {
 			async addSubscription(descriptor) {
@@ -428,7 +441,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 			async listBoards() {
 				return boards;
 			},
-			installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true }),
+			installedConsumers: () => ({ comments: true, mergeCompletion: true, autoMerge: true, autoReview: false }),
 		};
 
 		expect(await reconcileTaskSubscriptions(controller, source)).toEqual({
@@ -438,7 +451,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 		});
 		expect(current[0]).toMatchObject({
 			column: "in_progress",
-			consumers: { comments: true, mergeCompletion: false, autoMerge: false },
+			consumers: { comments: true, mergeCompletion: false, autoMerge: false, autoReview: false },
 		});
 
 		// Moved to Review with the merge checkbox enabled: remove + re-add.
@@ -457,7 +470,7 @@ describe("pr-track1 task-derived subscription demand", () => {
 		});
 		expect(current[0]).toMatchObject({
 			column: "review",
-			consumers: { comments: true, mergeCompletion: true, autoMerge: false },
+			consumers: { comments: true, mergeCompletion: true, autoMerge: false, autoReview: false },
 		});
 	});
 	it("demands the autoMerge consumer for an armed opt-in card and ignores un-armed opt-ins (AM-3)", () => {
@@ -477,12 +490,12 @@ describe("pr-track1 task-derived subscription demand", () => {
 
 		// An un-armed opt-in still yields no demand (the evaluator would
 		// fail closed with not_armed, and demand must not poll for it).
-		const uninstalled = { comments: false, mergeCompletion: false, autoMerge: true };
+		const uninstalled = { comments: false, mergeCompletion: false, autoMerge: true, autoReview: false };
 		expect(computeTaskSubscriptionDemand(boards, uninstalled)).toHaveLength(1);
 		const demand = computeTaskSubscriptionDemand(boards, uninstalled)[0];
 		expect(demand).toMatchObject({
 			taskId: "t-armed",
-			consumers: { comments: false, mergeCompletion: false, autoMerge: true },
+			consumers: { comments: false, mergeCompletion: false, autoMerge: true, autoReview: false },
 		});
 	});
 });

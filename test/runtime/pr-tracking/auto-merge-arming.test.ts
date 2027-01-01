@@ -50,8 +50,9 @@ it("arms the default-on preference with a sole linked PR and creates auto-merge 
 			comments: true,
 			mergeCompletion: true,
 			autoMerge: true,
+			autoReview: false,
 		}),
-	).toMatchObject([{ consumers: { autoMerge: true } }]);
+	).toMatchObject([{ consumers: { autoMerge: true, autoReview: false } }]);
 	expect(await prepareAutoMergeArming(ready, async () => policy)).toBeNull();
 });
 

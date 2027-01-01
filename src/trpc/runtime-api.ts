@@ -163,6 +163,12 @@ export interface CreateRuntimeApiDependencies {
 	getActiveRuntimeConfig?: () => RuntimeConfigState;
 	loadScopedRuntimeConfig: (scope: RuntimeTrpcWorkspaceScope) => Promise<RuntimeConfigState>;
 	setActiveRuntimeConfig: (config: RuntimeConfigState) => void;
+	/**
+	 * AUTOREV-03: invoked after a runtime config update so server-owned
+	 * rollout transitions (off/dry-run/active) can trigger backfill of
+	 * eligible heads and queued-work cancellation.
+	 */
+	onRuntimeConfigUpdated?: (previous: RuntimeConfigState | null, next: RuntimeConfigState) => void | Promise<void>;
 	getScopedTerminalManager: (scope: RuntimeTrpcWorkspaceScope) => Promise<TerminalSessionManager>;
 	/**
 	 * The per-model capacity queue every Pi coding turn joins: the initial prompt
@@ -1790,6 +1796,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					parsed.taskDispatchPolicy = { enabled };
 				}
 			}
+			const previousRuntimeConfig = deps.getActiveRuntimeConfig?.() ?? null;
 			let nextRuntimeConfig: RuntimeConfigState;
 			if (workspaceScope) {
 				nextRuntimeConfig = await updateRuntimeConfig(workspaceScope.workspacePath, parsed);
@@ -1809,6 +1816,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			if (!workspaceScope) {
 				deps.setActiveRuntimeConfig(nextRuntimeConfig);
 			}
+			await deps.onRuntimeConfigUpdated?.(previousRuntimeConfig, nextRuntimeConfig);
 			return buildConfigResponse(nextRuntimeConfig);
 		},
 		saveClineProviderSettings: async (_workspaceScope, input) => {
