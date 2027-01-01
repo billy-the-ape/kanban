@@ -10,7 +10,7 @@ Expose the new global settings in **Settings > General** and add an **Auto revie
 
 Add accessible controls for:
 
-- **Default auto-review harness:** populated from the server-owned reviewer catalog. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness.
+- **Default auto-review harness:** offer **Task agent harness (default)** plus concrete available harnesses from the server-owned reviewer catalog. There is no hard-coded Vibe default. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness.
 - **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared PR-automation episode budget, not B-6 `reviewPolicy.maxRepairRounds`.
 - **Reviewer can approve PR:** default off. Explain that approval also requires a complete current-head verdict and a known, distinct, authorized non-author identity. This checkbox does not enable `REQUEST_CHANGES`, merging, or task completion.
 
@@ -43,12 +43,13 @@ Follow repository UI conventions: Tailwind classes, existing primitives, Radix w
 
 ## Acceptance tests
 
-1. General controls load saved values, show defaults, validate 1–64, and save only changed fields.
-2. Approval defaults off and its helper text does not imply merge or task completion.
-3. Auto review appears in Git Prompts with edit, reset-to-default, save validation, unsaved tracking, and copyable variable help.
-4. Every documented variable is covered; unknown tokens remain unchanged and missing required values produce a visible validation/run blocker.
-5. Existing commit/PR/conflict prompt behavior is unchanged.
-6. No worker, GitHub write, or task-panel runtime behavior is introduced.
+1. General controls load saved values, show **Task agent harness (default)** when unselected, validate 1–64, and save only changed fields.
+2. No hard-coded Vibe default or unavailable-Vibe assumption appears in the UI.
+3. Approval defaults off and its helper text does not imply merge or task completion.
+4. Auto review appears in Git Prompts with edit, reset-to-default, save validation, unsaved tracking, and copyable variable help.
+5. Every documented variable is covered; unknown tokens remain unchanged and missing required values produce a visible validation/run blocker.
+6. Existing commit/PR/conflict prompt behavior is unchanged.
+7. No worker, GitHub write, or task-panel runtime behavior is introduced.
 
 ## Deployment and rollback
 

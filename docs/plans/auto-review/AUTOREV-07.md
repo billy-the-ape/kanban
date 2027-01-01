@@ -11,13 +11,13 @@ Expose auto-review in the task PR settings/panel and task create-edit controls, 
 Add:
 
 - **Enable auto review**, default off for every task.
-- Harness choice: **Inherit global default (currently Mistral Vibe)** or a concrete available override, persisted as `autoReviewHarnessOverride`.
+- Harness choice: **Task agent harness (default)** / **Inherit global default** or a concrete available override, persisted as `autoReviewHarnessOverride`. There is no hard-coded Mistral Vibe default.
 - Iteration choice: inherit or explicit override, persisted as `autoReviewMaxIterationsOverride`; validate 1–64 server-side.
 - **Reviewer can approve PR** tri-state: explicit true/false or **Inherit global default**, persisted as `autoReviewCanApproveOverride: boolean | null`.
 
 Require an unambiguous selected Automation PR and eligible task. Disable must remain possible even when other preconditions are invalid. Changing/unlinking the selected PR starts a new episode; disabling cancels future work and invalidates stale in-flight results where safe.
 
-Include the controls in task create/edit flows using the same server-owned field semantics. Do not inherit task-agent autonomous/write approval flags.
+Include the controls in task create/edit flows using the same server-owned field semantics. Do not inherit task-agent autonomous/write approval flags. Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly select an override.
 
 ## Status and blockers
 
@@ -47,11 +47,12 @@ Follow existing accessible UI patterns and keep mobile layouts usable.
 
 1. Enable persists per task and defaults off; disabling cancels future work.
 2. Global inheritance, explicit harness/iteration/approval overrides, and reset-to-inherit round-trip correctly.
-3. Unavailable harness and ambiguous/missing PR selection show blockers without fallback.
-4. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
-5. Cap notification is not duplicated after restart; manual review remains available.
-6. Existing comment, auto-merge, and merge-completion controls are unchanged.
-7. No new browser poller, raw secret, or large reviewer payload is introduced.
+3. With no harness selected, the UI and server resolve the selected task agent harness rather than a hard-coded Vibe default.
+4. Unavailable harness and ambiguous/missing PR selection show blockers without fallback.
+5. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
+6. Cap notification is not duplicated after restart; manual review remains available.
+7. Existing comment, auto-merge, and merge-completion controls are unchanged.
+8. No new browser poller, raw secret, or large reviewer payload is introduced.
 
 ## Deployment and rollback
 

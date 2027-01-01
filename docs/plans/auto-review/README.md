@@ -6,7 +6,7 @@ Source baseline: `main` at `6f8dfcef925dbd52d6a64fd07cdd83ca09b6072c`. Implement
 
 ## Goal
 
-Add an opt-in **Enable auto review** setting to a task's selected automation PR. When Kanban observes a new PR head and its monitored CI has settled, the Kanban runtime schedules a local review worker on `ai-monster`. The selected, supported reviewer harness—Mistral Vibe by default—runs non-interactively against the exact PR head, reads the diff and relevant full files, and returns structured findings through a Kanban-owned output contract.
+Add an opt-in **Enable auto review** setting to a task's selected automation PR. When Kanban observes a new PR head and its monitored CI has settled, the Kanban runtime schedules a local review worker on `ai-monster`. When no auto-review harness is explicitly selected, the default is the task's selected agent harness. The selected, supported reviewer harness runs non-interactively against the exact PR head, reads the diff and relevant full files, and returns structured findings through a Kanban-owned output contract.
 
 Kanban—not the reviewer—submits either a comment review or, when explicitly permitted, an approval through its existing non-interactive `gh` integration. The review body preserves Markdown and includes collapsible **Changed files inspected** and **Related files inspected** sections with links to files at the reviewed head.
 
@@ -18,7 +18,7 @@ No GitHub webhook, public review endpoint, GitHub App installation, or per-repos
 - Default every task to **off**. The selected PR and task ownership must be unambiguous.
 - Review the exact current head SHA. A newer head invalidates the old run and prevents stale submission.
 - CI results are context, not approval. Auto-review never runs tests, builds, lint, install scripts, or repository verification checks.
-- The selected reviewer is local and read-only: it cannot edit files, push, merge, approve, bypass permissions, or use GitHub write credentials. Only Kanban submits GitHub reviews. Mistral Vibe is the default adapter; no task agent's autonomous approval flags may be inherited by a reviewer.
+- The selected reviewer is local and read-only: it cannot edit files, push, merge, approve, bypass permissions, or use GitHub write credentials. Only Kanban submits GitHub reviews. There is no hard-coded Vibe default; when no auto-review harness is selected, use the task's selected agent harness if it has an audited read-only reviewer adapter. No task agent's autonomous approval flags may be inherited by a reviewer.
 - **Reviewer can approve PR** defaults to **off** globally and is inherited by tasks unless overridden. Approval requires a known, distinct non-author reviewer identity. The same-author identity must never be used for self-approval.
 - This approval setting does not enable `REQUEST_CHANGES`, merging, or task completion by itself.
 - Do not review arbitrary external/fork PRs in V1. A later opt-in would need an explicit untrusted-checkout design.
@@ -43,7 +43,7 @@ harness/asset revision, prompt revision, approval policy, and iteration count
 Disposable isolated checkout + trusted assets outside that checkout
         |
         v
-Selected read-only reviewer harness (Vibe default), direct llama-swap
+Selected read-only reviewer harness (task-agent default when unselected), direct llama-swap
         |
         v
 Normalized, schema-validated verdict (paths and added-line anchors)
@@ -67,20 +67,21 @@ The coordinator coalesces one in-flight review per PR/head and bounds runtime-wi
 
 ## Reviewer harness selection
 
-Harness selection is separate from task-agent selection. The current task agent catalog can launch agents with write or auto-approve capabilities; a reviewer must instead satisfy a stricter, explicit read-only capability contract.
+Harness selection is separate from task-agent privileges. The default harness identity may come from the selected task agent, but the reviewer adapter must instead satisfy a stricter, explicit read-only capability contract.
 
 - Add a server-owned `RuntimeReviewHarnessCatalog`. An entry is **available** only when its binary is installed, its adapter is launch-supported, and its capabilities have been audited for non-interactive read-only review, exact-checkout access, bounded execution, and normalized structured output.
-- Mistral Vibe is the initial default (`autoReviewHarnessId = "vibe"`). Other entries may appear only after an adapter and its safety capabilities are implemented; they are not automatically included merely because they appear in the task agent catalog.
+- There is no hard-coded Mistral Vibe default. When no auto-review harness is explicitly selected, use the task's selected agent harness (`agentId` or effective task agent), provided that harness has an available, audited read-only reviewer adapter. Vibe is only an optional adapter; it is not assumed to be installed. Other entries may appear only after an adapter and its safety capabilities are implemented; they are not automatically included merely because they appear in the task agent catalog.
 - A harness adapter defines its pinned executable/version, trusted assets, isolated home/configuration, approval policy, output normalization, and environment scrubbing. Kanban supplies no GitHub write credential to any harness.
-- The task agent's `agentId`, Cline provider, and autonomous-mode setting are not inherited as reviewer-harness configuration.
+- The task agent's `agentId` may be used only to choose the default harness identity. Its Cline provider, autonomous-mode setting, and write/auto-approve capabilities are not inherited as reviewer privileges.
 
 ### Global and task-level settings
 
 Mirror the task agent override pattern without sharing its privilege model:
 
-- **Settings > General:** choose the global **Default auto-review harness** from available harnesses and configure **Max review/repair iterations**. Persist `autoReviewHarnessId` and `autoReviewMaxIterations` in global runtime config.
-- **Task PR settings / task create-edit harness controls:** show **Inherit global default (currently Mistral Vibe)** or a concrete harness override, persisted as `autoReviewHarnessOverride`. A task may likewise set `autoReviewMaxIterationsOverride`; null means inherit.
-- The effective task selection is validated server-side at launch. An unavailable, uninstalled, unsupported, or unsafe harness produces a visible blocker; Kanban never silently falls back to a different harness.
+- **Settings > General:** choose the global **Default auto-review harness**, with **Task agent harness (default)** or a concrete available harness, and configure **Max review/repair iterations**. Persist `autoReviewHarnessId` as nullable; null or absent means the task-agent default.
+- **Task PR settings / task create-edit harness controls:** show **Task agent harness (default)** / **Inherit global default** or a concrete harness override, persisted as `autoReviewHarnessOverride`. A task may likewise set `autoReviewMaxIterationsOverride`; null means inherit. If neither global nor task override is set, the effective default is the selected task agent harness.
+- Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly select an override. No automatic synchronization is required.
+- The effective task selection is validated server-side at launch. An unavailable, uninstalled, unsupported, or unsafe harness produces a visible blocker; Kanban never silently falls back to a different harness or to Vibe.
 - Include the effective harness, adapter/asset revision, prompt revision, approval policy, and iteration count in the durable run identity so changing settings cannot be mistaken for an already-completed review of the same configuration.
 
 ## Reviewer can approve PR
@@ -159,17 +160,17 @@ Trusted reviewer skills provide the fixed orchestration and formatting behavior.
 ## Local worker and inference
 
 - Launch the selected harness directly with argument arrays and bounded output, never through a shell string.
-- Each adapter supplies an isolated home/configuration, strict read-only approval behavior, no persistent trust, and a scrubbed environment. The default Vibe adapter uses a fresh isolated `VIBE_HOME`, strict configuration, `outside_workdir = "deny"`, no auto-approve, and non-interactive JSON output.
+- Each adapter supplies an isolated home/configuration, strict read-only approval behavior, no persistent trust, and a scrubbed environment. For Vibe when selected, use a fresh isolated `VIBE_HOME`, strict configuration, `outside_workdir = "deny"`, no auto-approve, and non-interactive JSON output; other adapters use equivalent isolated read-only configuration.
 - Normalize each harness's native result into Kanban's common verdict contract; extract only a final completed verdict, never an intermediate tool-message fragment.
 - Call `llama-swap` directly with the configured local model endpoint. Do not route through `ai-gateway`.
 - Reusing the existing inference instance is permitted only after checking endpoint access and model capacity. Use a separate review worker and configuration rather than sharing Kanban's live agent session.
 - Pin each harness semantic version and reviewer assets by a full lowercase 40-character commit SHA where applicable. Trusted assets must come from a finalized, host-managed source—not an unmerged PR or the untrusted checkout.
 - Keep disposable checkouts and harness state under an operator-configured Kanban auto-review state root. Move trusted assets out before exposing the checkout to the reviewer.
 
-Suggested host environment for the default Vibe adapter and documentation (not added by this plan):
+Suggested host environment for the selected adapter(s), including the optional Vibe adapter (not added by this plan):
 
 - `GH_TOKEN` or `GITHUB_TOKEN`: GitHub API credential.
-- `KANBAN_AUTO_REVIEW_VIBE_BIN`: Vibe executable/path.
+- `KANBAN_AUTO_REVIEW_VIBE_BIN`: Vibe executable/path, used only when Vibe is selected.
 - `KANBAN_AUTO_REVIEW_ASSETS_REF`: pinned reviewer-asset commit.
 - `KANBAN_AUTO_REVIEW_STATE_ROOT`: disposable workspaces and isolated homes.
 - `KANBAN_AUTO_REVIEW_COMPLETIONS_URL` and `KANBAN_AUTO_REVIEW_MODEL`: local inference endpoint/model.
@@ -178,7 +179,7 @@ Harness selection, approval permission, and iteration limits are Kanban runtime/
 
 ## Output contract and GitHub submission
 
-Each harness adapter normalizes its result to a strict Kanban JSON verdict containing review state/body, an explicit no-blocking-issues decision, review-coverage completeness, findings, changed-file inspections, related-file inspections, and optional inline anchors. Kanban validates:
+Each harness adapter normalizes its result into a strict Kanban JSON verdict containing review state/body, an explicit no-blocking-issues decision, review-coverage completeness, findings, changed-file inspections, related-file inspections, and optional inline anchors. Kanban validates:
 
 - repository-relative paths and safe path normalization;
 - inline comments only on added lines in the actual head diff;
@@ -194,9 +195,9 @@ If schema validation, path validation, anchor validation, or coverage validation
 
 Each phase should be a separate, reviewable PR:
 
-1. **AR-1 — Contracts and settings:** task opt-in, reviewer-harness catalog, global default and task overrides, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, persistence, PR-panel controls, and Git Prompts UI. Auto-review and approval remain off by default; preserve old boards/configurations.
+1. **AR-1 — Contracts and settings:** task opt-in, reviewer-harness catalog, optional global/task harness overrides with the task-agent default, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, persistence, PR-panel controls, and Git Prompts UI. Auto-review and approval remain off by default; preserve old boards/configurations.
 2. **AR-2 — Observation and orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, shared iteration accounting, reservations, receipts, cap notifications, restart recovery, and bounded polling.
-3. **AR-3 — Isolated local reviewer:** audited harness adapters with Vibe as the initial default, pinned assets, direct `llama-swap`, disposable checkout, scrubbed environment, read-only execution, and full-file/paginated context support.
+3. **AR-3 — Isolated local reviewer:** audited harness adapters with the task-agent default when unselected, pinned assets, direct `llama-swap`, disposable checkout, scrubbed environment, read-only execution, and full-file/paginated context support. Vibe is an optional adapter, not a hard-coded default.
 4. **AR-4 — Validation and publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, and handoff to the existing auto-merge and merge-completion consumers.
 5. **AR-5 — Verification and operator documentation:** deterministic tests, iteration/race/restart/idempotency coverage, UI tests, real local smoke-test runbook, permissions, rollout, and rollback.
 
@@ -216,7 +217,9 @@ Do not implement all phases in one agent turn or create implementation PRs autom
 ## Required safety and test cases
 
 - Auto-review checkbox persists per task and defaults off; disabling cancels future work.
-- Global harness default, task inheritance, explicit override, reset-to-inherit, and unavailable-harness blockers are validated server-side.
+- Global/task harness inheritance, task-agent default resolution, explicit override, reset-to-inherit, and unavailable-harness blockers are validated server-side.
+- When no auto-review harness is selected, the effective harness is the selected task agent harness; there is no hard-coded Vibe fallback.
+- Changing the task agent does not automatically rewrite saved auto-review harness settings; the user may explicitly choose an override.
 - No task agent's autonomous/write approval flags can be inherited by a reviewer.
 - **Reviewer can approve PR** defaults off; global/task inheritance, explicit true/false overrides, and reset-to-inherit are validated server-side.
 - With approval off, a no-blocking-issues verdict still submits `COMMENT`, not `APPROVED`.
@@ -243,8 +246,8 @@ Use deterministic fake GitHub/harness runners and synthetic diffs in unit/integr
 
 ## Prerequisites and later decisions
 
-- Finalize and pin the trusted reviewer asset bundle before implementation. The `workflow-tools` Vibe reviewer design is a useful reference, but its unmerged PR head must not become a runtime dependency.
-- Audit every additional harness against the read-only reviewer capability contract before listing it as available. Vibe is the initial default, not an assertion that every task agent is safe for review automation.
-- Verify the actual pinned Vibe installation, strict-config compatibility, trusted skill loading outside the workdir, and direct `llama-swap` connectivity on `ai-monster` during the local smoke-test phase.
+- Finalize and pin trusted reviewer asset bundles for each supported harness before implementation. The `workflow-tools` Vibe reviewer design is a useful reference, but its unmerged PR head must not become a runtime dependency.
+- Audit every additional harness against the read-only reviewer capability contract before listing it as available. There is no hard-coded initial default; the selected task agent harness must have an audited reviewer adapter. Vibe is optional, not an assertion that it is installed or safe by default.
+- Verify the actual selected harness installation, strict-config compatibility, trusted skill loading outside the workdir, and direct `llama-swap` connectivity on `ai-monster` during the local smoke-test phase. Verify the pinned Vibe installation specifically when Vibe is selected.
 - Approval-enabled deployments need a distinct scoped reviewer identity in Kanban's service environment. Comment-only deployments can remain disabled for approval and use the existing credential.
 - Configure and deploy only through approved implementation/release PRs. This planning PR requires no service restart, credential changes, migrations, or hardware modifications.

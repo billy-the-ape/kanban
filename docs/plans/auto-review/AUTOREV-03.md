@@ -19,6 +19,8 @@ Extend the existing PR tracking coordinator/consumer registry to observe opted-i
 
 Key one durable run by repository, canonical PR, exact head SHA, effective harness, harness/adapter/asset revision, prompt revision, effective approval policy, and iteration count. Include base SHA and access scope where needed for safe reconciliation.
 
+Resolve the effective harness using AUTOREV-01: explicit override first, otherwise the selected task agent harness when unselected. Do not hard-code Vibe or silently fall back when that harness is unavailable. Include the effective harness in the run identity so a changed selection cannot reuse an old verdict.
+
 Persist small versioned receipts with states:
 
 `queued`, `running`, `submitted`, `stale`, `blocked`, `iteration_limit_reached`, and `needs_attention`.
