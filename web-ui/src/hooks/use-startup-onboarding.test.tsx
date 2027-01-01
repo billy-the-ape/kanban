@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { type UseStartupOnboardingResult, useStartupOnboarding } from "@/hooks/use-startup-onboarding";
 import { agentDefinitionTestDefaults } from "@/runtime/agent-definition-test-defaults";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type { RuntimeConfigResponse } from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 
@@ -67,6 +68,7 @@ function createRuntimeConfigResponse(selectedAgentId: RuntimeConfigResponse["sel
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 	};
 }
 

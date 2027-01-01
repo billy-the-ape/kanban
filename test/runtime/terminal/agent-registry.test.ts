@@ -33,6 +33,12 @@ function createRuntimeConfigState(overrides: Partial<RuntimeConfigState> = {}): 
 		conflictPromptTemplate: "conflict",
 		conflictPromptTemplateDefault: "conflict",
 		taskAgentSystemPrompt: "",
+		autoReviewHarnessId: null,
+		autoReviewMaxIterations: 8,
+		autoReviewCanApprove: false,
+		autoReviewPromptTemplate: "review",
+		autoReviewPromptTemplateDefault: "review",
+		autoReviewRolloutMode: "off",
 		...overrides,
 	};
 }

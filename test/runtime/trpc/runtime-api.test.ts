@@ -274,6 +274,12 @@ function createRuntimeConfigState(): RuntimeConfigState {
 		taskAgentSystemPrompt: "",
 		globalConfigPath: "/tmp/global-config.json",
 		projectConfigPath: "/tmp/project-config.json",
+		autoReviewHarnessId: null,
+		autoReviewMaxIterations: 8,
+		autoReviewCanApprove: false,
+		autoReviewPromptTemplate: "review",
+		autoReviewPromptTemplateDefault: "review",
+		autoReviewRolloutMode: "off",
 	};
 }
 

@@ -13,6 +13,7 @@ import type {
 	RuntimeEffectiveContextWindow,
 	RuntimeReliableCompletionStatus,
 } from "../core/api-contract";
+import { getRuntimeReviewHarnessCatalog } from "../core/review-harness-catalog";
 import { isBinaryAvailableOnPath } from "./command-discovery";
 
 export interface ResolvedAgentCommand {
@@ -195,5 +196,13 @@ export function buildRuntimeConfigResponse(
 		taskDispatchPolicy: runtimeConfig.taskDispatchPolicy ?? null,
 		reliableCompletion: deriveReliableCompletionStatus(runtimeConfig),
 		effectiveContextWindow: extra.effectiveContextWindow ?? null,
+		// AUTOREV-01: auto-review global settings and reviewer catalog.
+		autoReviewHarnessId: runtimeConfig.autoReviewHarnessId,
+		autoReviewMaxIterations: runtimeConfig.autoReviewMaxIterations,
+		autoReviewCanApprove: runtimeConfig.autoReviewCanApprove,
+		autoReviewPromptTemplate: runtimeConfig.autoReviewPromptTemplate,
+		autoReviewPromptTemplateDefault: runtimeConfig.autoReviewPromptTemplateDefault,
+		autoReviewRolloutMode: runtimeConfig.autoReviewRolloutMode,
+		reviewHarnessCatalog: getRuntimeReviewHarnessCatalog(),
 	};
 }

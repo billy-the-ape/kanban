@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { agentDefinitionTestDefaults } from "@/runtime/agent-definition-test-defaults";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type { RuntimeConfigResponse } from "@/runtime/types";
 import { type UseRuntimeProjectConfigResult, useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
 
@@ -87,6 +88,7 @@ function createRuntimeConfigResponse(
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 	};
 }
 

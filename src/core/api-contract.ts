@@ -105,6 +105,74 @@ export const runtimeTaskAutoReviewModeSchema = z.preprocess(
 );
 export type RuntimeTaskAutoReviewMode = z.infer<typeof runtimeTaskAutoReviewModeEnum>;
 
+// ── AUTOREV-01: PR auto-review settings contracts ──────────────────────────
+//
+// Server-owned data contracts for PR auto-review. This phase adds persistence
+// and API schemas only — no worker launch, no GitHub writes. The rollout
+// switch defaults to "off"; per-card auto-review defaults on but nothing
+// schedules or publishes while the mode is off or dry-run.
+
+/** Server-level rollout/kill switch for PR auto-review. Default: "off". */
+export const runtimeAutoReviewRolloutModeSchema = z.enum(["off", "dry-run", "active"]);
+export type RuntimeAutoReviewRolloutMode = z.infer<typeof runtimeAutoReviewRolloutModeSchema>;
+
+/** Default max review/repair iterations (shared budget within an activated episode). */
+export const AUTO_REVIEW_DEFAULT_MAX_ITERATIONS = 8;
+/** Server-enforced maximum for auto-review iteration limits. */
+export const AUTO_REVIEW_MAX_ITERATIONS_LIMIT = 64;
+
+/** Iteration limit schema: positive integer, 1–64. */
+export const runtimeAutoReviewMaxIterationsSchema = z.number().int().min(1).max(AUTO_REVIEW_MAX_ITERATIONS_LIMIT);
+export type RuntimeAutoReviewMaxIterations = z.infer<typeof runtimeAutoReviewMaxIterationsSchema>;
+
+/**
+ * Reviewer harness catalog entry. A harness is "available" only when its
+ * binary is installed, its adapter is launch-supported, and its read-only
+ * capabilities have been audited. Task-agent autonomous/write flags are
+ * NEVER reviewer capabilities.
+ */
+export const runtimeReviewHarnessCapabilitySchema = z.enum([
+	"read-only-diff",
+	"exact-head-file-read",
+	"bounded-output",
+	"structured-verdict",
+]);
+export type RuntimeReviewHarnessCapability = z.infer<typeof runtimeReviewHarnessCapabilitySchema>;
+
+export const runtimeReviewHarnessCatalogEntrySchema = z.object({
+	id: z.string().min(1),
+	label: z.string().min(1),
+	binary: z.string().min(1),
+	/** Whether the binary is installed and the adapter is launch-supported. */
+	available: z.boolean(),
+	/** Audited read-only reviewer capabilities. Empty when not audited. */
+	capabilities: z.array(runtimeReviewHarnessCapabilitySchema),
+	/** Human-readable blocker when unavailable (install, adapter, or audit). */
+	blocker: z.string().nullable(),
+});
+export type RuntimeReviewHarnessCatalogEntry = z.infer<typeof runtimeReviewHarnessCatalogEntrySchema>;
+
+export const runtimeReviewHarnessCatalogSchema = z.object({
+	harnesses: z.array(runtimeReviewHarnessCatalogEntrySchema),
+});
+export type RuntimeReviewHarnessCatalog = z.infer<typeof runtimeReviewHarnessCatalogSchema>;
+
+/**
+ * Effective auto-review settings resolved server-side at launch:
+ * explicit task override → explicit global override → selected task agent harness.
+ */
+export const runtimeAutoReviewEffectiveSettingsSchema = z.object({
+	enabled: z.boolean(),
+	harnessId: z.string().nullable(),
+	harnessAvailable: z.boolean(),
+	harnessBlocker: z.string().nullable(),
+	maxIterations: runtimeAutoReviewMaxIterationsSchema,
+	canApprove: z.boolean(),
+	promptTemplate: z.string(),
+	rolloutMode: runtimeAutoReviewRolloutModeSchema,
+});
+export type RuntimeAutoReviewEffectiveSettings = z.infer<typeof runtimeAutoReviewEffectiveSettingsSchema>;
+
 export const runtimeClineReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"]);
 export type RuntimeClineReasoningEffort = z.infer<typeof runtimeClineReasoningEffortSchema>;
 export const runtimeTaskClineSettingsSchema = z.object({
@@ -693,6 +761,31 @@ export const runtimeBoardCardSchema = z
 		 * disarms the setting.
 		 */
 		armedAutoMergePolicyRevision: z.number().int().nonnegative().optional(),
+		/**
+		 * AUTOREV-01: "Enable auto review" task preference. Missing defaults to
+		 * true (on); explicit false disables. Server-owned: restored over stale
+		 * whole-board saves. Distinct from legacy `autoReviewEnabled`/`autoReviewMode`.
+		 */
+		autoPrReviewEnabled: z.boolean().optional(),
+		/**
+		 * AUTOREV-01: task-level auto-review harness override. Null/absent means
+		 * inherit the global default; a concrete harness id selects it explicitly.
+		 * Server-owned. The UI contract: either only inherit + concrete harnesses
+		 * are exposed, or a distinct explicit task-agent sentinel is defined.
+		 */
+		autoReviewHarnessOverride: z.string().nullable().optional(),
+		/**
+		 * AUTOREV-01: task-level max review/repair iterations override.
+		 * Null/absent means inherit the global value. Positive integer 1–64.
+		 * Server-owned. Do NOT reuse B-6 reviewPolicy.maxRepairRounds.
+		 */
+		autoReviewMaxIterationsOverride: runtimeAutoReviewMaxIterationsSchema.nullable().optional(),
+		/**
+		 * AUTOREV-01: task-level "Reviewer can approve PR" override.
+		 * Null/absent means inherit the global value (default false).
+		 * Server-owned. Controls only APPROVE submission, never REQUEST_CHANGES/merge.
+		 */
+		autoReviewCanApproveOverride: z.boolean().nullable().optional(),
 		/**
 		 * MERGE-1: server-owned marker set when a task is manually reopened
 		 * from Done into In Review. While set, the SAME merged PR (the same
@@ -2435,6 +2528,19 @@ export const runtimeConfigResponseSchema = z.object({
 	/** B-10.6: derived reliable-completion pipeline status (no separate storage). */
 	reliableCompletion: runtimeReliableCompletionStatusSchema,
 	effectiveContextWindow: runtimeEffectiveContextWindowSchema.nullable(),
+	/** AUTOREV-01: global default auto-review harness; null/absent = task-agent default (not Vibe). */
+	autoReviewHarnessId: z.string().nullable(),
+	/** AUTOREV-01: global max review/repair iterations (default 8, max 64). */
+	autoReviewMaxIterations: runtimeAutoReviewMaxIterationsSchema,
+	/** AUTOREV-01: global "Reviewer can approve PR" (default false). */
+	autoReviewCanApprove: z.boolean(),
+	/** AUTOREV-01: auto-review prompt template and its shipped default. */
+	autoReviewPromptTemplate: z.string(),
+	autoReviewPromptTemplateDefault: z.string(),
+	/** AUTOREV-01: server-level rollout switch; default "off". */
+	autoReviewRolloutMode: runtimeAutoReviewRolloutModeSchema,
+	/** AUTOREV-01: server-owned reviewer harness catalog (read-only, audited capabilities). */
+	reviewHarnessCatalog: runtimeReviewHarnessCatalogSchema,
 });
 export type RuntimeConfigResponse = z.infer<typeof runtimeConfigResponseSchema>;
 
@@ -2465,6 +2571,16 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	 * the same save (explicit fields in this request win per-gate).
 	 */
 	reliableCompletion: z.boolean().optional(),
+	/** AUTOREV-01: global default auto-review harness; null = task-agent default, undefined = unchanged. */
+	autoReviewHarnessId: z.string().nullable().optional(),
+	/** AUTOREV-01: global max iterations (1–64); undefined = unchanged. */
+	autoReviewMaxIterations: runtimeAutoReviewMaxIterationsSchema.optional(),
+	/** AUTOREV-01: global "Reviewer can approve PR"; undefined = unchanged. */
+	autoReviewCanApprove: z.boolean().optional(),
+	/** AUTOREV-01: auto-review prompt template; undefined = unchanged. */
+	autoReviewPromptTemplate: z.string().optional(),
+	/** AUTOREV-01: server-level rollout mode transition (off/dry-run/active); undefined = unchanged. */
+	autoReviewRolloutMode: runtimeAutoReviewRolloutModeSchema.optional(),
 });
 export type RuntimeConfigSaveRequest = z.infer<typeof runtimeConfigSaveRequestSchema>;
 
@@ -4028,6 +4144,14 @@ export const runtimeTaskPrSettingsRequestSchema = z.object({
 	 * missing setup leaves the preference enabled but execution unarmed.
 	 */
 	autoMergeWhenApproved: z.boolean().optional(),
+	/** AUTOREV-01: undefined = keep current; explicit boolean overwrites. Default on. */
+	autoPrReviewEnabled: z.boolean().optional(),
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; string = set concrete harness. */
+	autoReviewHarnessOverride: z.string().nullable().optional(),
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; 1–64 = set override. */
+	autoReviewMaxIterationsOverride: runtimeAutoReviewMaxIterationsSchema.nullable().optional(),
+	/** AUTOREV-01: undefined = keep current; null = reset to inherit global; boolean = set override. */
+	autoReviewCanApproveOverride: z.boolean().nullable().optional(),
 	/**
 	 * Revision-checked: must equal the card's current `settingsRevision`
 	 * (absent reads as 0). A mismatch is a conflict, never a silent overwrite.
@@ -4042,6 +4166,14 @@ export const runtimeTaskPrSettingsResponseSchema = z.object({
 	autoAddressComments: z.boolean(),
 	autoFinishOnMerge: z.boolean(),
 	autoMergeWhenApproved: z.boolean(),
+	/** AUTOREV-01: effective auto-review enabled (default true when absent). */
+	autoPrReviewEnabled: z.boolean(),
+	/** AUTOREV-01: task harness override (null = inherit global). */
+	autoReviewHarnessOverride: z.string().nullable(),
+	/** AUTOREV-01: task iteration override (null = inherit global). */
+	autoReviewMaxIterationsOverride: runtimeAutoReviewMaxIterationsSchema.nullable(),
+	/** AUTOREV-01: task approve override (null = inherit global). */
+	autoReviewCanApproveOverride: z.boolean().nullable(),
 	/** The repository policy revision the opt-in is armed against (null = not armed). */
 	armedAutoMergePolicyRevision: z.number().nullable(),
 	selectedAutomationPrKey: z.string().nullable(),

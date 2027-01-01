@@ -268,6 +268,10 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 					autoAddressComments: input.autoAddressComments,
 					autoFinishOnMerge: input.autoFinishOnMerge,
 					autoMergeWhenApproved: input.autoMergeWhenApproved,
+					autoPrReviewEnabled: input.autoPrReviewEnabled,
+					autoReviewHarnessOverride: input.autoReviewHarnessOverride,
+					autoReviewMaxIterationsOverride: input.autoReviewMaxIterationsOverride,
+					autoReviewCanApproveOverride: input.autoReviewCanApproveOverride,
 					expectedSettingsRevision: input.expectedSettingsRevision,
 				},
 				Date.now(),
@@ -282,6 +286,10 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 				autoAddressComments: result.autoAddressComments,
 				autoFinishOnMerge: result.autoFinishOnMerge,
 				autoMergeWhenApproved: result.autoMergeWhenApproved,
+				autoPrReviewEnabled: result.autoPrReviewEnabled,
+				autoReviewHarnessOverride: result.autoReviewHarnessOverride,
+				autoReviewMaxIterationsOverride: result.autoReviewMaxIterationsOverride,
+				autoReviewCanApproveOverride: result.autoReviewCanApproveOverride,
 				armedAutoMergePolicyRevision: result.armedAutoMergePolicyRevision,
 				selectedAutomationPrKey: result.selectedAutomationPrKey,
 				settingsRevision: result.settingsRevision,
@@ -765,7 +773,12 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		const found = await loadScopedCard(scope, input.taskId);
 		const resolved = found ? resolveCardAutomationPrKey(found.card) : null;
 		if (!resolved?.key || resolved.key !== sub.canonicalPrKey) {
-			return { ok: false, coalesced: false, checkedAt: null, error: "No current Automation PR subscription for this task" };
+			return {
+				ok: false,
+				coalesced: false,
+				checkedAt: null,
+				error: "No current Automation PR subscription for this task",
+			};
 		}
 		const refreshed = await coordinator.refresh(sub.canonicalPrKey, sub.accessScopeId);
 		const after = coordinator.getTaskAuthorizedSnapshot(scope.workspaceId, input.taskId);

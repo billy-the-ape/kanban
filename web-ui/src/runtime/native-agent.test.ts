@@ -8,6 +8,7 @@ import {
 	selectLatestTaskChatMessageForTask,
 	selectTaskChatMessagesForTask,
 } from "@/runtime/native-agent";
+import { autoReviewTestDefaults } from "@/runtime/runtime-config-test-defaults";
 import type { RuntimeConfigResponse, RuntimeStateStreamTaskChatMessage } from "@/runtime/types";
 
 function createRuntimeConfigResponse(
@@ -75,6 +76,7 @@ function createRuntimeConfigResponse(
 			dispatchEnabled: false,
 			workerLimit: 1,
 		},
+		...autoReviewTestDefaults,
 	};
 	return {
 		...nextConfig,
