@@ -42,7 +42,7 @@ import { AutoMergePolicyStore } from "../pr-tracking/auto-merge-policy-store";
 import {
 	type AutoReviewGlobalSettings,
 	AutoReviewOrchestrator,
-	stubAutoReviewWorkerLauncher,
+	type AutoReviewWorkerLauncher,
 } from "../pr-tracking/auto-review-orchestration";
 import { createPrCommentAutomationService } from "../pr-tracking/comment-automation-service";
 import { createConflictRepairService } from "../pr-tracking/conflict-repair-dispatch";
@@ -72,6 +72,8 @@ import {
 	stopPreviewsForTask,
 } from "../preview/preview-registry";
 import { resolvePreviewSharePolicy } from "../preview/preview-share-policy";
+import { buildLlamaSwapConfig, readAutoReviewHostConfig } from "../review/host-config";
+import { LocalAutoReviewWorkerLauncher } from "../review/worker-launcher";
 import {
 	extractBearerToken,
 	extractSessionTokenFromCookie,
@@ -894,10 +896,29 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				},
 				warn: (message) => deps.warn(`[pr-tracking] ${message}`),
 			});
-			// AUTOREV-03: the auto-review orchestrator rides the SAME coordinator,
-			// record store, and consumer registry — no second poller or registry.
-			// The worker handoff is stubbed (AUTOREV-04 owns real adapters), so no
-			// local reviewer ever executes in this phase.
+			// AUTOREV-04: the local auto-review worker launcher. Reads host
+			// configuration from environment variables; produces a visible
+			// blocker when required config is missing (no silent fallback).
+			const autoReviewLauncher: AutoReviewWorkerLauncher = (() => {
+				const host = readAutoReviewHostConfig();
+				const inference = buildLlamaSwapConfig(host);
+				if (!inference || !host.assetsRef) {
+					// Host config incomplete: return a launcher that always
+					// produces a visible blocker.
+					return {
+						launch: async () => ({
+							launched: false,
+							error: "Auto-review host configuration incomplete. Set KANBAN_AUTO_REVIEW_COMPLETIONS_URL, KANBAN_AUTO_REVIEW_MODEL, and KANBAN_AUTO_REVIEW_ASSETS_REF.",
+						}),
+					};
+				}
+				return new LocalAutoReviewWorkerLauncher({
+					adapter: ghAdapter,
+					inference,
+					assetsRef: host.assetsRef,
+					stateRoot: host.stateRoot ?? undefined,
+				});
+			})();
 			const autoReviewOrchestrator = new AutoReviewOrchestrator({
 				store,
 				getCoordinator: () => (prTrackingState ? prTrackingState.coordinator : null),
@@ -933,7 +954,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					}
 					return null;
 				},
-				launcher: stubAutoReviewWorkerLauncher,
+				launcher: autoReviewLauncher,
 				notifyIterationLimit: (input) => {
 					deps.warn(
 						`[auto-review] Iteration limit reached for ${input.canonicalPrKey} (${input.workspaceId}/${input.taskId}): ${input.launchesUsed}/${input.cap} launches used. Automatic review and repair stopped until an explicit resume/reset.`,

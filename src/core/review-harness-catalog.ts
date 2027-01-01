@@ -33,8 +33,9 @@ import type {
  * because they appear in the task agent catalog.
  */
 const REVIEW_HARNESS_AUDITED_CAPABILITIES: Record<string, RuntimeReviewHarnessCapability[]> = {
-	// Pi adapter arrives in AUTOREV-04. Until then, no harness is audited.
-	// pi: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
+	// AUTOREV-04: Pi adapter is audited for read-only review.
+	pi: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
+	// Vibe adapter is optional and arrives separately; it is NOT a default.
 	// vibe: ["read-only-diff", "exact-head-file-read", "bounded-output", "structured-verdict"],
 };
 
