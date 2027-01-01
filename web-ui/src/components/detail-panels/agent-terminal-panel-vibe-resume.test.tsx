@@ -10,6 +10,7 @@ const ensurePersistentTerminalMock = vi.hoisted(() => vi.fn());
 const disposePersistentTerminalMock = vi.hoisted(() => vi.fn());
 const registerTerminalControllerMock = vi.hoisted(() => vi.fn());
 const startTaskSessionMock = vi.hoisted(() => vi.fn());
+const getStateMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/terminal/persistent-terminal-manager", () => ({
 	ensurePersistentTerminal: ensurePersistentTerminalMock,
@@ -22,6 +23,9 @@ vi.mock("@/terminal/terminal-controller-registry", () => ({
 
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
+		workspace: {
+			getState: { query: getStateMock },
+		},
 		runtime: {
 			startTaskSession: { mutate: startTaskSessionMock },
 		},
@@ -84,6 +88,17 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 		disposePersistentTerminalMock.mockClear();
 		registerTerminalControllerMock.mockClear();
 		startTaskSessionMock.mockReset();
+		getStateMock.mockReset();
+		getStateMock.mockResolvedValue({
+			board: {
+				columns: [
+					{
+						id: "review",
+						cards: [{ id: "task-1", baseRef: "main" }],
+					},
+				],
+			},
+		});
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
@@ -119,7 +134,6 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 		await renderPanel({
 			taskId: "task-1",
 			workspaceId: "workspace-1",
-			baseRef: "main",
 			summary,
 			onSummary,
 		});
@@ -128,7 +142,7 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 		expect(container.textContent).toContain("without replaying the original prompt");
 	});
 
-	it("resumes with an empty prompt and the recorded resume intent", async () => {
+	it("resolves the stored base ref and resumes with an empty prompt", async () => {
 		const summary = createVibeSummary();
 		const onSummary = vi.fn();
 		const resumedSummary = { ...summary, state: "awaiting_review" as const, pid: 4321 };
@@ -136,7 +150,6 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 		await renderPanel({
 			taskId: "task-1",
 			workspaceId: "workspace-1",
-			baseRef: "main",
 			summary,
 			onSummary,
 		});
@@ -146,8 +159,10 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 		});
 		await act(async () => {
 			await Promise.resolve();
+			await Promise.resolve();
 		});
 
+		expect(getStateMock).toHaveBeenCalledOnce();
 		expect(startTaskSessionMock).toHaveBeenCalledWith({
 			taskId: "task-1",
 			prompt: "",
@@ -187,6 +202,7 @@ describe("AgentTerminalPanel Vibe recovery", () => {
 			requireButton(container, "resume-vibe-session-button").click();
 		});
 		await act(async () => {
+			await Promise.resolve();
 			await Promise.resolve();
 		});
 
