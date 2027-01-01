@@ -11,7 +11,7 @@ Expose the new global settings in **Settings > General** and add an **Auto revie
 Add accessible controls for:
 
 - **Default auto-review harness:** offer **Task agent harness (default)** plus concrete available harnesses from the server-owned reviewer catalog. There is no hard-coded Vibe default. Clearly mark unavailable entries and explain that Kanban never silently substitutes another harness. **UI contract**: either expose only inherit + concrete harnesses, or define a distinct explicit task-agent sentinel and validate it (null currently means inherit global, which cannot explicitly select task agent when a concrete global override exists).
-- **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared PR-automation episode budget, not B-6 `reviewPolicy.maxRepairRounds`. The durable run dedupe key is a stable fingerprint, not the iteration count.
+- **Max review/repair iterations:** integer 1–64, default 8. Explain that this is a shared budget for an activated auto-review episode only, not B-6 `reviewPolicy.maxRepairRounds`, and that legacy comment-only episodes are unchanged. The durable run dedupe key is a stable fingerprint, not the iteration count.
 - **Reviewer can approve PR:** default off. Explain that approval also requires a complete current-head verdict and a known, distinct, authorized non-author identity. This checkbox does not enable `REQUEST_CHANGES`, merging, or task completion.
 
 Include these settings in unsaved-change tracking and save only fields the operator actually changed. Support reset-to-default behavior and surface server validation errors inline. Do not put credentials in the UI or browser storage.

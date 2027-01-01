@@ -27,7 +27,7 @@ Auto-review needs an **independent stable review claimant**, separate from the e
 
 Render the durable states `queued`, `running`, `submitted`, `stale`, `blocked`, `iteration_limit_reached`, and `needs_attention` without exposing raw reviewer output or secrets. Show:
 
-- current iteration count and cap;
+- current iteration count and cap for an activated auto-review episode only;
 - effective harness and clear unavailable-harness blocker;
 - current head/evidence timestamp where relevant;
 - actionable authentication, permission, rate-limit, CI, validation, and worker blockers;
@@ -55,7 +55,7 @@ Follow existing accessible UI patterns and keep mobile layouts usable.
 4. UI contract: either only inherit + concrete harnesses are exposed, or a distinct explicit task-agent sentinel is defined and validated.
 5. Unavailable harness produces a blocker without fallback; missing/ambiguous PR selection produces a clear not-ready state and no work.
 6. Every durable state renders with safe diagnostics; cap shows count/cap/effective harness and reset action.
-7. Cap notification is not duplicated after restart; manual review remains available. Raising the cap extends remaining budget without zeroing prior usage.
+7. Cap notification is not duplicated after restart; manual review remains available. Raising the cap extends remaining budget without zeroing prior usage. Legacy comment-only episodes do not show or enforce the new cap.
 8. Review ownership: same-PR cards with conflicting overrides are resolved deterministically; eligibility for active writer/paused/deleted/terminal tasks is defined.
 9. Existing comment, auto-merge, and merge-completion controls are unchanged.
 10. No new browser poller, raw secret, or large reviewer payload is introduced.

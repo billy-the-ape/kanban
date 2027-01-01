@@ -60,7 +60,7 @@ The coordinator coalesces one in-flight review per PR/head and bounds runtime-wi
 
 ### Trigger and CI behavior
 
-- PR creation/linkage or a head update arms the review when auto-review is enabled and the task is eligible.
+- PR creation/linkage or a head update arms the review only when rollout is `active`, auto-review is enabled, and the task is eligible; `dry-run` performs observation only.
 - Kanban waits until the checks it is configured to monitor have reached terminal states. Missing or incomplete check evidence blocks submission rather than being treated as success.
 - Failed CI does not itself prevent an advisory review; CI output is supplied only as sanitized context.
 - If the head changes during review, discard or reconcile the result and never submit it against the old head.
@@ -78,17 +78,11 @@ There already is a repository-scoped versioned `AutoMergePolicyStore` and exact-
 
 ### Rollout and capacity
 
-Default-on per-card can remain as intended, but gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped; otherwise later phases may schedule or publish on existing tasks before operators can control it. Phase ownership is explicit:
+Default-on per-card can remain as intended, but gate actual scheduling/publication behind a **server-level rollout/kill switch** until all prerequisites and task-panel/status/disable controls are shipped; otherwise later phases may schedule or publish on existing tasks before operators can control it. Phase ownership and modes are explicit:
 
-- **AUTOREV-01** owns the server-owned switch contract and persistence. Its default is **off/dry-run**, even though each eligible card's auto-review setting defaults on.
-- **AUTOREV-03** may only schedule work when the switch is active; **AUTOREV-05** may only publish when it is active.
-- **AUTOREV-08** owns the operator activation/backfill/stop procedure and its verification; activation is an explicit operator action, never an automatic side effect of deployment.
-
-Specify:
-
-- Dry-run/activation behavior.
-- Backfill behavior for existing heads.
-- Stopping queued/in-flight writes safely.
+- **AUTOREV-01** owns the server-owned rollout contract, persistence, and operator mutation/API for transitions among `off`, `dry-run`, and `active`. The default is `off`, even though each eligible card's auto-review setting defaults on.
+- `off` performs no auto-review scheduling, worker launch, publication, new budget accounting/stop, or merge gate. `dry-run` permits only read-only observation and evidence reconciliation for existing heads; it performs no reviewer launch, publication, repair dispatch, budget accounting/stop, or merge gate. `active` is the explicit operator action that enables scheduling, local review, publication, and the related gates.
+- **AUTOREV-03** owns backfill of eligible existing heads on activation and cancellation of queued work when leaving `active`. **AUTOREV-05** owns draining/aborting in-flight publication and remote read-back reconciliation. **AUTOREV-08** only verifies and documents these mechanics; it does not provide the activation or stop implementation.
 
 Integrate reviewer admission with **existing inference capacity/model-slot coordination** (or a dedicated configured slot); a runtime-wide review-worker limit alone won't prevent direct llama-swap calls competing with long-running coding sessions. Define effective reviewer model/provider configuration per adapter, separate from task-session state; capacity waits/retries/polls consume no iteration. Add bounded retry/backoff and observable operational status.
 
@@ -171,23 +165,24 @@ Approval alone does not complete a task or unlock successors. Auto-merge, auto-f
 When the server rollout switch is **active**, the task's per-card auto-review setting is **enabled**, and a review run is required or exists for the current head, auto-review participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
 
 - An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
-- With the switch **off/dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
+- With the switch **off or dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
 - Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
 - A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 - Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
 - Do not imply that this can prevent external/manual/native GitHub merges.
 - Avoid creating a second merge executor.
 
-Test: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair when the rollout is active and a current-head run is required or exists. Also test rollout off/dry-run, per-card disable, and no current-head run required: the gate is a no-op and existing AM-3/AM-4 behavior is unchanged.
+Test: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair when the rollout is active and a current-head run is required or exists. Also test rollout off or dry-run, per-card disable, and no current-head run required: the gate is a no-op and existing AM-3/AM-4 behavior is unchanged.
 
 ## Bounded review/repair iterations
 
 Configure a positive integer **Max review/repair iterations**, default **8**, with a server-enforced upper bound of 64. The global value may be overridden per task; unset task overrides inherit the global value.
 
-- The budget is shared by auto review and auto-handle-comments for one PR automation episode. One iteration is one actual review or repair worker launch—not a poll, CI check, or individual tool call.
+- The new shared budget applies only to an **activated auto-review episode**: rollout `active` and at least one actual auto-review worker launch has occurred for that PR episode. While rollout is `off` or `dry-run`, or before that first launch, existing comment-repair and B-6 behavior is unchanged; no new cap or repair stop is applied.
+- Within an activated episode, auto review and automatic comment repair share one budget. One iteration is one actual review or repair worker launch—not a poll, CI check, or individual tool call. Operator-initiated conflict repair does not consume this budget.
 - The counter persists across new head SHAs. A repair changes the head, but that new head must not reset the budget and permit an endless review/repair cycle.
-- The budget lasts until the operator explicitly resumes/resets the PR automation episode, selects a new PR, or raises the limit. Ordinary task edits, polling, or service restarts do not reset it.
-- When another iteration would exceed the cap, stop both automatic review and automatic repair for that episode. Set `iteration_limit_reached` / `needs_attention`; do not submit another automated review or dispatch another repair.
+- Within an activated episode, the budget lasts until the operator explicitly resumes/resets the PR automation episode, selects a new PR, or raises the limit. Ordinary task edits, polling, or service restarts do not reset it.
+- Within an activated episode, when another iteration would exceed the cap, stop both automatic review and automatic comment repair for that episode. Set `iteration_limit_reached` / `needs_attention`; do not submit another automated review or dispatch another automatic repair.
 - Notify the user once at the cap in the task PR panel/activity state and with the existing notification/toast mechanism. If browser notifications are enabled and permission is granted, also send one browser notification. Persist the notification marker so a restart does not repeat it.
 - Show the current count, cap, effective harness, and a clear **Resume/reset automation** action in the blocker. Manual review remains available; only automatic iterations are stopped.
 
@@ -204,7 +199,7 @@ The durable run dedupe key must be a **stable logical review fingerprint**: repo
 
 Reserve the slot and persist launch intent **atomically immediately before** actual review/repair dispatch. Distinguish queued work from a started attempt, and reconcile crash windows conservatively.
 
-Define whether conflict repair consumes this budget (the shared-budget section names comment repair; conflict repair must be explicitly included or excluded). Scope the cap to the auto-review-enabled episode so legacy comment-only tasks are not unexpectedly throttled. Raising the cap extends the remaining budget without zeroing prior usage.
+The cap is scoped to the activated auto-review episode defined above, so legacy comment-only tasks are not unexpectedly throttled. Operator-initiated conflict repair is explicitly **excluded** from this automatic budget and remains under its existing path. Raising the cap extends the remaining budget without zeroing prior usage.
 
 ### Review → repair loop provenance
 
@@ -313,14 +308,14 @@ If schema validation, path validation, anchor validation, or coverage validation
 
 The eight AUTOREV documents are the **authoritative dependency graph**. Each phase is a separate, reviewable PR:
 
-1. **AUTOREV-01 — Contracts and settings:** task setting with auto-review default on, reviewer-harness catalog, optional global/task harness overrides with the task-agent default, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, and persistence. Approval remains off by default; existing cards without the new field are treated as auto-review on.
+1. **AUTOREV-01 — Contracts and settings:** task setting with auto-review default on, reviewer-harness catalog, optional global/task harness overrides with the task-agent default, iteration-budget contracts, **Reviewer can approve PR** global/task settings, prompt template/default, API schemas, persistence, and the server-side rollout-mode mutation. Approval remains off by default; existing cards without the new field are treated as auto-review on.
 2. **AUTOREV-02 — Global settings and Git Prompts UI:** expose global defaults in Settings > General and add an Auto review variant to the Git Prompts editor.
-3. **AUTOREV-03 — Exact-head observation and durable orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, shared iteration accounting, reservations, receipts, cap notifications, restart recovery, and bounded polling.
+3. **AUTOREV-03 — Exact-head observation and durable orchestration:** extend the existing PR tracking coordinator/consumer registry with exact head/base and CI evidence, durable run keys, activated-episode iteration accounting, reservations, receipts, cap notifications, restart recovery, bounded polling, backfill of existing heads, and queued-work cancellation.
 4. **AUTOREV-04 — API-mediated local reviewer and harness adapters:** audited harness adapters with the task-agent default when unselected, pinned assets, direct `llama-swap`, exact-head diff and API-mediated file reads, no checkout, scrubbed environment, enforceable isolation, and read-only execution. Vibe is an optional adapter, not a hard-coded default.
-5. **AUTOREV-05 — Verdict validation and Kanban-only publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, and publication journaling. Handoff to auto-merge and merge-completion, including fail-closed merge gating, is AUTOREV-06.
+5. **AUTOREV-05 — Verdict validation and Kanban-only publication:** strict verdict/schema/anchor/coverage validation, Markdown rendering, collapsible inspected-files sections, policy-driven `COMMENT`/`APPROVED` submission, read-back, publication journaling, and draining/aborting in-flight publication when rollout leaves `active`. Handoff to auto-merge and merge-completion, including fail-closed merge gating, is AUTOREV-06.
 6. **AUTOREV-06 — Approval, CI, auto-merge, and merge-completion handoff:** connect a validated current-head auto-review approval to the existing deterministic auto-merge and merge-completion consumers with fail-closed merge gating.
 7. **AUTOREV-07 — Task PR panel controls and operator status:** expose auto-review in the task PR settings/panel and task create-edit controls, with server-owned state and understandable blockers.
-8. **AUTOREV-08 — Cross-cutting verification, operator runbook, and rollout:** complete deterministic verification for the whole chain and add an operator runbook covering prerequisites, permissions, smoke testing, rollout, and rollback.
+8. **AUTOREV-08 — Cross-cutting verification, operator runbook, and rollout:** complete deterministic verification for the whole chain and add an operator runbook covering prerequisites, permissions, smoke testing, rollout, and rollback. It verifies and documents the rollout mechanics implemented by AUTOREV-01/03/05; it does not implement them.
 
 Do not implement all phases in one agent turn or create implementation PRs automatically from this planning PR.
 
@@ -353,7 +348,7 @@ The task UI offers **Task agent harness (default)** and **Inherit global default
 - Blocking findings, incomplete coverage, failed validation, worker failure, or head changes never produce an approval.
 - This setting does not submit `REQUEST_CHANGES`, merge, complete a task, or unlock successors by itself.
 - The default iteration budget is 8; global and task overrides validate correctly and old configurations inherit the default.
-- Auto review and auto-handle-comments share one budget across head changes. The ninth required worker launch is blocked with a persistent `iteration_limit_reached` state.
+- Within an activated auto-review episode, auto review and automatic comment repair share one budget across head changes. The ninth required worker launch is blocked with a persistent `iteration_limit_reached` state; legacy comment-only episodes are unchanged.
 - The cap emits one user notification, survives restart without duplication, and requires explicit operator resume/reset; new heads and polls do not reset it.
 - Kanban's own automated review comments do not schedule another repair.
 - Prompt render/reset/save behavior covers every documented variable and missing values.
@@ -372,14 +367,14 @@ The task UI offers **Task agent harness (default)** and **Inherit global default
 
 - Complete review-with-findings → repair/push → new-head review → approval loop; clean comment-only verdict with no repair; same-login comment-only publication; duplicate/restart delivery.
 - No-progress behavior: a completed repair without a new head must not trigger endless re-review/repair on that head.
-- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome only when the rollout is active and a current-head run is required or exists; rollout off/dry-run is a no-op with existing AM-3/AM-4 behavior unchanged.
+- Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome only when the rollout is active and a current-head run is required or exists; rollout off or dry-run is a no-op with existing AM-3/AM-4 behavior unchanged.
 - Review ownership: competing claims, concurrent review/repair launches, same-head polling after submission, restart, failed launch, and disable/re-enable.
 - Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
 - Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.
 - Isolation: malicious repository instructions, attempts to access unrelated paths/env/credentials, broker authorization/cancellation, process-tree cleanup.
 - Separate reviewer credentials: simultaneous calls with different identities, missing/expired/rotated token, same-author, permission denial.
 - CI policy: missing policy surfaces clear configuration state; terminal-failed/skipped/missing/stale attempts distinguished; policy attempt identity in invalidation.
-- Rollout: server-level kill switch gates scheduling/publication; dry-run/activation, backfill for existing heads, safe stop of queued/in-flight writes.
+- Rollout: AUTOREV-01 implements the operator mode mutation/persistence; AUTOREV-03 backfills existing heads and cancels queued work; AUTOREV-05 drains in-flight publication. Dry-run is observation-only; AUTOREV-08 verifies and documents these mechanics.
 - Capacity: reviewer admission integrates with existing inference capacity/model-slot coordination; capacity waits consume no iteration.
 - End-to-end regression: blocking review → actual repair → changed head/settled CI → approved review → existing auto-merge/auto-finish, including independent opt-ins and all negative gates.
 

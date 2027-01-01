@@ -28,7 +28,7 @@ Preserve Markdown rather than flattening it into prose. Add collapsible **Change
 
 Only Kanban submits through `gh api` using the service environment:
 
-- Publication requires AUTOREV-01's server rollout switch to be active; off/dry-run blocks the write, and AUTOREV-08 owns explicit operator activation.
+- Publication requires AUTOREV-01's server rollout mode to be `active`; `off` and `dry-run` block the write. AUTOREV-01 implements the operator mode mutation, and AUTOREV-05 owns draining/aborting in-flight publication and remote read-back reconciliation when the mode leaves `active`.
 - With effective `autoReviewCanApprove` off, always submit `COMMENT`, even when there are no blocking issues.
 - With approval on, submit `APPROVED` only when all conditions hold:
   1. the normalized verdict explicitly says there are no blocking issues;
@@ -41,12 +41,13 @@ Only Kanban submits through `gh api` using the service environment:
 
 ## Write protocol and identity
 
-1. Accept a validated candidate and acquire the server-owned reservation; re-read live task/PR/head/policy and the rollout switch immediately before writing.
+1. Accept a validated candidate and acquire the server-owned reservation; re-read live task/PR/head/policy and the rollout mode immediately before writing.
 2. Persist a small attempt journal **before** the GitHub write. Journal a **stable unique publication ID/marker** (Kanban-generated and included in the review body), candidate digest, repo/PR/head/base, actor and event. Use a bounded noninteractive request and never log tokens or raw secrets.
 3. Submit `COMMENT` or `APPROVED` with the exact expected head and explicit `commit_id`. After success, error, or timeout, read GitHub back before deciding state or retrying.
 4. Persist the outcome before releasing the reservation. After an ambiguous timeout, reconcile fully paginated remote reviews by marker + expected actor/head/state; if absence cannot be established, stop for operator attention. Never blindly submit twice.
 5. Distinguish API request `APPROVE` from read-back state `APPROVED` throughout. A head/base/policy change between final read and POST cannot be atomically prevented by local fencing alone—verify afterward, record stale/ambiguous outcomes, and **never allow such a receipt to authorize local auto-merge**.
 6. Record the published review identity through the existing publication-attribution mechanisms so Kanban’s own automated comments are excluded from repair feedback. **AUTOREV-05 owns** publication attribution, self-comment exclusion, exactly-once routing, and no-progress behavior; AUTOREV-03 only provides a stubbed routing interface. Separate provenance for implementation-agent responses vs auto-review publication: route actionable reviewer findings from a validated current-head receipt into the existing auto-handle-comments path exactly once; keep clean/advisory summaries, approvals, implementation-agent replies, and stale findings out of automatic repair. A completed repair without a new head must not trigger endless re-review/repair.
+7. When the rollout mode leaves `active`, drain or abort in-flight publication and reconcile remote state by publication marker before any retry; AUTOREV-03 separately cancels queued review work. Never blindly submit twice.
 
 ## Separate reviewer credentials
 
@@ -80,7 +81,7 @@ Tests: synthetic diffs and malicious paths/anchors, Markdown and exact-head link
 7. Missing credentials, insufficient permission, rate limits, and worker failures produce redacted actionable blockers.
 8. Separate reviewer credentials: simultaneous calls with different identities, missing/expired/rotated token, same-author, and permission denial are tested.
 9. Publication recovery: journal marker + expected actor/head/state reconciliation after timeout/restart; ambiguous absence stops for operator attention.
-10. Rollout gate: off/dry-run blocks publication; explicit activation, backfill, and safe stopping of queued/in-flight writes follow the AUTOREV-01 contract.
+10. Rollout gate: `off` and `dry-run` block publication; AUTOREV-01 implements operator mode transitions, AUTOREV-03 backfills/cancels queued work, and AUTOREV-05 drains/aborts in-flight publication with remote reconciliation.
 11. Review → repair provenance: actionable reviewer findings route to auto-handle-comments exactly once; clean/advisory summaries and stale findings do not; no-progress behavior prevents endless re-review/repair.
 
 ## Deployment and rollback

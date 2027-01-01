@@ -21,7 +21,7 @@ Approval alone never merges or completes a task. Missing/failed CI, approval wit
 When the server rollout switch is **active**, the task's per-card auto-review setting is **enabled**, and a review run is required or exists for the current head, auto-review participates as a **local, fail-closed prerequisite** to Kanban auto-merge:
 
 - An unresolved current review, blocking findings, or pending auto-review work **prevent merge** until a fresh valid outcome or an explicit operator override/disable.
-- With the switch **off/dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
+- With the switch **off or dry-run**, the per-card setting disabled, or no current-head run required, this gate is a **no-op**; existing AM-3/AM-4 behavior is unchanged.
 - Include known auto-review approvals in eligibility **only if** their durable receipt is valid for the current base/head/policy and not stale.
 - A new approval alone must not bypass other reviewers' `CHANGES_REQUESTED` or existing GitHub rules.
 - Preserve normal human-review/auto-merge behavior when auto-review is **disabled**.
@@ -53,7 +53,7 @@ Required scenarios:
 - Auto-finish off merges without moving the task Done.
 - Duplicate observations/restart produce no duplicate merge or completion.
 - Merge gating: prior approval + new blocking comment, base-only change, policy toggle, and active/capped repair prevent merge until fresh valid outcome when the rollout is active and a current-head run is required or exists.
-- Rollout off/dry-run, per-card auto-review disabled, or no current-head run required: the auto-review merge gate is a no-op and existing AM-3/AM-4 behavior is unchanged, even though per-card auto-review defaults on.
+- Rollout off or dry-run, per-card auto-review disabled, or no current-head run required: the auto-review merge gate is a no-op and existing AM-3/AM-4 behavior is unchanged, even though per-card auto-review defaults on.
 - Missing CI policy surfaces a clear configuration state; terminal-failed/skipped/missing/stale attempts are distinguished.
 
 ## Deployment and rollback

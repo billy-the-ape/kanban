@@ -4,7 +4,7 @@
 
 ## Deliverable
 
-Extend the existing PR tracking coordinator/consumer registry to observe PRs linked to tasks with auto-review enabled by default, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry. All scheduling is gated by AUTOREV-01's server rollout switch, which defaults to off/dry-run.
+Extend the existing PR tracking coordinator/consumer registry to observe PRs linked to tasks with auto-review enabled by default, gather exact head/base and monitored CI evidence, reserve work, persist durable run receipts, share the activated-episode review/repair iteration budget, and recover safely after restarts or timeouts. Do not add a second free-running poller or another PR registry. All scheduling is gated by AUTOREV-01's server rollout switch, which defaults to `off`; `dry-run` is observation-only.
 
 ## V1 eligibility and evidence
 
@@ -22,7 +22,9 @@ Specify whether auto-review inherits required checks without needing auto-merge 
 
 ### Rollout gate
 
-AUTOREV-01 owns the server-owned rollout/kill-switch contract and its off/dry-run default. AUTOREV-03 must not schedule actual review work unless an operator activates that switch. Define dry-run, backfill for existing heads, and safe stopping of queued work. AUTOREV-05 applies the same gate before publication, and AUTOREV-08 owns the explicit operator activation/backfill/stop procedure and verification.
+AUTOREV-01 owns the rollout-mode contract and the server-side operator mutation/persistence. `off` performs no auto-review work. `dry-run` permits only read-only observation and evidence reconciliation for existing heads; it performs no reviewer launch, publication, repair dispatch, budget accounting/stop, or merge gate. `active` explicitly enables scheduling.
+
+AUTOREV-03 owns backfill of eligible existing heads on activation and cancellation of queued work when leaving `active`. AUTOREV-05 owns draining/aborting in-flight publication and remote read-back reconciliation. AUTOREV-08 only verifies and documents these mechanics; it does not implement them.
 
 ## Durable run identity and receipts
 
@@ -51,13 +53,13 @@ Auto-review needs an **independent stable review claimant**, separate from the e
 
 ## Shared iteration budget
 
-- One iteration is one actual review or repair worker launch, not a poll, CI check, or tool call.
-- Auto review and auto-handle-comments share one budget for one PR automation episode.
+- The new shared budget applies only to an **activated auto-review episode**: rollout `active` and at least one actual auto-review worker launch has occurred for that PR episode. While rollout is `off` or `dry-run`, or before that first launch, existing comment-repair and B-6 behavior is unchanged; no new cap or repair stop is applied.
+- Within an activated episode, auto review and automatic comment repair share one budget across head changes. One iteration is one actual review or repair worker launch, not a poll, CI check, or tool call. **Operator-initiated conflict repair is excluded** from this budget and remains under its existing path.
 - The counter persists across new head SHAs and service restarts. A repair that changes the head must not reset it.
-- Default 8, maximum 64. The ninth required launch sets `iteration_limit_reached` / `needs_attention` and stops both automatic review and automatic repair for that episode.
+- Default 8, maximum 64. Within an activated episode, the ninth required launch sets `iteration_limit_reached` / `needs_attention` and stops both automatic review and automatic comment repair for that episode.
 - Reset only through explicit operator resume/reset, selecting a new PR, or raising the limit. Ordinary edits, polling, and restarts do not reset it.
 - Persist a notification marker so the cap produces one task-panel/activity notification and, when enabled and permitted, one browser notification—not duplicates after restart.
-- Define whether conflict repair consumes this budget; scope the cap to the auto-review-enabled episode so legacy comment-only tasks are not unexpectedly throttled. Raising the cap extends the remaining budget without zeroing prior usage.
+- Raising the cap extends the remaining budget without zeroing prior usage.
 
 ### Routing interface boundary
 
@@ -75,12 +77,13 @@ A moving PR diff endpoint is not immutable just because the metadata reports a h
 ## Implementation steps
 
 1. Inspect `pr-consumer-registry.ts`, `pr-task-subscriptions.ts`, `pr-tracking-coordinator.ts`, `pr-record-store.ts`, `pr-reservations.ts`, `pr-publication-attribution.ts`, and the existing auto-merge consumer/executor patterns.
-2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility, gated by the rollout switch.
+2. Add an `autoReview` consumer kind and demand calculation based on the AUTOREV-01 settings and V1 eligibility, gated by the rollout mode.
 3. Add bounded exact-head diff/CI evidence collection and Kanban-mediated file reads through the existing adapter and coordinator read coalescing, following the exact-head evidence protocol above.
 4. Add durable run identity (stable fingerprint), receipt store methods, reservation kind, in-flight fencing, restart reconciliation, and bounded worker handoff interfaces.
-5. Integrate shared iteration accounting with comment repair and conflict repair without changing B-6 `reviewPolicy.maxRepairRounds`.
+5. Integrate shared iteration accounting with automatic comment repair only, within an activated auto-review episode; do not change B-6 `reviewPolicy.maxRepairRounds` or consume the budget for operator-initiated conflict repair.
 6. Add explicit resume/reset handling and persistent cap-notification state.
 7. Wire the consumer into `runtime-server.ts` with lazy accessors and no second scheduler.
+8. Implement backfill of eligible existing heads on activation and cancellation of queued work when leaving `active`; AUTOREV-05 owns the separate in-flight publication drain.
 
 ## Expected files and tests
 
@@ -91,20 +94,20 @@ Tests: `test/runtime/pr-tracking/` coordinator, registry, record-store, reservat
 ## Acceptance tests
 
 1. Explicitly disabled tasks, tasks without an eligible selected PR, and fork/draft/unsupported PRs produce no review work.
-2. Eligible tasks with auto-review left at its default-on value schedule review work only when the rollout switch is active; off/dry-run schedules no actual work.
+2. Eligible tasks with auto-review left at its default-on value schedule review work only when the rollout mode is `active`; `off` and `dry-run` schedule no actual work. Dry-run performs only read-only observation/evidence reconciliation.
 3. Pending/missing/partial CI evidence blocks; failed CI may still produce an advisory review with sanitized context. Missing policy surfaces a clear configuration state.
 4. A head change during observation or execution marks the old run stale and prevents submission.
 5. Duplicate task observations and restarts coalesce without duplicate workers or writes.
-6. Review and comment repair share the budget across head changes; the ninth launch is blocked. Conflict repair budget consumption is explicitly defined.
+6. Within an activated episode, review and automatic comment repair share the budget across head changes; the ninth launch is blocked. Legacy comment-only episodes and operator-initiated conflict repair do not consume this budget.
 7. Cap notification survives restart without duplication; explicit reset is required. Raising the cap extends remaining budget without zeroing prior usage.
 8. AUTOREV-03 exposes only a stubbed routing interface; publication attribution, self-comment exclusion, exactly-once routing, and no-progress behavior are owned and tested by AUTOREV-05.
-9. Rollout gate: off/dry-run blocks scheduling; activation, backfill for existing heads, and queued-work stopping follow the AUTOREV-01 contract.
+9. Rollout gate: `off` and `dry-run` block scheduling; AUTOREV-03 implements backfill and queued-work cancellation, while AUTOREV-05 implements the in-flight publication drain.
 10. Review ownership: competing claims, concurrent launches, same-head polling after submission, restart, failed launch, and disable/re-enable are handled correctly.
 11. Exact-head protocol: pinned snapshot, paginated manifest, binary/truncated patch handling, deleted/renamed file base-side content, coverage validation against server manifest.
 12. No real GitHub write, local reviewer execution, or automatic rollout activation occurs in this PR.
 
 ## Deployment and rollback
 
-The new receipts are additive and optional for old records; no manual migration is needed. Per-card auto-review is on by default and can be disabled per task, but actual scheduling remains off/dry-run until the server switch is activated. Rolling back the implementation disables future scheduling; persisted receipts remain for diagnostics.
+The new receipts are additive and optional for old records; no manual migration is needed. Per-card auto-review is on by default and can be disabled per task, but actual scheduling remains `off` or observation-only `dry-run` until the server mode is explicitly `active`. Rolling back the implementation disables future scheduling; persisted receipts remain for diagnostics.
 
 **PR description checklist:** consumer/read-demand changes, durable receipt/reservation behavior, iteration semantics, tests and results, no-worker/no-write statement, migration and rollback.

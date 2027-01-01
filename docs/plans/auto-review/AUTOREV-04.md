@@ -34,7 +34,7 @@ Specify the actual supported adapter(s) for initial rollout: at least one audite
 
 ## Worker behavior
 
-1. Resolve and validate the AUTOREV-03 run identity and effective settings immediately before launch. If unselected, use the selected task agent harness rather than assuming Vibe is installed.
+1. Resolve and validate the AUTOREV-03 run identity, effective settings, and rollout mode immediately before launch. Launch only in `active`; `off` and observation-only `dry-run` block the worker. If unselected, use the selected task agent harness rather than assuming Vibe is installed.
 2. Fetch the exact-head diff and PR metadata through Kanban’s read-only GitHub adapter. Reject fork/external PRs and any head change. Follow the exact-head evidence protocol from AUTOREV-03: pinned snapshot, paginated manifest, consistency checks, deleted/renamed file handling, and coverage validation against the server manifest.
 3. Load pinned trusted assets and the rendered prompt; missing required prompt values block the run.
 4. Allow the reviewer to request repository-relative full files. Kanban validates each path, enforces request and size bounds, and returns contents at the exact reviewed head SHA. For example, a reviewer reviewing `src/auth.ts` may request `src/types.ts`; it cannot run `npm install` or `npm test` because no checkout, shell, or dependency installation is available.
@@ -71,6 +71,7 @@ Use deterministic fake executables/runners and synthetic repositories/diffs:
 9. Final JSON normalization rejects intermediate/truncated output and preserves Markdown/structured fields.
 10. Missing binary/assets/endpoint or unaudited harness produces a visible blocker without fallback to Vibe or another harness.
 11. No live inference or GitHub write is required by CI tests.
+12. Rollout `off` and `dry-run` block worker launch; only explicit `active` mode permits it.
 
 ## Deployment and rollback
 
