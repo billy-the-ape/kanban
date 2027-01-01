@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { getRuntimeReviewHarnessCatalog } from "../../../src/core/review-harness-catalog";
 import { createGitHubGhAdapter } from "../../../src/pr-tracking/github-gh-adapter";
+import { brokerFileRequests } from "../../../src/review/file-broker";
 import { buildLlamaSwapConfig, readAutoReviewHostConfig } from "../../../src/review/host-config";
 import {
 	AUTO_REVIEW_MAX_FILE_REQUESTS,
@@ -273,8 +274,10 @@ describe("review harness catalog", () => {
 });
 
 describe("Pi harness adapter", () => {
+	const testInference = { completionsUrl: "http://localhost:8081", model: "test-model" };
+
 	it("has correct pinned version and binary", () => {
-		const adapter = new PiReviewHarnessAdapter();
+		const adapter = new PiReviewHarnessAdapter(testInference);
 		expect(adapter.harnessId).toBe("pi");
 		expect(adapter.binary).toBe("pi");
 		expect(adapter.pinnedVersion).toBe("0.1.0");
@@ -285,7 +288,7 @@ describe("Pi harness adapter", () => {
 		const originalPath = process.env.PATH;
 		process.env.PATH = "/nonexistent";
 		try {
-			const adapter = new PiReviewHarnessAdapter();
+			const adapter = new PiReviewHarnessAdapter(testInference);
 			const result = await adapter.launch(
 				{
 					canonicalPrKey: "github|github.com|owner/repo|1",
@@ -367,5 +370,98 @@ describe("worker launcher", () => {
 		});
 		expect(result.launched).toBe(false);
 		expect(result.error).toContain("invalid assets ref");
+	});
+});
+
+describe("file broker", () => {
+	it("reads renamed file new name at head, old name at base", async () => {
+		const manifestFiles = [
+			{
+				filename: "src/new-name.ts",
+				previousFilename: "src/old-name.ts",
+				status: "renamed",
+				baseSideRequired: true,
+			},
+		];
+		const calls: Array<{ endpoint: string }> = [];
+		const adapter = createGitHubGhAdapter({
+			ghRunner: async (args) => {
+				const endpoint = args[3];
+				calls.push({ endpoint });
+				// Return base64 content for the file.
+				const content = Buffer.from("test content").toString("base64");
+				return {
+					ok: true,
+					stdout: JSON.stringify({ content, encoding: "base64" }),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			},
+		});
+		const parsed = { repository: "owner/repo", number: 1, host: "github.com" };
+
+		// Request the new name → should use head ref.
+		const resultNew = await brokerFileRequests(
+			adapter,
+			parsed as never,
+			"head-sha-123",
+			"base-sha-456",
+			["src/new-name.ts"],
+			manifestFiles,
+		);
+		expect(resultNew.ok).toBe(true);
+		expect(calls[0]?.endpoint).toContain("ref=head-sha-123");
+
+		// Request the old name → should use base ref.
+		calls.length = 0;
+		const resultOld = await brokerFileRequests(
+			adapter,
+			parsed as never,
+			"head-sha-123",
+			"base-sha-456",
+			["src/old-name.ts"],
+			manifestFiles,
+		);
+		expect(resultOld.ok).toBe(true);
+		expect(calls[0]?.endpoint).toContain("ref=base-sha-456");
+	});
+
+	it("reads removed file at base ref", async () => {
+		const manifestFiles = [
+			{
+				filename: "src/deleted.ts",
+				previousFilename: null,
+				status: "removed",
+				baseSideRequired: true,
+			},
+		];
+		const calls: Array<{ endpoint: string }> = [];
+		const adapter = createGitHubGhAdapter({
+			ghRunner: async (args) => {
+				const endpoint = args[3];
+				calls.push({ endpoint });
+				const content = Buffer.from("deleted content").toString("base64");
+				return {
+					ok: true,
+					stdout: JSON.stringify({ content, encoding: "base64" }),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			},
+		});
+		const parsed = { repository: "owner/repo", number: 1, host: "github.com" };
+
+		const result = await brokerFileRequests(
+			adapter,
+			parsed as never,
+			"head-sha-123",
+			"base-sha-456",
+			["src/deleted.ts"],
+			manifestFiles,
+		);
+		expect(result.ok).toBe(true);
+		expect(calls[0]?.endpoint).toContain("ref=base-sha-456");
 	});
 });

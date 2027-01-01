@@ -108,10 +108,20 @@ export async function brokerFileRequests(
 	let totalSize = 0;
 
 	for (const path of requests) {
-		// Determine which manifest entry this path corresponds to.
+		// Determine which manifest entry this path corresponds to and which
+		// side to read. For renamed files: the NEW name (filename) is read at
+		// head; the OLD name (previousFilename) is read at base. For removed
+		// files, only the base side exists.
 		const manifestEntry = manifestFiles.find((f) => f.filename === path || f.previousFilename === path);
-		const side: "head" | "base" =
-			manifestEntry && (manifestEntry.status === "removed" || manifestEntry.status === "renamed") ? "base" : "head";
+		let side: "head" | "base" = "head";
+		if (manifestEntry) {
+			if (manifestEntry.status === "removed") {
+				side = "base";
+			} else if (manifestEntry.status === "renamed" && path === manifestEntry.previousFilename) {
+				side = "base";
+			}
+			// renamed + path === filename → head (default)
+		}
 		const ref = side === "base" ? baseSha : headSha;
 		if (ref === null) {
 			return {

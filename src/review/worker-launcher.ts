@@ -19,11 +19,11 @@ import { checkLlamaSwapCapacity, type LlamaSwapConfig } from "./llama-swap";
 import { AUTO_REVIEW_MAX_DIFF_SIZE_BYTES } from "./path-validation";
 import { PiReviewHarnessAdapter } from "./pi-adapter";
 
-/** Registry of audited harness adapters. */
-const HARNESS_ADAPTERS: Record<string, () => HarnessAdapter> = {
-	pi: () => new PiReviewHarnessAdapter(),
+/** Registry of audited harness adapters. Each factory takes the inference config. */
+const HARNESS_ADAPTERS: Record<string, (inference: LlamaSwapConfig) => HarnessAdapter> = {
+	pi: (inference) => new PiReviewHarnessAdapter(inference),
 	// Vibe adapter is optional and arrives separately; it is NOT a default.
-	// vibe: () => new VibeReviewHarnessAdapter(),
+	// vibe: (inference) => new VibeReviewHarnessAdapter(inference),
 };
 
 export interface AutoReviewWorkerConfig {
@@ -126,7 +126,13 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 		const timeoutId = setTimeout(() => controller.abort(), this.config.timeoutMs ?? 120_000);
 
 		try {
-			// 1. Resolve and validate the run identity and effective settings.
+			// 1. Validate pinned trusted assets FIRST (no host state needed).
+			const assetsResult = validatePinnedAssets(this.config.assetsRef);
+			if (!assetsResult.ok) {
+				return { launched: false, error: assetsResult.error };
+			}
+
+			// 2. Resolve and validate the run identity and effective settings.
 			const catalog = getRuntimeReviewHarnessCatalog();
 			const entry = catalog.harnesses.find((h) => h.id === input.harnessId);
 			if (!entry) {
@@ -136,16 +142,10 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 				return { launched: false, error: entry.blocker ?? `harness ${input.harnessId} is unavailable` };
 			}
 
-			// 2. Parse the canonical PR key.
+			// 3. Parse the canonical PR key.
 			const parsed = parseCanonicalPrKey(input.canonicalPrKey);
 			if (!parsed) {
 				return { launched: false, error: `malformed PR key: ${input.canonicalPrKey}` };
-			}
-
-			// 3. Load pinned trusted assets.
-			const assetsResult = validatePinnedAssets(this.config.assetsRef);
-			if (!assetsResult.ok) {
-				return { launched: false, error: assetsResult.error };
 			}
 
 			// 4. Fetch PR metadata to get branch names for the prompt.
@@ -208,7 +208,7 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 					error: `harness ${input.harnessId} has no audited adapter (visible blocker, no fallback)`,
 				};
 			}
-			const adapter = adapterFactory();
+			const adapter = adapterFactory(this.config.inference);
 
 			// 9. Build the launch input.
 			const launchInput: HarnessLaunchInput = {
