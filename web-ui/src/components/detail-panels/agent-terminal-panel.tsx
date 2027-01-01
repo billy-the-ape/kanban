@@ -2,12 +2,13 @@ import "@xterm/xterm/css/xterm.css";
 
 import { CircleStop, Command, Maximize2, MessageSquare, Minimize2, Pause, X } from "lucide-react";
 import type { MutableRefObject, ReactElement } from "react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import { TaskSessionActions } from "@/components/detail-panels/task-session-actions";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { usePersistentTerminalSession } from "@/terminal/use-persistent-terminal-session";
 import { isMacPlatform } from "@/utils/platform";
@@ -115,8 +116,10 @@ const statusTagColors: Record<StatusTagStyle, string> = {
 
 function AgentTerminalPanelLayout({
 	taskId,
+	workspaceId,
+	baseRef,
 	summary,
-	onSummary: _onSummary,
+	onSummary,
 	onCommit,
 	onOpenPr,
 	isCommitLoading = false,
@@ -150,10 +153,48 @@ function AgentTerminalPanelLayout({
 	sessionControls,
 }: AgentTerminalPanelProps & { sessionControls: AgentTerminalSessionControls }): ReactElement {
 	const { containerRef, lastError, isStopping, clearTerminal, stopTerminal, focusTerminal } = sessionControls;
+	const [isResumingVibe, setIsResumingVibe] = useState(false);
+	const [vibeResumeError, setVibeResumeError] = useState<string | null>(null);
 	const actionLabel = onPauseSession ? "Pause" : "Stop";
 	const canStop = onPauseSession
 		? summary?.state === "running" && summary.pid !== null
 		: summary?.state === "running" || summary?.state === "awaiting_review";
+	// A hydrated Vibe record can survive a Kanban restart with no PTY behind it.
+	// Only offer recovery when Kanban has the exact session UUID needed by the
+	// adapter; otherwise the server will refuse rather than choose another session.
+	const canResumeVibe =
+		workspaceId !== null &&
+		summary?.agentId === "vibe" &&
+		summary.pid === null &&
+		Boolean(summary.externalSessionId);
+	const handleResumeVibe = async () => {
+		if (!canResumeVibe || !summary || workspaceId === null) {
+			return;
+		}
+		setIsResumingVibe(true);
+		setVibeResumeError(null);
+		try {
+			// Reuse the existing exact-session resume path. In particular, do not
+			// send the card's original prompt: `--resume UUID` is a reconnection,
+			// not a new turn or a latest-session fallback.
+			const payload = await getRuntimeTrpcClient(workspaceId).runtime.startTaskSession.mutate({
+				taskId,
+				prompt: "",
+				baseRef: baseRef ?? "",
+				resumeFromTrash: true,
+				agentId: summary.agentId,
+				updateBaseRefBeforeStart: false,
+			});
+			if (!payload.ok || !payload.summary) {
+				throw new Error(payload.error ?? "Could not resume the Vibe session.");
+			}
+			onSummary?.(payload.summary);
+		} catch (error) {
+			setVibeResumeError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setIsResumingVibe(false);
+		}
+	};
 	const handleSessionAction = () => {
 		if (onPauseSession) {
 			focusTerminal();
@@ -325,12 +366,47 @@ function AgentTerminalPanelLayout({
 					</div>
 				</div>
 			) : null}
-			<div style={{ flex: "1 1 0", minHeight: 0, overflow: "hidden", padding: "3px 1.5px 3px 3px" }}>
+			<div style={{ position: "relative", flex: "1 1 0", minHeight: 0, overflow: "hidden", padding: "3px 1.5px 3px 3px" }}>
 				<div
 					ref={containerRef}
 					className="kb-terminal-container"
 					style={{ height: "100%", width: "100%", background: terminalBackgroundColor }}
 				/>
+				{canResumeVibe ? (
+					<div
+						style={{
+							position: "absolute",
+							inset: 0,
+							display: "flex",
+							alignItems: "center",
+							justifyContent: "center",
+							background: terminalBackgroundColor,
+							padding: 16,
+						}}
+						data-testid="vibe-terminal-recovery"
+					>
+						<div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 360, textAlign: "center" }}>
+							<span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+								Vibe’s process is not running. Resume its saved conversation without replaying the original prompt.
+							</span>
+							<Button
+								variant="primary"
+								size="sm"
+								onClick={() => void handleResumeVibe()}
+								disabled={isResumingVibe}
+								icon={isResumingVibe ? <Spinner size={12} /> : undefined}
+								data-testid="resume-vibe-session-button"
+							>
+								{isResumingVibe ? "Resuming Vibe…" : "Resume Vibe session"}
+							</Button>
+							{vibeResumeError ? (
+								<span style={{ fontSize: 12, color: "var(--color-status-red)" }} role="alert">
+									{vibeResumeError}
+								</span>
+							) : null}
+						</div>
+					</div>
+				) : null}
 			</div>
 			{lastError ? (
 				<div className="flex gap-2 rounded-none border-t border-status-red/30 bg-status-red/10 p-3 text-[13px] text-status-red">
