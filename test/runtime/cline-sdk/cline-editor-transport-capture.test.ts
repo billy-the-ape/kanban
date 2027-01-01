@@ -9,7 +9,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readEditorTraceLines } from "../../../src/cline-sdk/cline-editor-call-evidence";
 import { getEditorTraceFileDestination } from "../../../src/cline-sdk/cline-editor-trace";
@@ -820,8 +820,15 @@ describe("raw editor transport capture (real fetch, controlled SSE)", () => {
 		]);
 		expect(await responseOne.text()).not.toBe("");
 		expect(await responseTwo.text()).not.toBe("");
+		// The TransformStream flush/emit may complete asynchronously after
+		// response.text() resolves; poll until both records are written.
+		await vi.waitFor(
+			() => {
+				expect(rawRecords()).toHaveLength(2);
+			},
+			{ timeout: 5_000, interval: 50 },
+		);
 		const records = rawRecords();
-		expect(records).toHaveLength(2);
 		const requestIds = records
 			.map((record) => record.requestId)
 			.filter((value): value is string => typeof value === "string");
