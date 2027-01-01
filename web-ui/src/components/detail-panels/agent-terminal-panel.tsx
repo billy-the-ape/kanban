@@ -162,10 +162,7 @@ function AgentTerminalPanelLayout({
 	// Only offer recovery when Kanban has the exact session UUID needed by the
 	// adapter; otherwise the server will refuse rather than choose another session.
 	const canResumeVibe =
-		workspaceId !== null &&
-		summary?.agentId === "vibe" &&
-		summary.pid === null &&
-		Boolean(summary.externalSessionId);
+		workspaceId !== null && summary?.agentId === "vibe" && summary.pid === null && Boolean(summary.externalSessionId);
 	const handleResumeVibe = async () => {
 		if (!canResumeVibe || !summary || workspaceId === null) {
 			return;
@@ -374,7 +371,15 @@ function AgentTerminalPanelLayout({
 					</div>
 				</div>
 			) : null}
-			<div style={{ position: "relative", flex: "1 1 0", minHeight: 0, overflow: "hidden", padding: "3px 1.5px 3px 3px" }}>
+			<div
+				style={{
+					position: "relative",
+					flex: "1 1 0",
+					minHeight: 0,
+					overflow: "hidden",
+					padding: "3px 1.5px 3px 3px",
+				}}
+			>
 				<div
 					ref={containerRef}
 					className="kb-terminal-container"
@@ -390,12 +395,14 @@ function AgentTerminalPanelLayout({
 							justifyContent: "center",
 							background: terminalBackgroundColor,
 							padding: 16,
+							zIndex: 10,
 						}}
 						data-testid="vibe-terminal-recovery"
 					>
 						<div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 360, textAlign: "center" }}>
 							<span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-								Vibe’s process is not running. Resume its saved conversation without replaying the original prompt.
+								Vibe’s process is not running. Resume its saved conversation without replaying the original
+								prompt.
 							</span>
 							<Button
 								variant="primary"
