@@ -372,7 +372,7 @@ describe("useBoardInteractions", () => {
 		}
 	});
 
-	it("moves a running backlog task into In Progress when its session is hydrated", async () => {
+	it("does not move a running backlog task locally when its session is hydrated", async () => {
 		useProgrammaticCardMovesMock.mockReturnValue({
 			handleProgrammaticCardMoveReady: () => {},
 			setRequestMoveTaskToTrashHandler: () => {},
@@ -422,8 +422,8 @@ describe("useBoardInteractions", () => {
 			);
 		});
 
-		expect(board.columns.find((column) => column.id === "in_progress")?.cards[0]?.id).toBe(task.id);
-		expect(board.columns.find((column) => column.id === "backlog")?.cards).toHaveLength(0);
+		expect(board.columns.find((column) => column.id === "in_progress")?.cards).toHaveLength(0);
+		expect(board.columns.find((column) => column.id === "backlog")?.cards[0]?.id).toBe(task.id);
 	});
 
 	it.each([true, false])(

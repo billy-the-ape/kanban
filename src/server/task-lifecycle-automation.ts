@@ -1,70 +1,142 @@
 // BE-01: server-owned task lifecycle automation.
 //
-// Migrates automatic card transitions, Auto PR, and Auto Commit orchestration
-// from the browser to the backend. The service operates autonomously across
-// all managed workspaces with zero connected frontend clients.
-//
-// Responsibilities:
-// - Observe agent session state changes (running, awaiting_review, etc.)
-// - Move cards between columns based on authoritative session events
-// - Evaluate Auto PR/Commit eligibility (committed-only for PR, uncommitted for commit)
-// - Dispatch git action prompts to agents with durable dedupe records
-// - Complete tasks based on delivery receipts or clean worktree evidence
-// - Reconcile at startup and periodically across all managed projects
-//
-// Preserves existing semantics:
-// - Committed-only Auto PR eligibility (PR #196)
-// - Uncommitted-change eligibility for Auto Commit
-// - Linked-PR suppression (no Auto PR when PR already linked)
-// - PR lifecycle gates (PRTRACK-1)
-// - Never mistake permission requests, failed turns, or interrupted sessions for completion
+// The backend owns automatic card transitions, Auto PR/Auto Commit eligibility,
+// dispatch, completion, and reconciliation. It operates with zero connected
+// frontend clients and preserves the previous frontend lifecycle semantics.
 
-import type { ClineTaskSessionService } from "../cline-sdk/cline-task-session-service";
 import type {
+	RuntimeAgentId,
 	RuntimeBoardCard,
+	RuntimeBoardColumnId,
 	RuntimeBoardData,
+	RuntimeGitDeliveryReceipt,
 	RuntimeTaskAutoReviewMode,
 	RuntimeTaskGitActionPromptAction,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
-import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
-import { isLiveTaskSessionState } from "../core/task-display-state";
+import { getTaskColumnId } from "../core/task-board-mutations";
+import { mergeSessionSummaries } from "../core/task-display-state";
 import { type PrConsumerRegistry, toInstalledConsumerFlags } from "../pr-tracking/pr-consumer-registry";
 import { evaluatePrLifecycleGate } from "../pr-tracking/pr-lifecycle-gate";
-import { mutateWorkspaceState } from "../state/workspace-state";
-import type { TerminalSessionManager } from "../terminal/session-manager";
 import { isDeliveryReceiptComplete, readTaskDeliveryReceipt } from "../workspace/git-delivery";
 import { probeGitWorkspaceState } from "../workspace/git-sync";
 import { hasCommittedTaskChanges, resolveTaskChangeBaseline } from "../workspace/task-change-baseline";
-import { acquireTaskGitActionPrompt, releaseTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
+import {
+	acquireTaskGitActionPrompt,
+	releaseTaskGitActionPrompt,
+	type TaskGitActionPromptAcquireStatus,
+} from "../workspace/task-git-action-prompt";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 
 const AUTOMATION_POLL_INTERVAL_MS = 5_000;
 
-interface AutomationWorkspace {
+export interface AutomationWorkspaceRef {
 	workspaceId: string;
 	workspacePath: string;
-	board: RuntimeBoardData;
-	terminalManager: TerminalSessionManager | null;
-	clineService: ClineTaskSessionService | null;
-	pollTimer: NodeJS.Timeout | null;
 }
 
+export interface AutomationTerminalManager {
+	listSummaries: () => RuntimeTaskSessionSummary[];
+	getSummary: (taskId: string) => RuntimeTaskSessionSummary | null;
+}
+
+export interface AutomationClineService {
+	listSummaries: () => RuntimeTaskSessionSummary[];
+}
+
+export interface ManagedAutomationWorkspace extends AutomationWorkspaceRef {
+	terminalManager: AutomationTerminalManager;
+}
+
+export interface TaskGitMetadata {
+	changedFiles: number;
+	hasCommittedChanges: boolean | null;
+}
+
+export type AutomatedPromptSendResult = {
+	status: "sent" | "failed" | "unknown";
+	error?: string;
+};
+
 export interface TaskLifecycleAutomationDependencies {
-	listManagedWorkspaces: () => Array<{
-		workspaceId: string;
-		workspacePath: string | null;
-		terminalManager: TerminalSessionManager;
-	}>;
-	getClineService: (workspaceId: string) => ClineTaskSessionService | null;
+	listManagedWorkspaces: () => Promise<ManagedAutomationWorkspace[]>;
+	getClineService: (workspace: AutomationWorkspaceRef) => Promise<AutomationClineService | null>;
 	getPrConsumerRegistry: () => PrConsumerRegistry;
-	onStateChanged: (workspaceId: string, workspacePath: string) => void;
+	loadBoard: (workspace: AutomationWorkspaceRef) => Promise<RuntimeBoardData>;
+	moveCard: (
+		workspace: AutomationWorkspaceRef,
+		taskId: string,
+		targetColumnId: RuntimeBoardColumnId,
+	) => Promise<RuntimeBoardData | null>;
+	/** Test seam; production uses the real git probe. */
+	getGitMetadata?: (workspacePath: string, card: RuntimeBoardCard) => Promise<TaskGitMetadata | null>;
+	/** Test seam; production uses the durable server-owned acquire record. */
+	acquireGitActionPrompt?: (input: {
+		workspacePath: string;
+		taskId: string;
+		action: RuntimeTaskGitActionPromptAction;
+		intent: "auto";
+	}) => Promise<TaskGitActionPromptAcquireStatus>;
+	/** Test seam; production uses the durable server-owned release record. */
+	releaseGitActionPrompt?: (input: {
+		workspacePath: string;
+		taskId: string;
+		action: RuntimeTaskGitActionPromptAction;
+	}) => Promise<boolean>;
+	/** Test seam; production uses the durable delivery receipt. */
+	readDeliveryReceipt?: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
+	buildPrompt: (
+		workspace: AutomationWorkspaceRef,
+		card: RuntimeBoardCard,
+		action: RuntimeTaskGitActionPromptAction,
+	) => Promise<string>;
+	sendPrompt: (
+		workspace: AutomationWorkspaceRef,
+		taskId: string,
+		agentId: RuntimeAgentId | null,
+		prompt: string,
+	) => Promise<AutomatedPromptSendResult>;
+	completeTask: (workspace: AutomationWorkspaceRef, taskId: string) => Promise<RuntimeBoardData>;
+	onStateChanged: (workspace: AutomationWorkspaceRef) => void;
 }
 
 export interface TaskLifecycleAutomationService {
 	start: () => void;
 	stop: () => void;
 	reconcileWorkspace: (workspaceId: string) => Promise<void>;
+	reconcileAll: () => Promise<void>;
+}
+
+interface AutomationWorkspace extends AutomationWorkspaceRef {
+	terminalManager: AutomationTerminalManager;
+	board: RuntimeBoardData;
+	inFlight: Promise<void> | null;
+}
+
+interface ResolvedTaskLifecycleAutomationDependencies extends TaskLifecycleAutomationDependencies {
+	getGitMetadata: (workspacePath: string, card: RuntimeBoardCard) => Promise<TaskGitMetadata | null>;
+	acquireGitActionPrompt: (input: {
+		workspacePath: string;
+		taskId: string;
+		action: RuntimeTaskGitActionPromptAction;
+		intent: "auto";
+	}) => Promise<TaskGitActionPromptAcquireStatus>;
+	releaseGitActionPrompt: (input: {
+		workspacePath: string;
+		taskId: string;
+		action: RuntimeTaskGitActionPromptAction;
+	}) => Promise<boolean>;
+	readDeliveryReceipt: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
+}
+
+function resolveDependencies(deps: TaskLifecycleAutomationDependencies): ResolvedTaskLifecycleAutomationDependencies {
+	return {
+		...deps,
+		getGitMetadata: deps.getGitMetadata ?? getTaskGitMetadata,
+		acquireGitActionPrompt: deps.acquireGitActionPrompt ?? acquireTaskGitActionPrompt,
+		releaseGitActionPrompt: deps.releaseGitActionPrompt ?? releaseTaskGitActionPrompt,
+		readDeliveryReceipt: deps.readDeliveryReceipt ?? readTaskDeliveryReceipt,
+	};
 }
 
 function resolveAutoReviewMode(card: RuntimeBoardCard): RuntimeTaskAutoReviewMode {
@@ -79,10 +151,7 @@ function isTaskAutoReviewEnabled(card: RuntimeBoardCard): boolean {
 	return card.autoReviewEnabled === true;
 }
 
-async function getTaskGitMetadata(
-	workspacePath: string,
-	card: RuntimeBoardCard,
-): Promise<{ changedFiles: number; hasCommittedChanges: boolean | null } | null> {
+async function getTaskGitMetadata(workspacePath: string, card: RuntimeBoardCard): Promise<TaskGitMetadata | null> {
 	try {
 		const pathInfo = await getTaskWorkspacePathInfo({
 			cwd: workspacePath,
@@ -109,119 +178,169 @@ async function getTaskGitMetadata(
 			: null;
 		const hasCommittedChanges =
 			baseline && probe.headCommit ? await hasCommittedTaskChanges(pathInfo.path, baseline, probe.headCommit) : null;
-		return {
-			changedFiles: probe.changedFiles,
-			hasCommittedChanges,
-		};
+		return { changedFiles: probe.changedFiles, hasCommittedChanges };
 	} catch {
 		return null;
 	}
 }
 
-function hasEligibleGitChanges(
-	metadata: { changedFiles: number; hasCommittedChanges: boolean | null } | null,
-	action: RuntimeTaskGitActionPromptAction,
-): boolean {
+function hasEligibleGitChanges(metadata: TaskGitMetadata | null, action: RuntimeTaskGitActionPromptAction): boolean {
 	if (!metadata) {
 		return false;
 	}
 	if (action === "commit") {
 		return metadata.changedFiles > 0;
 	}
-	// Auto PR: committed-only eligibility (PR #196) — dirty OR committed changes
+	// PR #196: Auto PR may deliver either dirty or already-committed work.
 	return metadata.changedFiles > 0 || metadata.hasCommittedChanges === true;
 }
 
-function shouldSuppressAutoPr(card: RuntimeBoardCard, mode: RuntimeTaskAutoReviewMode): boolean {
-	return mode === "pr" && hasLinkedPullRequests(card);
-}
-
-function getSessionSummary(workspace: AutomationWorkspace, taskId: string): RuntimeTaskSessionSummary | null {
-	const terminalSummary = workspace.terminalManager?.getSummary(taskId) ?? null;
-	const clineSummaries = workspace.clineService?.listSummaries() ?? [];
-	const clineSummary = clineSummaries.find((s) => s.taskId === taskId) ?? null;
-	// Prefer the newer summary
-	if (!terminalSummary) return clineSummary;
-	if (!clineSummary) return terminalSummary;
-	return terminalSummary.updatedAt >= clineSummary.updatedAt ? terminalSummary : clineSummary;
-}
-
-async function sendGitActionPrompt(
+function collectSessionSummaries(
 	workspace: AutomationWorkspace,
-	card: RuntimeBoardCard,
-	action: RuntimeTaskGitActionPromptAction,
-): Promise<boolean> {
-	const prompt =
-		action === "commit"
-			? "When you are done, please commit your changes."
-			: "When you are done, please commit your changes and open a pull request.";
-	try {
-		if (workspace.terminalManager) {
-			const summary = workspace.terminalManager.writeInput(card.id, Buffer.from(prompt, "utf8"));
-			return summary !== null;
-		}
-		if (workspace.clineService) {
-			const summary = await workspace.clineService.sendTaskSessionInput(card.id, prompt);
-			return summary !== null;
-		}
+	clineService: AutomationClineService | null,
+): Record<string, RuntimeTaskSessionSummary> {
+	return mergeSessionSummaries(workspace.terminalManager.listSummaries(), clineService?.listSummaries() ?? []);
+}
+
+function isPromptDispatchBlocked(summary: RuntimeTaskSessionSummary | undefined): boolean {
+	if (!summary) {
 		return false;
-	} catch {
+	}
+	if (summary.state === "running" || summary.state === "failed" || summary.state === "interrupted") {
+		return true;
+	}
+	return summary.reviewReason === "attention" || summary.reviewReason === "error";
+}
+
+function hasSuccessfulPromptCompletion(summary: RuntimeTaskSessionSummary | undefined, sentAt: number): boolean {
+	if (!summary || summary.state !== "awaiting_review") {
 		return false;
+	}
+	if (summary.reviewReason !== "hook" && summary.reviewReason !== "exit") {
+		return false;
+	}
+	// A prompt receipt alone is not completion evidence. Require activity after
+	// the prompt so a previous Review turn cannot complete the new instruction.
+	const hookCompleted = summary.lastHookAt !== null && summary.lastHookAt >= sentAt;
+	const laterOutput = (summary.lastOutputAt ?? 0) > sentAt;
+	const laterUpdate = summary.updatedAt > sentAt;
+	return hookCompleted || laterOutput || laterUpdate;
+}
+
+async function refreshBoard(workspace: AutomationWorkspace, deps: ResolvedTaskLifecycleAutomationDependencies) {
+	workspace.board = await deps.loadBoard(workspace);
+}
+
+async function evaluateCardTransitions(
+	workspace: AutomationWorkspace,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
+	deps: ResolvedTaskLifecycleAutomationDependencies,
+): Promise<void> {
+	const board = workspace.board;
+	for (const column of board.columns) {
+		for (const card of column.cards) {
+			const summary = sessions[card.id];
+			if (!summary) {
+				continue;
+			}
+			let targetColumnId: RuntimeBoardColumnId | null = null;
+			if (
+				summary.state === "running" &&
+				(summary.agentId === "cline" || summary.pid !== null) &&
+				column.id === "backlog"
+			) {
+				targetColumnId = "in_progress";
+			} else if (summary.state === "awaiting_review" && column.id === "in_progress") {
+				targetColumnId = "review";
+			} else if ((summary.state === "running" || summary.state === "paused") && column.id === "review") {
+				targetColumnId = "in_progress";
+			}
+			if (!targetColumnId) {
+				continue;
+			}
+			const nextBoard = await deps.moveCard(workspace, card.id, targetColumnId);
+			if (nextBoard) {
+				workspace.board = nextBoard;
+			}
+		}
 	}
 }
 
-async function refreshBoard(workspace: AutomationWorkspace): Promise<void> {
-	try {
-		const state = await mutateWorkspaceState(workspace.workspacePath, (current) => ({
-			board: current.board,
-			value: null,
-			save: false,
-		}));
-		workspace.board = state.state.board;
-	} catch {
-		// Ignore — next poll will retry
+async function evaluateAutoCompletion(
+	workspace: AutomationWorkspace,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
+	deps: ResolvedTaskLifecycleAutomationDependencies,
+): Promise<void> {
+	const registry = deps.getPrConsumerRegistry();
+	const board = workspace.board;
+	for (const column of board.columns) {
+		if (column.id !== "review") {
+			continue;
+		}
+		for (const card of column.cards) {
+			if (!isTaskAutoReviewEnabled(card)) {
+				continue;
+			}
+			const gate = evaluatePrLifecycleGate({ card, installed: toInstalledConsumerFlags(registry) });
+			if (gate.legacyCompletionGated) {
+				continue;
+			}
+			// A durable delivery receipt is independent completion evidence.
+			const receipt = await deps.readDeliveryReceipt(card.id);
+			if (isDeliveryReceiptComplete(receipt)) {
+				workspace.board = await deps.completeTask(workspace, card.id);
+				continue;
+			}
+			const mode = resolveAutoReviewMode(card);
+			const promptRecord = card.sentGitActionPrompt?.action === mode ? card.sentGitActionPrompt : null;
+			if (!promptRecord) {
+				continue;
+			}
+			const metadata = await deps.getGitMetadata(workspace.workspacePath, card);
+			if (!metadata || metadata.changedFiles !== 0) {
+				continue;
+			}
+			if (mode === "pr" && !hasLinkedPullRequests(card)) {
+				continue;
+			}
+			if (!hasSuccessfulPromptCompletion(sessions[card.id], promptRecord.sentAt)) {
+				continue;
+			}
+			workspace.board = await deps.completeTask(workspace, card.id);
+		}
 	}
 }
 
 async function evaluateAndDispatchAutoAction(
 	workspace: AutomationWorkspace,
 	card: RuntimeBoardCard,
-	registry: PrConsumerRegistry,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
+	deps: ResolvedTaskLifecycleAutomationDependencies,
 ): Promise<void> {
-	const columnId = getTaskColumnId(workspace.board, card.id);
-	if (columnId !== "review") {
-		return;
-	}
-	if (!isTaskAutoReviewEnabled(card)) {
+	if (getTaskColumnId(workspace.board, card.id) !== "review" || !isTaskAutoReviewEnabled(card)) {
 		return;
 	}
 	const mode = resolveAutoReviewMode(card);
-	if (shouldSuppressAutoPr(card, mode)) {
+	if (mode === "pr" && hasLinkedPullRequests(card)) {
 		return;
 	}
-	// PR lifecycle gate: skip if an installed consumer owns the linked PR workflow
 	const gate = evaluatePrLifecycleGate({
 		card,
-		installed: toInstalledConsumerFlags(registry),
+		installed: toInstalledConsumerFlags(deps.getPrConsumerRegistry()),
 	});
-	if (gate.legacyCompletionGated) {
+	if (gate.legacyCompletionGated || card.sentGitActionPrompt?.action === mode) {
 		return;
 	}
-	const summary = getSessionSummary(workspace, card.id);
-	// Do not inject mid-turn; wait for the session to stop
-	if (summary && summary.state === "running") {
+	const summary = sessions[card.id];
+	if (isPromptDispatchBlocked(summary)) {
 		return;
 	}
-	// Check server-owned dedupe record
-	if (card.sentGitActionPrompt?.action === mode) {
-		return;
-	}
-	const metadata = await getTaskGitMetadata(workspace.workspacePath, card);
+	const metadata = await deps.getGitMetadata(workspace.workspacePath, card);
 	if (!hasEligibleGitChanges(metadata, mode)) {
 		return;
 	}
-	// Acquire the server-owned dedupe record
-	const acquireStatus = await acquireTaskGitActionPrompt({
+	const prompt = await deps.buildPrompt(workspace, card, mode);
+	const acquireStatus = await deps.acquireGitActionPrompt({
 		workspacePath: workspace.workspacePath,
 		taskId: card.id,
 		action: mode,
@@ -230,189 +349,142 @@ async function evaluateAndDispatchAutoAction(
 	if (acquireStatus !== "acquired") {
 		return;
 	}
-	// Send the prompt
-	const sent = await sendGitActionPrompt(workspace, card, mode);
-	if (!sent) {
-		// Release the record on failed send so the auto path can retry
-		await releaseTaskGitActionPrompt({
+	await refreshBoard(workspace, deps);
+	const agentId = summary?.agentId ?? card.agentId ?? null;
+	let result: AutomatedPromptSendResult;
+	try {
+		result = await deps.sendPrompt(workspace, card.id, agentId, prompt);
+	} catch {
+		// Acceptance is uncertain. Keep the durable record so a retry cannot
+		// blindly duplicate an instruction that may already have reached the agent.
+		result = { status: "unknown" };
+	}
+	if (result.status === "failed") {
+		await deps.releaseGitActionPrompt({
 			workspacePath: workspace.workspacePath,
 			taskId: card.id,
 			action: mode,
 		});
-	}
-}
-
-async function evaluateCardTransitions(workspace: AutomationWorkspace): Promise<void> {
-	const sessions = new Map<string, RuntimeTaskSessionSummary>();
-	if (workspace.terminalManager) {
-		for (const summary of workspace.terminalManager.listSummaries()) {
-			sessions.set(summary.taskId, summary);
-		}
-	}
-	if (workspace.clineService) {
-		for (const summary of workspace.clineService.listSummaries()) {
-			const existing = sessions.get(summary.taskId);
-			if (!existing || summary.updatedAt > existing.updatedAt) {
-				sessions.set(summary.taskId, summary);
-			}
-		}
-	}
-	let changed = false;
-	for (const column of workspace.board.columns) {
-		for (const card of column.cards) {
-			const summary = sessions.get(card.id);
-			if (!summary) continue;
-			const currentColumnId = column.id;
-			// Backlog → In Progress when session starts running
-			if (
-				summary.state === "running" &&
-				(summary.agentId === "cline" || summary.pid !== null) &&
-				currentColumnId === "backlog"
-			) {
-				const result = await mutateWorkspaceState(workspace.workspacePath, (state) => {
-					const moved = moveTaskToColumn(state.board, card.id, "in_progress");
-					return { board: moved.moved ? moved.board : state.board, value: null, save: moved.moved };
-				});
-				if (result.saved) changed = true;
-				continue;
-			}
-			// In Progress → Review when session reaches awaiting_review
-			if (summary.state === "awaiting_review" && currentColumnId === "in_progress") {
-				const result = await mutateWorkspaceState(workspace.workspacePath, (state) => {
-					const moved = moveTaskToColumn(state.board, card.id, "review");
-					return { board: moved.moved ? moved.board : state.board, value: null, save: moved.moved };
-				});
-				if (result.saved) changed = true;
-				continue;
-			}
-			// Review → In Progress when session resumes (running or paused)
-			if ((summary.state === "running" || summary.state === "paused") && currentColumnId === "review") {
-				const result = await mutateWorkspaceState(workspace.workspacePath, (state) => {
-					const moved = moveTaskToColumn(state.board, card.id, "in_progress");
-					return { board: moved.moved ? moved.board : state.board, value: null, save: moved.moved };
-				});
-				if (result.saved) changed = true;
-			}
-		}
-	}
-	if (changed) {
-		await refreshBoard(workspace);
-	}
-}
-
-async function evaluateAutoCompletion(workspace: AutomationWorkspace, registry: PrConsumerRegistry): Promise<void> {
-	let changed = false;
-	for (const column of workspace.board.columns) {
-		if (column.id !== "review") continue;
-		for (const card of column.cards) {
-			if (!isTaskAutoReviewEnabled(card)) continue;
-			const mode = resolveAutoReviewMode(card);
-			if (shouldSuppressAutoPr(card, mode)) continue;
-			const gate = evaluatePrLifecycleGate({
-				card,
-				installed: toInstalledConsumerFlags(registry),
-			});
-			if (gate.legacyCompletionGated) continue;
-			const summary = getSessionSummary(workspace, card.id);
-			if (summary && isLiveTaskSessionState(summary.state)) continue;
-			const metadata = await getTaskGitMetadata(workspace.workspacePath, card);
-			if (!metadata) continue;
-			// Complete when: delivery receipt exists OR clean worktree with eligible changes
-			const receipt = await readTaskDeliveryReceipt(card.id);
-			const hasDeliveryReceipt = isDeliveryReceiptComplete(receipt);
-			const isClean = metadata.changedFiles === 0;
-			const hasEligibleChanges = hasEligibleGitChanges(metadata, mode);
-			if (hasDeliveryReceipt || (isClean && hasEligibleChanges)) {
-				const result = await mutateWorkspaceState(workspace.workspacePath, (state) => {
-					const moved = moveTaskToColumn(state.board, card.id, "done");
-					return { board: moved.moved ? moved.board : state.board, value: null, save: moved.moved };
-				});
-				if (result.saved) changed = true;
-			}
-		}
-	}
-	if (changed) {
-		await refreshBoard(workspace);
+		await refreshBoard(workspace, deps);
 	}
 }
 
 async function reconcileWorkspace(
 	workspace: AutomationWorkspace,
-	deps: TaskLifecycleAutomationDependencies,
+	deps: ResolvedTaskLifecycleAutomationDependencies,
 ): Promise<void> {
-	await refreshBoard(workspace);
-	await evaluateCardTransitions(workspace);
-	await evaluateAutoCompletion(workspace, deps.getPrConsumerRegistry());
-	// Evaluate Auto PR/Commit for Review cards
-	for (const column of workspace.board.columns) {
-		if (column.id !== "review") continue;
-		for (const card of column.cards) {
-			await evaluateAndDispatchAutoAction(workspace, card, deps.getPrConsumerRegistry());
-		}
+	await refreshBoard(workspace, deps);
+	const clineService = await deps.getClineService(workspace).catch(() => null);
+	const sessions = collectSessionSummaries(workspace, clineService);
+	await evaluateCardTransitions(workspace, sessions, deps);
+	await evaluateAutoCompletion(workspace, sessions, deps);
+	const reviewCards = workspace.board.columns.find((column) => column.id === "review")?.cards ?? [];
+	for (const card of reviewCards) {
+		await evaluateAndDispatchAutoAction(workspace, card, sessions, deps);
 	}
-	deps.onStateChanged(workspace.workspaceId, workspace.workspacePath);
+	deps.onStateChanged(workspace);
 }
 
 export function createTaskLifecycleAutomationService(
 	deps: TaskLifecycleAutomationDependencies,
 ): TaskLifecycleAutomationService {
+	const resolvedDeps = resolveDependencies(deps);
 	const workspaces = new Map<string, AutomationWorkspace>();
+	let pollTimer: NodeJS.Timeout | null = null;
+	let managedReconcileInFlight: Promise<void> | null = null;
+	let stopped = false;
 
-	const ensureWorkspace = (
-		workspaceId: string,
-		workspacePath: string | null,
-		terminalManager: TerminalSessionManager,
-	) => {
-		if (!workspacePath) return null;
-		let workspace = workspaces.get(workspaceId);
+	const ensureWorkspace = (managed: ManagedAutomationWorkspace): AutomationWorkspace => {
+		let workspace = workspaces.get(managed.workspaceId);
 		if (!workspace) {
 			workspace = {
-				workspaceId,
-				workspacePath,
+				workspaceId: managed.workspaceId,
+				workspacePath: managed.workspacePath,
+				terminalManager: managed.terminalManager,
 				board: { columns: [], dependencies: [] },
-				terminalManager,
-				clineService: deps.getClineService(workspaceId),
-				pollTimer: null,
+				inFlight: null,
 			};
-			workspaces.set(workspaceId, workspace);
+			workspaces.set(managed.workspaceId, workspace);
 		}
-		workspace.terminalManager = terminalManager;
-		workspace.clineService = deps.getClineService(workspaceId);
+		workspace.workspacePath = managed.workspacePath;
+		workspace.terminalManager = managed.terminalManager;
 		return workspace;
 	};
 
-	const startPolling = (workspace: AutomationWorkspace) => {
-		if (workspace.pollTimer) return;
-		workspace.pollTimer = setInterval(() => {
-			void reconcileWorkspace(workspace, deps).catch(() => {
-				// Ignore transient errors; next poll will retry
-			});
-		}, AUTOMATION_POLL_INTERVAL_MS);
-		workspace.pollTimer.unref();
+	const runWorkspaceReconcile = (workspace: AutomationWorkspace): Promise<void> => {
+		if (workspace.inFlight) {
+			return workspace.inFlight;
+		}
+		const promise = reconcileWorkspace(workspace, resolvedDeps).finally(() => {
+			workspace.inFlight = null;
+		});
+		workspace.inFlight = promise;
+		return promise;
+	};
+
+	const reconcileAll = (): Promise<void> => {
+		if (managedReconcileInFlight) {
+			return managedReconcileInFlight;
+		}
+		const promise = (async () => {
+			if (stopped) {
+				return;
+			}
+			const managed = await resolvedDeps.listManagedWorkspaces();
+			const activeIds = new Set(managed.filter((entry) => entry.workspacePath).map((entry) => entry.workspaceId));
+			for (const [workspaceId] of workspaces) {
+				if (!activeIds.has(workspaceId)) {
+					workspaces.delete(workspaceId);
+				}
+			}
+			await Promise.all(
+				managed.map(async (entry) => {
+					if (!entry.workspacePath) {
+						return;
+					}
+					await runWorkspaceReconcile(ensureWorkspace(entry));
+				}),
+			);
+		})().finally(() => {
+			managedReconcileInFlight = null;
+		});
+		managedReconcileInFlight = promise;
+		return promise;
 	};
 
 	return {
 		start: () => {
-			for (const managed of deps.listManagedWorkspaces()) {
-				const workspace = ensureWorkspace(managed.workspaceId, managed.workspacePath, managed.terminalManager);
-				if (!workspace) continue;
-				startPolling(workspace);
-				void reconcileWorkspace(workspace, deps).catch(() => {});
+			if (pollTimer) {
+				return;
 			}
+			stopped = false;
+			void reconcileAll().catch(() => {});
+			pollTimer = setInterval(() => {
+				void reconcileAll().catch(() => {});
+			}, AUTOMATION_POLL_INTERVAL_MS);
+			pollTimer.unref();
 		},
 		stop: () => {
-			for (const workspace of workspaces.values()) {
-				if (workspace.pollTimer) {
-					clearInterval(workspace.pollTimer);
-					workspace.pollTimer = null;
-				}
+			stopped = true;
+			if (pollTimer) {
+				clearInterval(pollTimer);
+				pollTimer = null;
 			}
 			workspaces.clear();
 		},
 		reconcileWorkspace: async (workspaceId: string) => {
-			const workspace = workspaces.get(workspaceId);
-			if (!workspace) return;
-			await reconcileWorkspace(workspace, deps);
+			if (stopped) {
+				return;
+			}
+			const managed = (await resolvedDeps.listManagedWorkspaces()).find(
+				(entry) => entry.workspaceId === workspaceId,
+			);
+			if (!managed?.workspacePath) {
+				workspaces.delete(workspaceId);
+				return;
+			}
+			await runWorkspaceReconcile(ensureWorkspace(managed));
 		},
+		reconcileAll,
 	};
 }

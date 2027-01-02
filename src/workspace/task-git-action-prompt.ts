@@ -16,7 +16,9 @@
 //   user's ability to re-trigger the prompt after a failed first attempt.
 // A failed send releases the record so the auto path can retry, matching
 // the pre-AUTOGIT client-side behavior.
+import type { RuntimeConfigState } from "../config/runtime-config";
 import type { RuntimeBoardCard, RuntimeBoardData, RuntimeTaskGitActionPromptAction } from "../core/api-contract";
+import { interpolateTemplate } from "../core/prompt-template-interpolation";
 import { findTaskLocation } from "../core/task-board-mutations";
 import { mutateWorkspaceState } from "../state/workspace-state";
 import { logWorkspaceEvent } from "./workspace-logger";
@@ -152,4 +154,24 @@ export async function releaseTaskGitActionPrompt(input: {
 		);
 		return false;
 	}
+}
+
+/** Build the same configured git-action prompt used by the browser path. */
+export function buildServerTaskGitActionPrompt(
+	action: RuntimeTaskGitActionPromptAction,
+	baseRef: string,
+	config: Pick<
+		RuntimeConfigState,
+		"commitPromptTemplate" | "openPrPromptTemplate" | "commitPromptTemplateDefault" | "openPrPromptTemplateDefault"
+	>,
+): string {
+	const template =
+		action === "commit"
+			? config.commitPromptTemplate?.trim() ||
+				config.commitPromptTemplateDefault?.trim() ||
+				"Handle this commit action using the provided git context."
+			: config.openPrPromptTemplate?.trim() ||
+				config.openPrPromptTemplateDefault?.trim() ||
+				"Handle this pull request action using the provided git context.";
+	return interpolateTemplate(template, { base_ref: baseRef });
 }

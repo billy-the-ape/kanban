@@ -34,7 +34,7 @@ import {
 	getKanbanRuntimeTls,
 	isKanbanRemoteHost,
 } from "../core/runtime-endpoint";
-import { completeTaskAndGetReadyLinkedTaskIds } from "../core/task-board-mutations";
+import { completeTaskAndGetReadyLinkedTaskIds, moveTaskToColumn } from "../core/task-board-mutations";
 import { prepareAutoMergeArming } from "../pr-tracking/auto-merge-arming";
 import { registerAutoMergeConsumer } from "../pr-tracking/auto-merge-eligibility";
 import { createAutoMergeExecutor } from "../pr-tracking/auto-merge-executor";
@@ -101,6 +101,9 @@ import { createPreviewChecksApi, type PreviewCheckWriterIdentity } from "../trpc
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
+import { evaluateDependentsUnlock, readTaskDeliveryReceipt } from "../workspace/git-delivery";
+import { buildServerTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
+import { runTaskWorkspaceMaintenance } from "../workspace/task-workspace-maintenance";
 import { resolveTaskCwd } from "../workspace/task-worktree";
 import { getWebUiDir, normalizeRequestPath, readAsset } from "./assets";
 import { boardFramePolicyHeader, handleHttpRequest, handleSocketUpgrade } from "./middleware";
@@ -1530,11 +1533,145 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// BE-01: server-owned task lifecycle automation. Operates autonomously
 	// across all managed workspaces with zero connected frontend clients.
 	const lifecycleAutomation = createTaskLifecycleAutomationService({
-		listManagedWorkspaces: () => deps.workspaceRegistry.listManagedWorkspaces(),
-		getClineService: (workspaceId) => clineTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,
+		listManagedWorkspaces: async () => {
+			const entries = await listWorkspaceIndexEntries();
+			return await Promise.all(
+				entries.map(async (entry) => ({
+					workspaceId: entry.workspaceId,
+					workspacePath: entry.repoPath,
+					terminalManager: await deps.ensureTerminalManagerForWorkspace(entry.workspaceId, entry.repoPath),
+				})),
+			);
+		},
+		getClineService: async (workspace) => {
+			try {
+				return await getScopedClineTaskSessionService(workspace);
+			} catch {
+				return null;
+			}
+		},
 		getPrConsumerRegistry: () => getPrTrackingState().registry,
-		onStateChanged: (workspaceId, workspacePath) => {
-			void deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath);
+		loadBoard: async (workspace) => await loadWorkspaceBoardById(workspace.workspaceId),
+		moveCard: async (workspace, taskId, targetColumnId) => {
+			const result = await mutateWorkspaceState<void>(workspace.workspacePath, (state) => {
+				const moved = moveTaskToColumn(state.board, taskId, targetColumnId, { insertAtTop: true });
+				return { board: moved.moved ? moved.board : state.board, value: undefined, save: moved.moved };
+			});
+			return result.saved ? result.state.board : null;
+		},
+		buildPrompt: async (workspace, card, action) => {
+			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(workspace);
+			return buildServerTaskGitActionPrompt(action, card.baseRef, config);
+		},
+		sendPrompt: async (workspace, taskId, agentId, prompt) => {
+			const scope = { workspaceId: workspace.workspaceId, workspacePath: workspace.workspacePath };
+			const runtimeApi = buildRuntimeApi();
+			try {
+				const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(scope);
+				const resolvedAgentId = agentId ?? config.selectedAgentId ?? null;
+				if (resolvedAgentId === "cline") {
+					const response = await runtimeApi.sendTaskChatMessage(scope, {
+						taskId,
+						text: prompt,
+						mode: "act",
+						source: "automated",
+					});
+					return response.ok
+						? { status: "sent" }
+						: { status: "failed", error: response.error ?? "Task chat session is not running." };
+				}
+				const typed = await runtimeApi.sendTaskSessionInput(scope, {
+					taskId,
+					text: prompt,
+					appendNewline: false,
+					paste: true,
+				});
+				if (!typed.ok) {
+					return { status: "failed", error: typed.error ?? "Task session is not running." };
+				}
+				await new Promise<void>((resolve) => setTimeout(resolve, 200));
+				const submitted = await runtimeApi.sendTaskSessionInput(scope, {
+					taskId,
+					text: "\r",
+					appendNewline: false,
+				});
+				return submitted.ok
+					? { status: "sent" }
+					: { status: "failed", error: submitted.error ?? "Could not submit the git-action prompt." };
+			} catch (error) {
+				return {
+					status: "unknown",
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
+		completeTask: async (workspace, taskId) => {
+			const scope = { workspaceId: workspace.workspaceId, workspacePath: workspace.workspacePath };
+			let readyTaskIds: string[] = [];
+			await mutateWorkspaceState<void>(workspace.workspacePath, (state) => {
+				const result = completeTaskAndGetReadyLinkedTaskIds(state.board, taskId);
+				readyTaskIds = result.readyTaskIds;
+				return { board: result.board, value: undefined, save: result.moved };
+			});
+			const [terminalManager, clineService] = await Promise.all([
+				deps.ensureTerminalManagerForWorkspace(scope.workspaceId, scope.workspacePath),
+				getScopedClineTaskSessionService(scope).catch(() => null),
+			]);
+			await Promise.all([
+				Promise.resolve(terminalManager.stopTaskSession(taskId)),
+				clineService ? clineService.stopTaskSession(taskId) : Promise.resolve(null),
+			]);
+			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(scope);
+			if (config.taskDispatchPolicy?.enabled) {
+				await buildRuntimeApi().dispatchReadyTasks(scope);
+			} else if (readyTaskIds.length > 0) {
+				const receipt = await readTaskDeliveryReceipt(taskId);
+				const unlock = evaluateDependentsUnlock(config.gitDeliveryPolicy, receipt);
+				if (unlock.allowed) {
+					const board = await loadWorkspaceBoardById(scope.workspaceId);
+					for (const readyTaskId of readyTaskIds) {
+						const card = board.columns
+							.flatMap((column) => column.cards)
+							.find((entry) => entry.id === readyTaskId);
+						if (!card) {
+							continue;
+						}
+						await buildRuntimeApi().startTaskSession(scope, {
+							taskId: readyTaskId,
+							baseRef: card.baseRef,
+							prompt: card.prompt,
+							taskTitle: card.title,
+							agentId: card.agentId,
+							startInPlanMode: card.startInPlanMode,
+							images: card.images,
+							clineSettings: card.clineSettings,
+						});
+					}
+				}
+			}
+			if (config.gitDeliveryPolicy?.enabled) {
+				const board = await loadWorkspaceBoardById(scope.workspaceId);
+				await runTaskWorkspaceMaintenance({
+					repoPath: scope.workspacePath,
+					board,
+					readDeliveryReceipt: readTaskDeliveryReceipt,
+					isTaskWriterActive: async (id) => await probeTaskWriterActive(scope.workspaceId, id),
+					stopTaskPreview: async (id) => {
+						const outcome = await stopPreviewsForTask(
+							{ workspaceId: scope.workspaceId, workspacePath: scope.workspacePath },
+							id,
+						);
+						return { released: outcome.released, reason: outcome.reason };
+					},
+				});
+			}
+			return await loadWorkspaceBoardById(scope.workspaceId);
+		},
+		onStateChanged: (workspace) => {
+			void deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(
+				workspace.workspaceId,
+				workspace.workspacePath,
+			);
 		},
 	});
 	lifecycleAutomation.start();

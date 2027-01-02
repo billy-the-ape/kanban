@@ -545,8 +545,10 @@ export function moveTaskToColumn(
 	board: RuntimeBoardData,
 	taskId: string,
 	targetColumnId: RuntimeBoardColumnId,
-	now: number = Date.now(),
+	nowOrOptions: number | { now?: number; insertAtTop?: boolean } = Date.now(),
 ): RuntimeMoveTaskResult {
+	const now = typeof nowOrOptions === "number" ? nowOrOptions : (nowOrOptions.now ?? Date.now());
+	const insertAtTop = typeof nowOrOptions === "object" && nowOrOptions.insertAtTop === true;
 	const normalizedTaskId = taskId.trim();
 	if (!normalizedTaskId) {
 		return {
@@ -619,7 +621,7 @@ export function moveTaskToColumn(
 		delete movedTask.manualReopenAt;
 	}
 	const targetCards =
-		targetColumnId === "trash" || targetColumnId === "done"
+		targetColumnId === "trash" || targetColumnId === "done" || insertAtTop
 			? [movedTask, ...targetColumn.cards]
 			: [...targetColumn.cards, movedTask];
 
