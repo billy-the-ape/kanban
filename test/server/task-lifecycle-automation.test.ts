@@ -105,7 +105,7 @@ function makeGitDeliveryPolicy(enabled: boolean): RuntimeGitDeliveryPolicy {
 	};
 }
 
-function makeDeliveryReceipt(taskId: string, status: "delivered" | "no_op"): RuntimeGitDeliveryReceipt {
+function makeDeliveryReceipt(taskId: string, status: RuntimeGitDeliveryReceipt["status"]): RuntimeGitDeliveryReceipt {
 	return {
 		taskId,
 		workspaceId: "ws",
@@ -119,7 +119,7 @@ function makeDeliveryReceipt(taskId: string, status: "delivered" | "no_op"): Run
 		taskCommitSha: status === "delivered" ? "task-sha" : null,
 		integratedSha: status === "delivered" ? "integrated-sha" : null,
 		status,
-		stage: status === "delivered" ? "pushed" : "staged",
+		stage: status === "delivered" ? "pushed" : status === "no_op" ? "staged" : "validated",
 		policy: makeGitDeliveryPolicy(true),
 		commitMessageSource: null,
 		stagedPaths: [],
@@ -260,7 +260,10 @@ describe("task lifecycle automation", () => {
 				const harness = createHarness(
 					makeBoard({ review: [card] }),
 					{ [taskId]: makeSession(taskId, { state: "failed", reviewReason: "error" }) },
-					{ changedFiles: mode === "commit" ? 1 : 0, hasCommittedChanges: mode === "pr" ? true : null },
+					{
+						changedFiles: mode === "commit" ? 1 : 0,
+						hasCommittedChanges: mode === "pr" ? true : null,
+					},
 					{
 						gitDeliveryPolicy: makeGitDeliveryPolicy(true),
 						deliveryReceipt: makeDeliveryReceipt(taskId, status),
@@ -293,6 +296,52 @@ describe("task lifecycle automation", () => {
 		await service.reconcileWorkspace("ws");
 		expect(getTaskColumn(harness.state.board, "task-commit")).toBe("review");
 		expect(harness.sendPromptCalls).toHaveLength(0);
+		expect(harness.startTaskDeliveryCalls).toHaveLength(0);
+	});
+
+	it("backs off repeated deterministic delivery failures across reconciliation passes", async () => {
+		const card = makeCard("task-delivery-failure", { autoReviewEnabled: true, autoReviewMode: "commit" });
+		const harness = createHarness(
+			makeBoard({ review: [card] }),
+			{
+				"task-delivery-failure": makeSession("task-delivery-failure", {
+					state: "failed",
+					reviewReason: "error",
+				}),
+			},
+			{ changedFiles: 1, hasCommittedChanges: null },
+			{ gitDeliveryPolicy: makeGitDeliveryPolicy(true) },
+		);
+		harness.deps.startTaskDelivery = async (_workspace, taskId) => {
+			harness.startTaskDeliveryCalls.push(taskId);
+			return { ok: false, receipt: null, error: "persistent delivery failure" };
+		};
+		const service = createTaskLifecycleAutomationService(harness.deps);
+
+		await service.reconcileWorkspace("ws");
+		await service.reconcileWorkspace("ws");
+		await service.reconcileWorkspace("ws");
+		expect(harness.startTaskDeliveryCalls).toEqual(["task-delivery-failure"]);
+		expect(harness.sendPromptCalls).toHaveLength(0);
+	});
+
+	it("honors durable failed-receipt backoff after a service restart", async () => {
+		const taskId = "task-delivery-restart";
+		const card = makeCard(taskId, { autoReviewEnabled: true, autoReviewMode: "commit" });
+		const receipt: RuntimeGitDeliveryReceipt = {
+			...makeDeliveryReceipt(taskId, "failed"),
+			updatedAt: Date.now(),
+		};
+		const harness = createHarness(
+			makeBoard({ review: [card] }),
+			{ [taskId]: makeSession(taskId, { state: "failed", reviewReason: "error" }) },
+			{ changedFiles: 1, hasCommittedChanges: null },
+			{ gitDeliveryPolicy: makeGitDeliveryPolicy(true) },
+		);
+		harness.deps.readDeliveryReceipt = async () => receipt;
+		const service = createTaskLifecycleAutomationService(harness.deps);
+
+		await service.reconcileWorkspace("ws");
 		expect(harness.startTaskDeliveryCalls).toHaveLength(0);
 	});
 

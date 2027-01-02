@@ -31,6 +31,8 @@ import {
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 
 const AUTOMATION_POLL_INTERVAL_MS = 5_000;
+const DELIVERY_RETRY_BASE_MS = 60_000;
+const DELIVERY_RETRY_MAX_MS = 900_000;
 
 export interface AutomationWorkspaceRef {
 	workspaceId: string;
@@ -111,10 +113,16 @@ export interface TaskLifecycleAutomationService {
 	reconcileAll: () => Promise<void>;
 }
 
+interface DeliveryRetryState {
+	failures: number;
+	nextRetryAt: number;
+}
+
 interface AutomationWorkspace extends AutomationWorkspaceRef {
 	terminalManager: AutomationTerminalManager;
 	board: RuntimeBoardData;
 	inFlight: Promise<void> | null;
+	deliveryRetries: Map<string, DeliveryRetryState>;
 }
 
 interface ResolvedTaskLifecycleAutomationDependencies extends TaskLifecycleAutomationDependencies {
@@ -197,6 +205,49 @@ function hasEligibleGitChanges(metadata: TaskGitMetadata | null, action: Runtime
 	}
 	// PR #196: Auto PR may deliver either dirty or already-committed work.
 	return metadata.changedFiles > 0 || metadata.hasCommittedChanges === true;
+}
+
+function deliveryRetryKey(taskId: string, mode: RuntimeTaskAutoReviewMode): string {
+	return `${taskId}:${mode}`;
+}
+
+function deliveryRetryDelay(failures: number): number {
+	const exponent = Math.min(4, Math.max(0, failures - 1));
+	return Math.min(DELIVERY_RETRY_MAX_MS, DELIVERY_RETRY_BASE_MS * 2 ** exponent);
+}
+
+function isDeliveryRetryBlocked(
+	workspace: AutomationWorkspace,
+	card: RuntimeBoardCard,
+	mode: RuntimeTaskAutoReviewMode,
+	receipt: RuntimeGitDeliveryReceipt | null,
+	now: number,
+): boolean {
+	const key = deliveryRetryKey(card.id, mode);
+	const retry = workspace.deliveryRetries.get(key);
+	if (retry && now < retry.nextRetryAt) {
+		return true;
+	}
+	if (receipt && (receipt.status === "failed" || receipt.status === "paused")) {
+		// The durable receipt preserves backoff across a backend restart.
+		return now < receipt.updatedAt + deliveryRetryDelay(receipt.attempt);
+	}
+	return false;
+}
+
+function recordDeliveryFailure(
+	workspace: AutomationWorkspace,
+	key: string,
+	receipt: RuntimeGitDeliveryReceipt | null,
+): void {
+	const previous = workspace.deliveryRetries.get(key);
+	const failures = previous ? previous.failures + 1 : 1;
+	const attempt = Math.max(failures, receipt?.attempt ?? 0);
+	const updatedAt = receipt?.updatedAt ?? Date.now();
+	workspace.deliveryRetries.set(key, {
+		failures: attempt,
+		nextRetryAt: Math.max(Date.now(), updatedAt) + deliveryRetryDelay(attempt),
+	});
 }
 
 function collectSessionSummaries(
@@ -346,18 +397,27 @@ async function evaluateAndDispatchAutoAction(
 		return;
 	}
 	const metadata = await deps.getGitMetadata(workspace.workspacePath, card);
-	if (!hasEligibleGitChanges(metadata, mode)) {
+	if (!metadata || !hasEligibleGitChanges(metadata, mode)) {
 		return;
 	}
 	if (deterministicDeliveryEnabled) {
+		const retryKey = deliveryRetryKey(card.id, mode);
+		const receipt = await deps.readDeliveryReceipt(card.id);
+		if (isDeliveryRetryBlocked(workspace, card, mode, receipt, Date.now())) {
+			return;
+		}
 		try {
 			const response = await deps.startTaskDelivery(workspace, card.id);
 			await refreshBoard(workspace, deps);
 			if (response.ok && isDeliveryReceiptComplete(response.receipt)) {
+				workspace.deliveryRetries.delete(retryKey);
 				workspace.board = await deps.completeTask(workspace, card.id);
+			} else {
+				recordDeliveryFailure(workspace, retryKey, response.receipt ?? receipt);
 			}
 		} catch {
 			// A failed or uncertain delivery must not fall back to a model prompt.
+			recordDeliveryFailure(workspace, retryKey, receipt);
 		}
 		return;
 	}
@@ -427,6 +487,7 @@ export function createTaskLifecycleAutomationService(
 				terminalManager: managed.terminalManager,
 				board: { columns: [], dependencies: [] },
 				inFlight: null,
+				deliveryRetries: new Map(),
 			};
 			workspaces.set(managed.workspaceId, workspace);
 		}
