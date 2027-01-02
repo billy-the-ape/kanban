@@ -84,7 +84,7 @@ export function registerRecordsCommand(program: Command): void {
 	records
 		.command("project")
 		.description("Get a compact project summary.")
-		.requiredOption("--project-id <id>", "Project/workspace ID.")
+		.option("--project-id <id>", "Project/workspace ID.")
 		.option("--project-path <path>", "Workspace path (alternative to --project-id).")
 		.action(async (options: { projectId?: string; projectPath?: string }) => {
 			await runRecordsCommand(async () => {
@@ -116,6 +116,7 @@ export function registerRecordsCommand(program: Command): void {
 			}
 			return parsed;
 		})
+		.option("--cursor <cursor>", "Pagination cursor from a previous response.")
 		.action(
 			async (options: {
 				query?: string;
@@ -123,6 +124,7 @@ export function registerRecordsCommand(program: Command): void {
 				projectPath?: string;
 				state?: string;
 				limit?: number;
+				cursor?: string;
 			}) => {
 				await runRecordsCommand(async () => {
 					let projectId = options.projectId;
@@ -135,6 +137,7 @@ export function registerRecordsCommand(program: Command): void {
 						query: options.query,
 						projectId,
 						state: options.state as RecordTaskSearchRequest["state"],
+						cursor: options.cursor,
 						...(options.limit !== undefined ? { limit: options.limit } : {}),
 					};
 					return await client.records.searchTasks.query(input);
@@ -160,6 +163,7 @@ export function registerRecordsCommand(program: Command): void {
 				const client = createRuntimeTrpcClient(projectId ?? null);
 				const input: RecordTaskDetailRequest = {
 					taskId: options.taskId,
+					projectId,
 					includeDetail: options.detail ?? false,
 				};
 				return await client.records.getTaskDetail.query(input);
@@ -170,10 +174,10 @@ export function registerRecordsCommand(program: Command): void {
 	records
 		.command("dependencies")
 		.description("Get dependency chain progress.")
-		.requiredOption("--project-id <id>", "Project/workspace ID.")
+		.option("--project-id <id>", "Project/workspace ID.")
 		.option("--project-path <path>", "Workspace path (alternative to --project-id).")
 		.option("--task-ids <ids>", "Comma-separated task IDs for milestone group progress.")
-		.action(async (options: { projectId: string; projectPath?: string; taskIds?: string }) => {
+		.action(async (options: { projectId?: string; projectPath?: string; taskIds?: string }) => {
 			await runRecordsCommand(async () => {
 				let projectId = options.projectId;
 				if (!projectId && options.projectPath) {
@@ -206,20 +210,30 @@ export function registerRecordsCommand(program: Command): void {
 			}
 			return parsed;
 		})
-		.action(async (options: { projectId?: string; projectPath?: string; taskId?: string; limit?: number }) => {
-			await runRecordsCommand(async () => {
-				let projectId = options.projectId;
-				if (!projectId && options.projectPath) {
-					const workspace = await resolveWorkspaceReadOnly(options.projectPath, process.cwd());
-					projectId = workspace.workspaceId;
-				}
-				const client = createRuntimeTrpcClient(projectId ?? null);
-				const input: RecordActivityRequest = {
-					projectId,
-					taskId: options.taskId,
-					...(options.limit !== undefined ? { limit: options.limit } : {}),
-				};
-				return await client.records.getRecentActivity.query(input);
-			});
-		});
+		.option("--cursor <cursor>", "Pagination cursor from a previous response.")
+		.action(
+			async (options: {
+				projectId?: string;
+				projectPath?: string;
+				taskId?: string;
+				limit?: number;
+				cursor?: string;
+			}) => {
+				await runRecordsCommand(async () => {
+					let projectId = options.projectId;
+					if (!projectId && options.projectPath) {
+						const workspace = await resolveWorkspaceReadOnly(options.projectPath, process.cwd());
+						projectId = workspace.workspaceId;
+					}
+					const client = createRuntimeTrpcClient(projectId ?? null);
+					const input: RecordActivityRequest = {
+						projectId,
+						taskId: options.taskId,
+						cursor: options.cursor,
+						...(options.limit !== undefined ? { limit: options.limit } : {}),
+					};
+					return await client.records.getRecentActivity.query(input);
+				});
+			},
+		);
 }

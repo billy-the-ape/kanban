@@ -1843,40 +1843,42 @@ export const runtimeAppRouter = t.router({
 				return await ctx.taskOperationsApi.deleteTask(ctx.workspaceScope, input);
 			}),
 	}),
-	// CLI-01: read-only project and task record interface.
+	// CLI-01: read-only project and task record interface. These procedures are
+	// intentionally unscoped so cross-project CLI queries work without a
+	// workspace header; task detail derives its own project scope internally.
 	records: t.router({
 		listProjects: t.procedure.output(recordProjectsListResponseSchema).query(async ({ ctx }) => {
 			return await ctx.recordsApi.listProjects();
 		}),
-		getProjectSummary: workspaceProcedure
+		getProjectSummary: t.procedure
 			.input(recordProjectSummaryRequestSchema)
 			.output(recordProjectSummaryResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.recordsApi.getProjectSummary(ctx.workspaceScope, input);
+				return await ctx.recordsApi.getProjectSummary(input);
 			}),
-		searchTasks: workspaceProcedure
+		searchTasks: t.procedure
 			.input(recordTaskSearchRequestSchema)
 			.output(recordTaskSearchResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.recordsApi.searchTasks(ctx.workspaceScope, input);
+				return await ctx.recordsApi.searchTasks(input);
 			}),
-		getTaskDetail: workspaceProcedure
+		getTaskDetail: t.procedure
 			.input(recordTaskDetailRequestSchema)
 			.output(recordTaskDetailResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.recordsApi.getTaskDetail(ctx.workspaceScope, input);
+				return await ctx.recordsApi.getTaskDetail(input);
 			}),
-		getDependencyProgress: workspaceProcedure
+		getDependencyProgress: t.procedure
 			.input(recordDependencyProgressRequestSchema)
 			.output(recordDependencyProgressResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.recordsApi.getDependencyProgress(ctx.workspaceScope, input);
+				return await ctx.recordsApi.getDependencyProgress(input);
 			}),
-		getRecentActivity: workspaceProcedure
+		getRecentActivity: t.procedure
 			.input(recordActivityRequestSchema)
 			.output(recordActivityResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.recordsApi.getRecentActivity(ctx.workspaceScope, input);
+				return await ctx.recordsApi.getRecentActivity(input);
 			}),
 	}),
 });

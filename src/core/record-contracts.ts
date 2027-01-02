@@ -53,14 +53,15 @@ export const recordProjectSummarySchema = z.object({
 		trash: z.number(),
 		total: z.number(),
 	}),
-	/** Compact progress indicators. */
+	/** Compact progress indicators. Null counts mean evidence was unavailable. */
 	progress: z.object({
-		activeCount: z.number(),
-		blockedCount: z.number(),
-		failedCount: z.number(),
-		needsAttentionCount: z.number(),
+		activeCount: z.number().nullable(),
+		blockedCount: z.number().nullable(),
+		failedCount: z.number().nullable(),
+		needsAttentionCount: z.number().nullable(),
+		error: z.string().nullable(),
 	}),
-	/** Items needing attention (compact list, bounded). */
+	/** Items needing attention (compact list, bounded). Null means evidence was unavailable. */
 	attentionItems: z
 		.array(
 			z.object({
@@ -70,7 +71,8 @@ export const recordProjectSummarySchema = z.object({
 				reason: z.string().nullable(),
 			}),
 		)
-		.max(20),
+		.max(20)
+		.nullable(),
 	provenance: recordProvenanceSchema,
 	error: z.string().nullable(),
 });
@@ -129,6 +131,8 @@ export type RecordTaskSearchResponse = z.infer<typeof recordTaskSearchResponseSc
 
 export const recordTaskDetailRequestSchema = z.object({
 	taskId: z.string().min(1),
+	/** Optional project restriction; without it, all managed projects are searched. */
+	projectId: z.string().min(1).optional(),
 	/** Include detailed evidence (transcripts, diagnostics sections). Default: compact. */
 	includeDetail: z.boolean().optional().default(false),
 });
@@ -179,7 +183,7 @@ export const recordTaskDetailSchema = z.object({
 			active: z.boolean(),
 		})
 		.nullable(),
-	/** Worktree state. */
+	/** Worktree state. Null means the workspace evidence could not be read. */
 	worktree: z
 		.object({
 			path: z.string().nullable(),
@@ -189,6 +193,7 @@ export const recordTaskDetailSchema = z.object({
 			changedFiles: z.number().nullable(),
 		})
 		.nullable(),
+	worktreeError: z.string().nullable(),
 	/** Timestamps. */
 	timestamps: z.object({
 		createdAt: z.number(),
@@ -199,13 +204,18 @@ export const recordTaskDetailSchema = z.object({
 		.object({
 			status: z.string().nullable(),
 			receipt: z.record(z.string(), z.unknown()).nullable(),
+			error: z.string().nullable(),
 		})
 		.nullable(),
-	/** Review results. */
+	/** Review results and verification evidence. */
 	review: z
 		.object({
 			status: z.string().nullable(),
 			result: z.record(z.string(), z.unknown()).nullable(),
+			verification: z.record(z.string(), z.unknown()).nullable(),
+			resultMatchesTree: z.boolean().nullable(),
+			warnings: z.array(z.string()),
+			error: z.string().nullable(),
 		})
 		.nullable(),
 	/** Linked PRs. */
@@ -218,10 +228,11 @@ export const recordTaskDetailSchema = z.object({
 		}),
 	),
 	provenance: recordProvenanceSchema,
-	/** Detailed evidence (only when includeDetail=true). */
+	/** Detailed evidence (only when includeDetail=true). Null means detail was not requested. */
 	detail: z
 		.object({
 			diagnostics: z.record(z.string(), z.unknown()).nullable(),
+			diagnosticsError: z.string().nullable(),
 			transcriptPreview: z
 				.array(
 					z.object({
@@ -232,6 +243,7 @@ export const recordTaskDetailSchema = z.object({
 					}),
 				)
 				.nullable(),
+			transcriptError: z.string().nullable(),
 		})
 		.nullable(),
 	error: z.string().nullable(),
@@ -309,7 +321,16 @@ export const recordActivityItemSchema = z.object({
 	id: z.string(),
 	taskId: z.string().nullable(),
 	projectId: z.string().nullable(),
-	type: z.enum(["session_start", "session_end", "task_created", "task_moved", "delivery", "review", "pr_linked"]),
+	type: z.enum([
+		"session_start",
+		"session_updated",
+		"session_end",
+		"task_created",
+		"task_moved",
+		"delivery",
+		"review",
+		"pr_linked",
+	]),
 	timestamp: z.number(),
 	description: z.string(),
 	source: z.string(),
