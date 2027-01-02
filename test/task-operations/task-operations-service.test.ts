@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
 	RuntimeBoardCard,
 	RuntimeBoardData,
+	RuntimeTaskPullRequest,
 	RuntimeTaskSessionStartResponse,
 	RuntimeTaskSessionStopResponse,
 	RuntimeWorkspaceStateResponse,
@@ -18,6 +19,16 @@ import {
 } from "../../src/task-operations/task-operations-service";
 
 const scope: TaskOperationScope = { workspaceId: "ws-1", workspacePath: "/repo" };
+
+const PR_LINK: RuntimeTaskPullRequest = {
+	provider: "github",
+	host: "github.com",
+	repository: "cline/kanban",
+	number: 49,
+	url: "https://github.com/cline/kanban/pull/49",
+	source: "agent_tool",
+	createdAt: 1_700_000_000_000,
+};
 
 function createCard(id: string): RuntimeBoardCard {
 	return {
@@ -112,6 +123,7 @@ function createHarness(initialBoard: RuntimeBoardData): Harness {
 	const deps: TaskOperationsApiDependencies = {
 		mutateWorkspaceState,
 		loadWorkspaceStateSnapshot: async () => snapshot(),
+		getSelectedAgentId: async () => null,
 		startTaskSession,
 		stopTaskSession,
 		returnQueuedTaskToBacklog,
@@ -276,6 +288,40 @@ describe("task-operations service", () => {
 		const result = await harness.api.completeTask(scope, { taskId: "t1" });
 		expect(result.ok).toBe(true);
 		expect(result.moved).toBe(false);
+	});
+
+	it("completeTask refuses a PR-gated card without stopping or dispatching", async () => {
+		const card: RuntimeBoardCard = {
+			...createCard("t1"),
+			autoFinishOnMerge: true,
+			pullRequests: [PR_LINK],
+		};
+		const harness = createHarness(createBoard({ review: [card] }));
+		const result = await harness.api.completeTask(scope, { taskId: "t1" });
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("legacy completion is gated");
+		expect(harness.getBoard().columns.find((c) => c.id === "review")?.cards).toHaveLength(1);
+		expect(harness.mocks.stopTaskSession).not.toHaveBeenCalled();
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
+		expect(harness.mocks.runTaskWorkspaceMaintenance).not.toHaveBeenCalled();
+	});
+
+	it("missing task ids fail without session stops or worktree cleanup", async () => {
+		const harness = createHarness(createBoard());
+		const completed = await harness.api.completeTask(scope, { taskId: "missing" });
+		const discarded = await harness.api.discardTask(scope, { taskId: "missing" });
+		const deleted = await harness.api.deleteTask(scope, { taskId: "missing" });
+		expect(completed).toMatchObject({ ok: false, moved: false });
+		expect(discarded).toMatchObject({ ok: false, moved: false, cleanup: null });
+		expect(deleted).toMatchObject({ ok: false, deleted: false, cleanup: null });
+		expect(completed.error).toContain("not found");
+		expect(discarded.error).toContain("not found");
+		expect(deleted.error).toContain("not found");
+		expect(harness.getRevision()).toBe(0);
+		expect(harness.mocks.stopTaskSession).not.toHaveBeenCalled();
+		expect(harness.mocks.deleteWorktree).not.toHaveBeenCalled();
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
+		expect(harness.mocks.runTaskWorkspaceMaintenance).not.toHaveBeenCalled();
 	});
 
 	it("discardTask moves to Trash, stops the session, and cleans up the worktree", async () => {
