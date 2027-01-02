@@ -1559,6 +1559,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			});
 			return result.saved ? result.state.board : null;
 		},
+		getGitDeliveryPolicy: async (workspace) => {
+			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(workspace);
+			return config.gitDeliveryPolicy ?? null;
+		},
+		startTaskDelivery: async (workspace, taskId) => {
+			const scope = { workspaceId: workspace.workspaceId, workspacePath: workspace.workspacePath };
+			return await buildRuntimeApi().startTaskDelivery(scope, { taskId });
+		},
 		buildPrompt: async (workspace, card, action) => {
 			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(workspace);
 			return buildServerTaskGitActionPrompt(action, card.baseRef, config);

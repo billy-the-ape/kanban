@@ -9,8 +9,10 @@ import type {
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
+	RuntimeGitDeliveryPolicy,
 	RuntimeGitDeliveryReceipt,
 	RuntimeTaskAutoReviewMode,
+	RuntimeTaskDeliveryStartResponse,
 	RuntimeTaskGitActionPromptAction,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
@@ -85,6 +87,8 @@ export interface TaskLifecycleAutomationDependencies {
 	}) => Promise<boolean>;
 	/** Test seam; production uses the durable delivery receipt. */
 	readDeliveryReceipt?: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
+	getGitDeliveryPolicy: (workspace: AutomationWorkspaceRef) => Promise<RuntimeGitDeliveryPolicy | null>;
+	startTaskDelivery: (workspace: AutomationWorkspaceRef, taskId: string) => Promise<RuntimeTaskDeliveryStartResponse>;
 	buildPrompt: (
 		workspace: AutomationWorkspaceRef,
 		card: RuntimeBoardCard,
@@ -270,6 +274,7 @@ async function evaluateAutoCompletion(
 	workspace: AutomationWorkspace,
 	sessions: Record<string, RuntimeTaskSessionSummary>,
 	deps: ResolvedTaskLifecycleAutomationDependencies,
+	deterministicDeliveryEnabled: boolean,
 ): Promise<void> {
 	const registry = deps.getPrConsumerRegistry();
 	const board = workspace.board;
@@ -289,6 +294,10 @@ async function evaluateAutoCompletion(
 			const receipt = await deps.readDeliveryReceipt(card.id);
 			if (isDeliveryReceiptComplete(receipt)) {
 				workspace.board = await deps.completeTask(workspace, card.id);
+				continue;
+			}
+			// B-5.1: deterministic delivery never treats a clean tree as completion evidence.
+			if (deterministicDeliveryEnabled) {
 				continue;
 			}
 			const mode = resolveAutoReviewMode(card);
@@ -316,6 +325,7 @@ async function evaluateAndDispatchAutoAction(
 	card: RuntimeBoardCard,
 	sessions: Record<string, RuntimeTaskSessionSummary>,
 	deps: ResolvedTaskLifecycleAutomationDependencies,
+	deterministicDeliveryEnabled: boolean,
 ): Promise<void> {
 	if (getTaskColumnId(workspace.board, card.id) !== "review" || !isTaskAutoReviewEnabled(card)) {
 		return;
@@ -332,11 +342,23 @@ async function evaluateAndDispatchAutoAction(
 		return;
 	}
 	const summary = sessions[card.id];
-	if (isPromptDispatchBlocked(summary)) {
+	if (!deterministicDeliveryEnabled && isPromptDispatchBlocked(summary)) {
 		return;
 	}
 	const metadata = await deps.getGitMetadata(workspace.workspacePath, card);
 	if (!hasEligibleGitChanges(metadata, mode)) {
+		return;
+	}
+	if (deterministicDeliveryEnabled) {
+		try {
+			const response = await deps.startTaskDelivery(workspace, card.id);
+			await refreshBoard(workspace, deps);
+			if (response.ok && isDeliveryReceiptComplete(response.receipt)) {
+				workspace.board = await deps.completeTask(workspace, card.id);
+			}
+		} catch {
+			// A failed or uncertain delivery must not fall back to a model prompt.
+		}
 		return;
 	}
 	const prompt = await deps.buildPrompt(workspace, card, mode);
@@ -376,11 +398,13 @@ async function reconcileWorkspace(
 	await refreshBoard(workspace, deps);
 	const clineService = await deps.getClineService(workspace).catch(() => null);
 	const sessions = collectSessionSummaries(workspace, clineService);
+	const gitDeliveryPolicy = await deps.getGitDeliveryPolicy(workspace);
+	const deterministicDeliveryEnabled = gitDeliveryPolicy?.enabled === true;
 	await evaluateCardTransitions(workspace, sessions, deps);
-	await evaluateAutoCompletion(workspace, sessions, deps);
+	await evaluateAutoCompletion(workspace, sessions, deps, deterministicDeliveryEnabled);
 	const reviewCards = workspace.board.columns.find((column) => column.id === "review")?.cards ?? [];
 	for (const card of reviewCards) {
-		await evaluateAndDispatchAutoAction(workspace, card, sessions, deps);
+		await evaluateAndDispatchAutoAction(workspace, card, sessions, deps, deterministicDeliveryEnabled);
 	}
 	deps.onStateChanged(workspace);
 }

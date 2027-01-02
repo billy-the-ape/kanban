@@ -4,6 +4,8 @@ import type {
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
+	RuntimeGitDeliveryPolicy,
+	RuntimeGitDeliveryReceipt,
 	RuntimeTaskPullRequest,
 	RuntimeTaskSessionSummary,
 } from "../../src/core/api-contract";
@@ -90,6 +92,50 @@ function createPullRequest(): RuntimeTaskPullRequest {
 	};
 }
 
+function makeGitDeliveryPolicy(enabled: boolean): RuntimeGitDeliveryPolicy {
+	return {
+		enabled,
+		remote: "origin",
+		destinationBranch: null,
+		pushRequired: enabled,
+		protectedBranches: [],
+		integrationStrategy: "fast_forward",
+		requirePullRequest: false,
+		pullRequestBaseBranch: null,
+	};
+}
+
+function makeDeliveryReceipt(taskId: string, status: "delivered" | "no_op"): RuntimeGitDeliveryReceipt {
+	return {
+		taskId,
+		workspaceId: "ws",
+		repoPath: "/repo",
+		worktreePath: "/tmp/task",
+		baseRef: "main",
+		baseSha: null,
+		destinationBranch: "main",
+		remote: "origin",
+		remoteBranchSha: null,
+		taskCommitSha: status === "delivered" ? "task-sha" : null,
+		integratedSha: status === "delivered" ? "integrated-sha" : null,
+		status,
+		stage: status === "delivered" ? "pushed" : "staged",
+		policy: makeGitDeliveryPolicy(true),
+		commitMessageSource: null,
+		stagedPaths: [],
+		excludedPaths: [],
+		reviewOutcome: null,
+		verificationPassed: null,
+		candidateTreeHash: null,
+		combinedVerificationPassed: null,
+		pr: { status: "not_required", number: null, url: null, error: null },
+		evidence: [],
+		attempt: 1,
+		startedAt: 1,
+		updatedAt: 2,
+	};
+}
+
 function addPullRequest(board: RuntimeBoardData, taskId: string): RuntimeBoardData {
 	return {
 		...board,
@@ -106,9 +152,15 @@ function createHarness(
 	board: RuntimeBoardData,
 	sessions: Record<string, RuntimeTaskSessionSummary>,
 	metadata: TaskGitMetadata | null,
+	options: {
+		gitDeliveryPolicy?: RuntimeGitDeliveryPolicy | null;
+		deliveryReceipt?: RuntimeGitDeliveryReceipt | null;
+	} = {},
 ) {
 	const state = { board, sessions, metadata };
+	let deliveryReceipt: RuntimeGitDeliveryReceipt | null = null;
 	const sendPromptCalls: Array<{ taskId: string; agentId: string | null; prompt: string }> = [];
+	const startTaskDeliveryCalls: string[] = [];
 	const terminalManager: AutomationTerminalManager = {
 		listSummaries: () => Object.values(state.sessions),
 		getSummary: (taskId) => state.sessions[taskId] ?? null,
@@ -141,7 +193,13 @@ function createHarness(
 			}
 			return result.changed;
 		},
-		readDeliveryReceipt: async () => null,
+		readDeliveryReceipt: async () => deliveryReceipt,
+		getGitDeliveryPolicy: async () => options.gitDeliveryPolicy ?? null,
+		startTaskDelivery: async (_workspace, taskId) => {
+			startTaskDeliveryCalls.push(taskId);
+			deliveryReceipt = options.deliveryReceipt ?? null;
+			return { ok: true, receipt: deliveryReceipt, error: null };
+		},
 		buildPrompt: async () => "configured prompt",
 		sendPrompt: async (_workspace, taskId, agentId, prompt) => {
 			sendPromptCalls.push({ taskId, agentId, prompt });
@@ -154,7 +212,7 @@ function createHarness(
 		},
 		onStateChanged: () => {},
 	};
-	return { state, deps, sendPromptCalls };
+	return { state, deps, sendPromptCalls, startTaskDeliveryCalls };
 }
 
 describe("task lifecycle automation", () => {
@@ -192,6 +250,50 @@ describe("task lifecycle automation", () => {
 
 		await service.reconcileWorkspace("ws");
 		expect(getTaskColumn(harness.state.board, "task-commit")).toBe("done");
+	});
+
+	for (const mode of ["commit", "pr"] as const) {
+		for (const status of ["delivered", "no_op"] as const) {
+			it(`runs deterministic Auto ${mode} delivery and completes on a ${status} receipt`, async () => {
+				const taskId = `task-${mode}-${status}`;
+				const card = makeCard(taskId, { autoReviewEnabled: true, autoReviewMode: mode });
+				const harness = createHarness(
+					makeBoard({ review: [card] }),
+					{ [taskId]: makeSession(taskId, { state: "failed", reviewReason: "error" }) },
+					{ changedFiles: mode === "commit" ? 1 : 0, hasCommittedChanges: mode === "pr" ? true : null },
+					{
+						gitDeliveryPolicy: makeGitDeliveryPolicy(true),
+						deliveryReceipt: makeDeliveryReceipt(taskId, status),
+					},
+				);
+				const service = createTaskLifecycleAutomationService(harness.deps);
+
+				await service.reconcileWorkspace("ws");
+				expect(harness.startTaskDeliveryCalls).toEqual([taskId]);
+				expect(harness.sendPromptCalls).toHaveLength(0);
+				expect(getTaskColumn(harness.state.board, taskId)).toBe("done");
+			});
+		}
+	}
+
+	it("does not complete from a clean tree when deterministic delivery is enabled", async () => {
+		const card = makeCard("task-commit", {
+			autoReviewEnabled: true,
+			autoReviewMode: "commit",
+			sentGitActionPrompt: { action: "commit", sentAt: 100 },
+		});
+		const harness = createHarness(
+			makeBoard({ review: [card] }),
+			{ "task-commit": makeSession("task-commit") },
+			{ changedFiles: 0, hasCommittedChanges: null },
+			{ gitDeliveryPolicy: makeGitDeliveryPolicy(true) },
+		);
+		const service = createTaskLifecycleAutomationService(harness.deps);
+
+		await service.reconcileWorkspace("ws");
+		expect(getTaskColumn(harness.state.board, "task-commit")).toBe("review");
+		expect(harness.sendPromptCalls).toHaveLength(0);
+		expect(harness.startTaskDeliveryCalls).toHaveLength(0);
 	});
 
 	it("never completes from failed, attention, or interrupted sessions", async () => {
@@ -248,6 +350,8 @@ describe("task lifecycle automation", () => {
 			getPrConsumerRegistry: () => new PrConsumerRegistry(),
 			loadBoard: async () => makeBoard(),
 			moveCard: async () => null,
+			getGitDeliveryPolicy: async () => null,
+			startTaskDelivery: async () => ({ ok: false, receipt: null, error: "Delivery is disabled." }),
 			buildPrompt: async () => "prompt",
 			sendPrompt: async () => ({ status: "sent" }),
 			completeTask: async () => makeBoard(),
