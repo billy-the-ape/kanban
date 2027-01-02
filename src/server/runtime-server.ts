@@ -1229,6 +1229,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(taskScope);
 					return config.selectedAgentId;
 				},
+				loadTaskDispatchConfig: (taskScope) => deps.workspaceRegistry.loadScopedRuntimeConfig(taskScope),
+				readTaskDeliveryReceipt,
 				startTaskSession: runtimeApi.startTaskSession,
 				stopTaskSession: runtimeApi.stopTaskSession,
 				returnQueuedTaskToBacklog: runtimeApi.returnQueuedTaskToBacklog,

@@ -15,10 +15,12 @@
 // so a client disconnect cannot strand completion, cleanup, or successor
 // dispatch.
 
+import type { RuntimeConfigState } from "../config/runtime-config";
 import type {
 	RuntimeAgentId,
 	RuntimeBoardCard,
 	RuntimeBoardData,
+	RuntimeGitDeliveryReceipt,
 	RuntimeTaskCompleteResponse,
 	RuntimeTaskCreateAndStartResponse,
 	RuntimeTaskCreateRequest,
@@ -58,12 +60,15 @@ import type {
 	RuntimeWorkspaceAtomicMutationResponse,
 	RuntimeWorkspaceAtomicMutationResult,
 } from "../state/workspace-state";
+import { evaluateDependentsUnlock } from "../workspace/git-delivery";
 
 /** Workspace scope, structurally identical to the tRPC scope. */
 export interface TaskOperationScope {
 	workspaceId: string;
 	workspacePath: string;
 }
+
+type TaskDispatchConfig = Pick<RuntimeConfigState, "taskDispatchPolicy" | "gitDeliveryPolicy">;
 
 /**
  * Dependencies are wired from the existing runtime/workspace services so the
@@ -79,6 +84,10 @@ export interface TaskOperationsApiDependencies {
 	loadWorkspaceStateSnapshot: (workspaceId: string, workspacePath: string) => Promise<RuntimeWorkspaceStateResponse>;
 	/** Resolve the workspace default agent for PR comment-workflow ownership. */
 	getSelectedAgentId: (scope: TaskOperationScope) => Promise<RuntimeAgentId | null>;
+	/** Read only the policies needed for dependent dispatch after completion. */
+	loadTaskDispatchConfig: (scope: TaskOperationScope) => Promise<TaskDispatchConfig>;
+	/** Read durable delivery evidence for the legacy dependent-unlock fallback. */
+	readTaskDeliveryReceipt: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
 	/** Launch a task session with the existing launch safeguards (capability, recovery, worktree prep). */
 	startTaskSession: (
 		scope: TaskOperationScope,
@@ -178,6 +187,35 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 	const notifyStateChanged = (scope: TaskOperationScope): void => {
 		deps.broadcastRuntimeWorkspaceStateUpdated(scope.workspaceId, scope.workspacePath);
 		deps.broadcastRuntimeProjectsUpdated(scope.workspaceId);
+	};
+
+	const dispatchCompletedTaskDependents = async (
+		scope: TaskOperationScope,
+		taskId: string,
+		readyTaskIds: string[],
+		config: TaskDispatchConfig,
+	): Promise<void> => {
+		if (config.taskDispatchPolicy?.enabled) {
+			deps.runTaskDispatchPass(scope);
+			return;
+		}
+		if (readyTaskIds.length === 0) {
+			return;
+		}
+		const receipt = config.gitDeliveryPolicy?.enabled
+			? await deps.readTaskDeliveryReceipt(taskId).catch(() => null)
+			: null;
+		const unlock = evaluateDependentsUnlock(config.gitDeliveryPolicy, receipt);
+		if (!unlock.allowed) {
+			return;
+		}
+		const board = (await deps.loadWorkspaceStateSnapshot(scope.workspaceId, scope.workspacePath)).board;
+		for (const readyTaskId of readyTaskIds) {
+			const card = findCard(board, readyTaskId);
+			if (card) {
+				await deps.startTaskSession(scope, sessionStartInputFromCard(card));
+			}
+		}
 	};
 
 	const createTask = async (
@@ -390,6 +428,7 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 			const taskId = input.taskId.trim();
 			try {
 				const selectedAgentId = await deps.getSelectedAgentId(scope).catch(() => null);
+				const config = await deps.loadTaskDispatchConfig(scope);
 				const result = await deps.mutateWorkspaceState<RuntimeTaskCompleteResponse>(
 					scope.workspacePath,
 					(state) => {
@@ -447,10 +486,12 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 				if (completed.moved) {
 					notifyStateChanged(scope);
 				}
-				// The server queue owns dependent dispatch. It respects the
-				// delivery-evidence gate and automation policy, and its durable
-				// records survive restarts and client disconnects.
-				deps.runTaskDispatchPass(scope);
+				// The queue owns dependent dispatch when enabled. With the queue
+				// disabled, preserve the legacy unlock-on-completion behavior,
+				// but only for a transition that actually moved the card.
+				if (completed.moved || config.taskDispatchPolicy?.enabled) {
+					await dispatchCompletedTaskDependents(scope, taskId, completed.readyTaskIds, config);
+				}
 				void deps.runTaskWorkspaceMaintenance(scope).catch(() => null);
 				return completed;
 			} catch (error) {

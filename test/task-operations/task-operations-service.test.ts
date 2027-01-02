@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { RuntimeConfigState } from "../../src/config/runtime-config";
 import type {
 	RuntimeBoardCard,
 	RuntimeBoardData,
+	RuntimeGitDeliveryPolicy,
 	RuntimeTaskPullRequest,
 	RuntimeTaskSessionStartResponse,
 	RuntimeTaskSessionStopResponse,
@@ -28,6 +30,17 @@ const PR_LINK: RuntimeTaskPullRequest = {
 	url: "https://github.com/cline/kanban/pull/49",
 	source: "agent_tool",
 	createdAt: 1_700_000_000_000,
+};
+
+const DELIVERY_POLICY: RuntimeGitDeliveryPolicy = {
+	enabled: true,
+	remote: "origin",
+	destinationBranch: null,
+	pushRequired: false,
+	protectedBranches: [],
+	integrationStrategy: "fast_forward",
+	requirePullRequest: false,
+	pullRequestBaseBranch: null,
 };
 
 function createCard(id: string): RuntimeBoardCard {
@@ -75,10 +88,17 @@ interface Harness {
 		deleteWorktree: ReturnType<typeof vi.fn>;
 		runTaskDispatchPass: ReturnType<typeof vi.fn>;
 		runTaskWorkspaceMaintenance: ReturnType<typeof vi.fn>;
+		readTaskDeliveryReceipt: ReturnType<typeof vi.fn>;
 	};
 }
 
-function createHarness(initialBoard: RuntimeBoardData): Harness {
+function createHarness(
+	initialBoard: RuntimeBoardData,
+	config: Pick<RuntimeConfigState, "taskDispatchPolicy" | "gitDeliveryPolicy"> = {
+		taskDispatchPolicy: { enabled: true, workerLimit: 1 },
+		gitDeliveryPolicy: undefined,
+	},
+): Harness {
 	let board = initialBoard;
 	let sessions: RuntimeWorkspaceStateResponse["sessions"] = {};
 	let revision = 0;
@@ -119,11 +139,14 @@ function createHarness(initialBoard: RuntimeBoardData): Harness {
 	const deleteWorktree = vi.fn(async () => ({ ok: true, removed: true, preserved: false, blockedReason: null }));
 	const runTaskDispatchPass = vi.fn();
 	const runTaskWorkspaceMaintenance = vi.fn(async () => ({}));
+	const readTaskDeliveryReceipt = vi.fn(async () => null);
 
 	const deps: TaskOperationsApiDependencies = {
 		mutateWorkspaceState,
 		loadWorkspaceStateSnapshot: async () => snapshot(),
 		getSelectedAgentId: async () => null,
+		loadTaskDispatchConfig: async () => config,
+		readTaskDeliveryReceipt,
 		startTaskSession,
 		stopTaskSession,
 		returnQueuedTaskToBacklog,
@@ -145,6 +168,7 @@ function createHarness(initialBoard: RuntimeBoardData): Harness {
 			deleteWorktree,
 			runTaskDispatchPass,
 			runTaskWorkspaceMaintenance,
+			readTaskDeliveryReceipt,
 		},
 	};
 }
@@ -306,6 +330,47 @@ describe("task-operations service", () => {
 		expect(harness.mocks.runTaskWorkspaceMaintenance).not.toHaveBeenCalled();
 	});
 
+	it("completeTask starts ready dependents in legacy mode when delivery is unlocked", async () => {
+		const dependency = { id: "dep-1", fromTaskId: "dependent", toTaskId: "t1", createdAt: 1 };
+		const harness = createHarness(
+			createBoard({ review: [createCard("t1")], backlog: [createCard("dependent")] }, [dependency]),
+			{ taskDispatchPolicy: { enabled: false, workerLimit: 1 }, gitDeliveryPolicy: undefined },
+		);
+		const result = await harness.api.completeTask(scope, { taskId: "t1" });
+		expect(result.ok).toBe(true);
+		expect(result.readyTaskIds).toEqual(["dependent"]);
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
+		expect(harness.mocks.startTaskSession).toHaveBeenCalledWith(
+			scope,
+			expect.objectContaining({ taskId: "dependent" }),
+		);
+	});
+
+	it("completeTask keeps dependents blocked when deterministic delivery has no receipt", async () => {
+		const dependency = { id: "dep-1", fromTaskId: "dependent", toTaskId: "t1", createdAt: 1 };
+		const harness = createHarness(
+			createBoard({ review: [createCard("t1")], backlog: [createCard("dependent")] }, [dependency]),
+			{ taskDispatchPolicy: { enabled: false, workerLimit: 1 }, gitDeliveryPolicy: DELIVERY_POLICY },
+		);
+		const result = await harness.api.completeTask(scope, { taskId: "t1" });
+		expect(result.ok).toBe(true);
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
+		expect(harness.mocks.startTaskSession).not.toHaveBeenCalled();
+		expect(harness.mocks.readTaskDeliveryReceipt).toHaveBeenCalledWith("t1");
+	});
+
+	it("completeTask does not restart dependents when the card is already Done in legacy mode", async () => {
+		const dependency = { id: "dep-1", fromTaskId: "dependent", toTaskId: "t1", createdAt: 1 };
+		const harness = createHarness(
+			createBoard({ done: [createCard("t1")], backlog: [createCard("dependent")] }, [dependency]),
+			{ taskDispatchPolicy: { enabled: false, workerLimit: 1 }, gitDeliveryPolicy: undefined },
+		);
+		const result = await harness.api.completeTask(scope, { taskId: "t1" });
+		expect(result.ok).toBe(true);
+		expect(result.moved).toBe(false);
+		expect(harness.mocks.startTaskSession).not.toHaveBeenCalled();
+	});
+
 	it("missing task ids fail without session stops or worktree cleanup", async () => {
 		const harness = createHarness(createBoard());
 		const completed = await harness.api.completeTask(scope, { taskId: "missing" });
@@ -338,6 +403,7 @@ describe("task-operations service", () => {
 		).toEqual(["t1"]);
 		expect(harness.mocks.stopTaskSession).toHaveBeenCalledWith(scope, { taskId: "t1" });
 		expect(harness.mocks.deleteWorktree).toHaveBeenCalledWith(scope, { taskId: "t1" });
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
 	});
 
 	it("deleteTask removes the card and cleans up the worktree", async () => {

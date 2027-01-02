@@ -818,6 +818,8 @@ async function trashTask(input: {
 			column: target.kind === "column" ? target.column : null,
 			workspacePath: workspaceRepoPath,
 			trashedTasks: [],
+			readyTaskIds: [],
+			autoStartedTasks: [],
 			count: 0,
 			worktreeCleanup: [],
 		};
@@ -848,6 +850,8 @@ async function trashTask(input: {
 		column: target.kind === "column" ? target.column : null,
 		workspacePath: workspaceRepoPath,
 		trashedTasks: results.map((r) => ({ taskId: r.taskId, moved: r.moved })),
+		readyTaskIds: [],
+		autoStartedTasks: [],
 		count: results.length,
 		worktreeCleanup: results.map((r) => ({
 			taskId: r.taskId,
