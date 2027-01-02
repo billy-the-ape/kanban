@@ -73,7 +73,6 @@ const NOOP_CLEANUP_WORKSPACE = async (): Promise<null> => null;
 const NOOP_FETCH_WORKSPACE_INFO = async (): Promise<null> => null;
 const NOOP_SEND_TASK_INPUT = async (): Promise<{ ok: boolean }> => ({ ok: true });
 const NOOP_SEND_TASK_CHAT = async (): Promise<{ ok: boolean }> => ({ ok: true });
-const NOOP_RUN_AUTO_REVIEW = async (): Promise<boolean> => false;
 // UPD-0: null simulates a failed status query, which must fall back to the
 // conservative ensure-before-start behavior (keeps legacy tests intact).
 const NOOP_INITIAL_START_STATUS = async (): Promise<RuntimeTaskInitialStartStatusResponse | null> => null;
@@ -157,8 +156,6 @@ function HookHarness({
 		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled: false,
-		taskGitActionLoadingByTaskId: {},
-		runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW,
 	});
 
 	useEffect(() => {

@@ -16,7 +16,6 @@ export interface UseWorkspacePersistenceParams {
 	workspaceRevision: number | null;
 	hydrationNonce: number;
 	canPersistWorkspaceState: boolean;
-	isDocumentVisible: boolean;
 	isWorkspaceStateRefreshing: boolean;
 	persistWorkspaceState: (input: {
 		workspaceId: string;
@@ -34,7 +33,6 @@ export function useWorkspacePersistence({
 	workspaceRevision,
 	hydrationNonce,
 	canPersistWorkspaceState,
-	isDocumentVisible,
 	isWorkspaceStateRefreshing,
 	persistWorkspaceState,
 	refetchWorkspaceState,
@@ -75,7 +73,10 @@ export function useWorkspacePersistence({
 	}, [board, currentProjectId, hydrationNonce]);
 
 	useEffect(() => {
-		if (!canPersistWorkspaceState || !isDocumentVisible || isWorkspaceStateRefreshing || workspaceRevision == null) {
+		// BE-01: board state persistence is no longer gated on browser
+		// visibility. The server persists authoritative state; the frontend
+		// only sends updates when it has them. Hidden tabs still persist.
+		if (!canPersistWorkspaceState || isWorkspaceStateRefreshing || workspaceRevision == null) {
 			return;
 		}
 		if (persistInFlightRef.current) {
@@ -156,7 +157,6 @@ export function useWorkspacePersistence({
 		board,
 		canPersistWorkspaceState,
 		currentProjectId,
-		isDocumentVisible,
 		isWorkspaceStateRefreshing,
 		onWorkspaceRevisionChange,
 		persistCycle,

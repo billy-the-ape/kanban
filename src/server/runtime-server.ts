@@ -111,6 +111,7 @@ import {
 } from "./request-auth-gate";
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { runStartupTaskWorkspaceMaintenance } from "./startup-maintenance";
+import { createTaskLifecycleAutomationService } from "./task-lifecycle-automation";
 import { handleTaskDiagnosticsDownload, TASK_DIAGNOSTICS_DOWNLOAD_PATHNAME } from "./task-diagnostics-download";
 import { getTaskWriterActivity, isTaskWriterActive } from "./task-writer-activity";
 import type { WorkspaceRegistry, WorkspaceRegistryScope } from "./workspace-registry";
@@ -1526,6 +1527,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	void runPrTrackingReconcilePassShared().catch((error) => {
 		deps.warn(`[pr-tracking] Startup reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
 	});
+	// BE-01: server-owned task lifecycle automation. Operates autonomously
+	// across all managed workspaces with zero connected frontend clients.
+	const lifecycleAutomation = createTaskLifecycleAutomationService({
+		listManagedWorkspaces: () => deps.workspaceRegistry.listManagedWorkspaces(),
+		getClineService: (workspaceId) => clineTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,
+		getPrConsumerRegistry: () => getPrTrackingState().registry,
+		onStateChanged: (workspaceId, workspacePath) => {
+			void deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath);
+		},
+	});
+	lifecycleAutomation.start();
 	// AM-4: startup crash recovery — reconcile durable `attempting`
 	// auto-merge attempts by READING GitHub first (never by repeating the
 	// write). Background; a failure warns and retries at the next startup.
@@ -1545,6 +1557,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		url,
 		close: async () => {
 			await startupMaintenance;
+			lifecycleAutomation.stop();
 			// ER-02: retire every hostname, grant, session, and live upgrade before
 			// the process ends. The bridge must be cleared first so no lifecycle hook
 			// reached by later shutdown steps queues work on a closed gateway.

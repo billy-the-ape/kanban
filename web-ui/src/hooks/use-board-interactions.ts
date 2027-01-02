@@ -3,15 +3,12 @@ import pLimit from "p-limit";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
-import type { TaskGitAction } from "@/git-actions/build-task-git-action-prompt";
 import { useLinkedBacklogTaskActions } from "@/hooks/use-linked-backlog-task-actions";
 import { useProgrammaticCardMoves } from "@/hooks/use-programmatic-card-moves";
-import { useReviewAutoActions } from "@/hooks/use-review-auto-actions";
 import type { UseTaskSessionsResult } from "@/hooks/use-task-sessions";
 import { fetchTaskDependentsUnlock, requestTaskWorkspaceMaintenance } from "@/runtime/task-delivery";
 import { returnQueuedTaskToBacklog } from "@/runtime/task-queue";
 import type {
-	RuntimeAgentId,
 	RuntimeTaskDependentsUnlock,
 	RuntimeTaskInitialStartStage,
 	RuntimeTaskSessionSummary,
@@ -37,7 +34,6 @@ import {
 	hasPromptedForBrowserNotificationPermission,
 	requestBrowserNotificationPermission,
 } from "@/utils/notification-permission";
-import { computePrLifecycleGatedTaskIds } from "@/utils/pr-tracking";
 
 // Clearing the Done column fires stopTaskSession + cleanupTaskWorkspace per task.
 // The tRPC client batches same-tick calls into one request, so an unbounded
@@ -48,11 +44,6 @@ const CLEAR_TRASH_CLEANUP_CONCURRENCY = 4;
 
 // UPD-1.3: live preparation stage refresh cadence while a start is in flight.
 const INITIAL_START_STAGE_POLL_INTERVAL_MS = 500;
-
-interface TaskGitActionLoadingStateLike {
-	commitSource: string | null;
-	prSource: string | null;
-}
 
 interface SelectedBoardCard {
 	card: BoardCard;
@@ -92,17 +83,9 @@ interface UseBoardInteractionsInput {
 	/** Native Cline chat send used to resume a paused In Progress session. */
 	sendTaskChatMessage: UseTaskSessionsResult["sendTaskChatMessage"];
 	readyForReviewNotificationsEnabled: boolean;
-	taskGitActionLoadingByTaskId: Record<string, TaskGitActionLoadingStateLike>;
-	runAutoReviewGitAction: (taskId: string, action: TaskGitAction) => Promise<boolean>;
-	/** B-8: deterministic delivery is enabled, so a delivery receipt (not a clean tree) completes a task. */
 	deterministicDeliveryEnabled?: boolean;
 	/** B-9.5: backend task dispatch is enabled, so completed tasks queue their dependents for the backend queue. */
 	backendTaskDispatchEnabled?: boolean;
-	/**
-	 * The workspace's selected agent: resolves an unset card agentId for the
-	 * PR lifecycle gate (the comments half only serves Cline, Pi, OpenCode, and Vibe tasks).
-	 */
-	selectedAgentId?: RuntimeAgentId | null;
 }
 
 export interface UseBoardInteractionsResult {
@@ -154,13 +137,9 @@ export function useBoardInteractions({
 	sendTaskSessionInput,
 	sendTaskChatMessage,
 	readyForReviewNotificationsEnabled,
-	taskGitActionLoadingByTaskId,
-	runAutoReviewGitAction,
 	deterministicDeliveryEnabled = false,
 	backendTaskDispatchEnabled = false,
-	selectedAgentId = null,
 }: UseBoardInteractionsInput): UseBoardInteractionsResult {
-	const previousSessionsRef = useRef<Record<string, RuntimeTaskSessionSummary>>({});
 	const notificationPermissionPromptInFlightRef = useRef(false);
 	const moveToTrashLoadingByIdRef = useRef<Record<string, true>>({});
 	const completeTaskLoadingByIdRef = useRef<Record<string, true>>({});
@@ -188,7 +167,6 @@ export function useBoardInteractions({
 		resetProgrammaticCardMoves,
 		requestMoveTaskToTrashWithAnimation,
 		requestCompleteTaskWithAnimation,
-		programmaticCardMoveCycle,
 	} = useProgrammaticCardMoves();
 
 	const resolvePendingProgrammaticStartMove = useCallback((taskId: string, started: boolean) => {
@@ -585,61 +563,10 @@ export function useBoardInteractions({
 		],
 	);
 
-	useEffect(() => {
-		setBoard((currentBoard) => {
-			let nextBoard = currentBoard;
-			const previousSessions = previousSessionsRef.current;
-			for (const summary of Object.values(sessions)) {
-				const previous = previousSessions[summary.taskId];
-				if (previous && previous.updatedAt > summary.updatedAt) {
-					continue;
-				}
-				const columnId = getTaskColumnId(nextBoard, summary.taskId);
-				// A session can be restored or launched while the board snapshot still
-				// has its card in Backlog. Keep the board in sync with the live session
-				// so the task remains visible and can be opened or controlled.
-				if (
-					summary.state === "running" &&
-					(summary.agentId === "cline" || summary.pid !== null) &&
-					columnId === "backlog"
-				) {
-					const moved = moveTaskToColumn(nextBoard, summary.taskId, "in_progress", { insertAtTop: true });
-					if (moved.moved) {
-						nextBoard = moved.board;
-					}
-					continue;
-				}
-				if (summary.state === "awaiting_review" && columnId === "in_progress") {
-					const programmaticMoveAttempt = tryProgrammaticCardMove(summary.taskId, columnId, "review");
-					if (programmaticMoveAttempt === "started" || programmaticMoveAttempt === "blocked") {
-						continue;
-					}
-					const moved = moveTaskToColumn(nextBoard, summary.taskId, "review", { insertAtTop: true });
-					if (moved.moved) {
-						nextBoard = moved.board;
-					}
-					continue;
-				}
-				if ((summary.state === "running" || summary.state === "paused") && columnId === "review") {
-					const programmaticMoveAttempt = tryProgrammaticCardMove(summary.taskId, columnId, "in_progress", {
-						skipKickoff: true,
-					});
-					if (programmaticMoveAttempt === "started" || programmaticMoveAttempt === "blocked") {
-						continue;
-					}
-					const moved = moveTaskToColumn(nextBoard, summary.taskId, "in_progress", { insertAtTop: true });
-					if (moved.moved) {
-						nextBoard = moved.board;
-					}
-				}
-				// B-5: an interrupted session leaves its card where it is (matching
-				// the runtime's shutdown handling); its work is preserved, not
-				// discarded, so it never moves to Trash automatically.
-			}
-			previousSessionsRef.current = { ...sessions };
-			return nextBoard;
-		});
-	}, [programmaticCardMoveCycle, sessions, setBoard, tryProgrammaticCardMove]);
+	// BE-01: automatic card transitions based on session state are now
+	// server-owned. The frontend no longer moves cards based on session
+	// updates — the backend handles In Progress ↔ Review transitions
+	// autonomously.
 
 	const checkDependentsUnlock = useCallback(
 		async (taskId: string): Promise<RuntimeTaskDependentsUnlock> =>
@@ -688,25 +615,9 @@ export function useBoardInteractions({
 		setRequestCompleteTaskHandler(requestCompleteTask);
 	}, [requestCompleteTask, setRequestCompleteTaskHandler]);
 
-	// PRTRACK-1: the shared lifecycle gate — legacy automatic completion is
-	// skipped for tasks whose linked PR workflow is owned by an installed
-	// enabled consumer (both consumers are always installed; the comments
-	// half only owns Cline, Pi, OpenCode, and Vibe tasks).
-	const prCompletionGatedTaskIds = useMemo(
-		() => computePrLifecycleGatedTaskIds(board, selectedAgentId),
-		[board, selectedAgentId],
-	);
-
-	useReviewAutoActions({
-		board,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
-		requestCompleteTask: requestCompleteTaskWithAnimation,
-		completeOnGitActionSuccess: deterministicDeliveryEnabled,
-		prCompletionGatedTaskIds,
-		resetKey: currentProjectId,
-		taskSessions: sessions,
-	});
+	// BE-01: automatic card transitions and Auto PR/Commit are now server-owned.
+	// The frontend no longer drives workflow — it only presents state and
+	// offers manual actions. PR lifecycle gates are enforced server-side.
 
 	// Reopens a discarded (trash) or completed (done) task in Review: recreate
 	// its worktree (from preserved work if it was removed) and resume its agent
@@ -1143,7 +1054,6 @@ export function useBoardInteractions({
 	]);
 
 	const resetBoardInteractionsState = useCallback(() => {
-		previousSessionsRef.current = {};
 		moveToTrashLoadingByIdRef.current = {};
 		setMoveToTrashLoadingById({});
 		completeTaskLoadingByIdRef.current = {};
