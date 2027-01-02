@@ -9,7 +9,8 @@ import type {
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
 } from "../../src/core/api-contract";
-import { getWorkspacesRootPath } from "../../src/state/workspace-state";
+import { resolveWorkspaceSessionSummaries } from "../../src/core/workspace-session-summaries";
+import { getWorkspacesRootPath, loadWorkspaceSessionsById } from "../../src/state/workspace-state";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "../../src/trpc/app-router";
 import { type CreateRecordsApiDependencies, createRecordsApi } from "../../src/trpc/records-api";
 
@@ -98,7 +99,9 @@ function seedWorkspace(
 	writeFileSync(join(root, workspaceId, "sessions.json"), JSON.stringify(sessions));
 }
 
-function createMockDeps(): CreateRecordsApiDependencies {
+function createMockDeps(
+	options: { clineSummaries?: RuntimeTaskSessionSummary[]; hasActiveProcess?: boolean } = {},
+): CreateRecordsApiDependencies {
 	const runtimeApi = {
 		getTaskPhases: async (_scope: RuntimeTrpcWorkspaceScope, input: { taskIds: string[] }) => ({
 			ok: true as const,
@@ -176,7 +179,21 @@ function createMockDeps(): CreateRecordsApiDependencies {
 			},
 		}),
 	} as unknown as RuntimeTrpcContext["workspaceApi"];
-	return { runtimeApi, workspaceApi };
+	return {
+		runtimeApi,
+		workspaceApi,
+		resolveSessions: async (scope) => {
+			const persisted = await loadWorkspaceSessionsById(scope.workspaceId);
+			return resolveWorkspaceSessionSummaries(
+				persisted,
+				{
+					listSummaries: () => [],
+					hasActiveProcess: () => options.hasActiveProcess ?? true,
+				},
+				options.clineSummaries ?? [],
+			);
+		},
+	};
 }
 
 describe("records API read-only behavior", () => {
@@ -337,5 +354,40 @@ describe("records API read-only behavior", () => {
 		const second = await api.getRecentActivity({ limit: 1, cursor: first.nextCursor ?? undefined });
 		expect(second.ok).toBe(true);
 		expect(second.activities[0]?.id).not.toBe(firstId);
+	});
+
+	it("reconciles stale running sessions before computing records", async () => {
+		seedWorkspace(
+			"project-a",
+			join(tempHome, "project-a"),
+			makeBoard({ in_progress: [makeCard("task-a1", "Alpha", "prompt", 100, 100)] }),
+			{ "task-a1": makeSession("task-a1", "running", 100) },
+		);
+		const api = createRecordsApi(createMockDeps({ hasActiveProcess: false }));
+
+		const projects = await api.listProjects();
+		expect(projects.projects[0]?.taskCounts.paused).toBe(1);
+		expect(projects.projects[0]?.taskCounts.in_progress).toBe(0);
+
+		const detail = await api.getTaskDetail({ taskId: "task-a1", includeDetail: false });
+		expect(detail.task?.session?.state).toBe("interrupted");
+		expect(detail.task?.state).toBe("paused");
+		expect(detail.task?.session?.active).toBe(false);
+	});
+
+	it("prefers current Cline summaries during session reconciliation", async () => {
+		seedWorkspace(
+			"project-a",
+			join(tempHome, "project-a"),
+			makeBoard({ in_progress: [makeCard("task-a1", "Alpha", "prompt", 100, 100)] }),
+			{ "task-a1": makeSession("task-a1", "running", 100) },
+		);
+		const currentClineSummary = makeSession("task-a1", "awaiting_review", 200);
+		const api = createRecordsApi(createMockDeps({ hasActiveProcess: false, clineSummaries: [currentClineSummary] }));
+
+		const detail = await api.getTaskDetail({ taskId: "task-a1", includeDetail: false });
+		expect(detail.task?.session?.state).toBe("awaiting_review");
+		expect(detail.task?.state).toBe("review");
+		expect(detail.task?.session?.active).toBe(true);
 	});
 });

@@ -39,6 +39,7 @@ import {
 	isKanbanRemoteHost,
 } from "../core/runtime-endpoint";
 import { completeTaskAndGetReadyLinkedTaskIds, moveTaskToColumn } from "../core/task-board-mutations";
+import { resolveWorkspaceSessionSummaries } from "../core/workspace-session-summaries";
 import { prepareAutoMergeArming } from "../pr-tracking/auto-merge-arming";
 import { registerAutoMergeConsumer } from "../pr-tracking/auto-merge-eligibility";
 import { createAutoMergeExecutor } from "../pr-tracking/auto-merge-executor";
@@ -90,6 +91,7 @@ import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
 	loadWorkspaceContextById,
+	loadWorkspaceSessionsById,
 	loadWorkspaceState,
 	mutateWorkspaceState,
 } from "../state/workspace-state";
@@ -1322,6 +1324,19 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			recordsApi: createRecordsApi({
 				runtimeApi,
 				workspaceApi,
+				resolveSessions: async (scope) => {
+					const persisted = await loadWorkspaceSessionsById(scope.workspaceId);
+					const terminalManager = deps.workspaceRegistry.getTerminalManagerForWorkspace(scope.workspaceId);
+					const terminal = terminalManager ?? {
+						listSummaries: () => [],
+						hasActiveProcess: () => false,
+					};
+					return resolveWorkspaceSessionSummaries(
+						persisted,
+						terminal,
+						deps.runtimeStateHub.listClineTaskSessionSummaries(scope.workspaceId),
+					);
+				},
 			}),
 		};
 	};

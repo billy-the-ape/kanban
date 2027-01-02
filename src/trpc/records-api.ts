@@ -42,7 +42,6 @@ import {
 import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
-	loadWorkspaceSessionsById,
 	type RuntimeWorkspaceIndexEntry,
 } from "../state/workspace-state";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
@@ -59,6 +58,7 @@ export interface RecordsApi {
 export interface CreateRecordsApiDependencies {
 	runtimeApi: RuntimeTrpcContext["runtimeApi"];
 	workspaceApi: RuntimeTrpcContext["workspaceApi"];
+	resolveSessions: (scope: RuntimeTrpcWorkspaceScope) => Promise<Record<string, RuntimeTaskSessionSummary>>;
 }
 
 interface ProjectSnapshot {
@@ -104,10 +104,13 @@ function paginate<T>(items: readonly T[], offset: number, limit: number): { item
 	};
 }
 
-async function loadProjectSnapshot(entry: RuntimeWorkspaceIndexEntry): Promise<ProjectSnapshot> {
+async function loadProjectSnapshot(
+	entry: RuntimeWorkspaceIndexEntry,
+	resolveSessions: (scope: RuntimeTrpcWorkspaceScope) => Promise<Record<string, RuntimeTaskSessionSummary>>,
+): Promise<ProjectSnapshot> {
 	const [board, sessions] = await Promise.all([
 		loadWorkspaceBoardById(entry.workspaceId),
-		loadWorkspaceSessionsById(entry.workspaceId),
+		resolveSessions(scopeForEntry(entry)),
 	]);
 	const items = buildProjectTaskListItems(
 		{ id: entry.workspaceId, name: deriveProjectName(entry.repoPath) },
@@ -162,7 +165,7 @@ function transcriptPreviewText(entry: RuntimeTranscriptEntry): string {
 
 export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi {
 	async function buildProjectSummary(entry: RuntimeWorkspaceIndexEntry): Promise<RecordProjectSummary> {
-		const snapshot = await loadProjectSnapshot(entry);
+		const snapshot = await loadProjectSnapshot(entry, deps.resolveSessions);
 		const counts = countTasksByDisplayState(snapshot.board, snapshot.sessions);
 		const total = counts.backlog + counts.in_progress + counts.paused + counts.review + counts.done + counts.trash;
 		const scope = scopeForEntry(entry);
@@ -285,7 +288,7 @@ export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi
 						continue;
 					}
 					try {
-						const snapshot = await loadProjectSnapshot(entry);
+						const snapshot = await loadProjectSnapshot(entry, deps.resolveSessions);
 						const projectName = deriveProjectName(entry.repoPath);
 						for (const item of snapshot.items) {
 							if (input.state && item.displayState !== input.state) {
@@ -332,7 +335,7 @@ export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi
 						continue;
 					}
 					try {
-						const snapshot = await loadProjectSnapshot(entry);
+						const snapshot = await loadProjectSnapshot(entry, deps.resolveSessions);
 						if (snapshot.cards.has(input.taskId)) {
 							found = snapshot;
 							break;
@@ -542,7 +545,7 @@ export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi
 				if (!entry) {
 					return { ok: false, progress: null, error: `Project "${input.projectId}" not found` };
 				}
-				const snapshot = await loadProjectSnapshot(entry);
+				const snapshot = await loadProjectSnapshot(entry, deps.resolveSessions);
 				const taskStates = new Map<string, RecordTaskDetail["state"]>();
 				for (const column of snapshot.board.columns) {
 					for (const card of column.cards) {
@@ -612,7 +615,7 @@ export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi
 						continue;
 					}
 					try {
-						const snapshot = await loadProjectSnapshot(entry);
+						const snapshot = await loadProjectSnapshot(entry, deps.resolveSessions);
 						for (const column of snapshot.board.columns) {
 							for (const card of column.cards) {
 								if (input.taskId && card.id !== input.taskId) {
@@ -655,7 +658,7 @@ export function createRecordsApi(deps: CreateRecordsApiDependencies): RecordsApi
 							});
 						}
 					} catch {
-						// An unavailable project is omitted; other projects remain searchable.
+						// An unavailable project is omitted; activity from other projects is still returned.
 					}
 				}
 
