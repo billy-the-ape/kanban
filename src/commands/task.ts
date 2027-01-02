@@ -12,23 +12,13 @@ import type {
 	RuntimeBoardDependency,
 	RuntimeClineReasoningEffort,
 	RuntimeTaskClineSettings,
-	RuntimeTaskDispatchRunResponse,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import { runtimeAgentIdSchema, runtimeClineReasoningEffortSchema } from "../core/api-contract";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
-import {
-	completeTaskAndGetReadyLinkedTaskIds,
-	deleteTasksFromBoard,
-	getTaskColumnId,
-	moveTaskToColumn,
-	type RuntimeAddTaskDependencyResult,
-	trashTaskAndGetReadyLinkedTaskIds,
-} from "../core/task-board-mutations";
-import type { PrInstalledConsumers } from "../pr-tracking/pr-consumer-registry";
-import { evaluatePrLifecycleGate, isCommentServableAgent } from "../pr-tracking/pr-lifecycle-gate";
+import { getTaskColumnId, type RuntimeAddTaskDependencyResult } from "../core/task-board-mutations";
 import { resolveProjectInputPath } from "../projects/project-path";
-import { loadWorkspaceContext, mutateWorkspaceState } from "../state/workspace-state";
+import { loadWorkspaceContext } from "../state/workspace-state";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 
 const LIST_TASK_COLUMNS = ["backlog", "in_progress", "review", "done", "trash"] as const;
@@ -44,11 +34,6 @@ type ResolvedTaskCommandTarget =
 			kind: "column";
 			column: ListTaskColumn;
 	  };
-
-interface RuntimeWorkspaceMutationResult<T> {
-	board: RuntimeWorkspaceStateResponse["board"];
-	value: T;
-}
 
 type JsonRecord = Record<string, unknown>;
 
@@ -307,32 +292,6 @@ async function ensureRuntimeWorkspace(workspaceRepoPath: string): Promise<string
 	return added.project.id;
 }
 
-async function notifyRuntimeWorkspaceStateUpdated(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-): Promise<void> {
-	await runtimeClient.workspace.notifyStateUpdated.mutate().catch(() => null);
-}
-
-async function updateRuntimeWorkspaceState<T>(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-	workspaceRepoPath: string,
-	mutate: (state: RuntimeWorkspaceStateResponse) => RuntimeWorkspaceMutationResult<T>,
-): Promise<T> {
-	const mutationResponse = await mutateWorkspaceState(workspaceRepoPath, (state) => {
-		const mutation = mutate(state);
-		return {
-			board: mutation.board,
-			value: mutation.value,
-		};
-	});
-
-	if (mutationResponse.saved) {
-		await notifyRuntimeWorkspaceStateUpdated(runtimeClient);
-	}
-
-	return mutationResponse.value;
-}
-
 function findTaskRecord(
 	state: RuntimeWorkspaceStateResponse,
 	taskId: string,
@@ -451,41 +410,6 @@ async function listTasks(input: { cwd: string; projectPath?: string; column?: Li
 		dependencies: state.board.dependencies.map((dependency) => formatDependencyRecord(state, dependency)),
 		count: tasks.length,
 	};
-}
-
-async function stopTaskRuntimeSession(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-	taskId: string,
-): Promise<void> {
-	await runtimeClient.runtime.stopTaskSession
-		.mutate({
-			taskId,
-		})
-		.catch(() => null);
-}
-
-async function deleteTaskWorkspace(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-	taskId: string,
-): Promise<{ removed: boolean; preserved: boolean; blockedReason: string | null; error?: string }> {
-	try {
-		const deleted = await runtimeClient.workspace.deleteWorktree.mutate({
-			taskId,
-		});
-		return {
-			removed: deleted.removed,
-			preserved: deleted.preserved,
-			blockedReason: deleted.blockedReason,
-			error: deleted.ok ? undefined : deleted.error,
-		};
-	} catch (error) {
-		return {
-			removed: false,
-			preserved: false,
-			blockedReason: null,
-			error: toErrorMessage(error),
-		};
-	}
 }
 
 async function createTask(input: {
@@ -655,314 +579,157 @@ async function startTask(input: { cwd: string; taskId: string; projectPath?: str
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const runtimeState = await runtimeClient.workspace.getState.query();
-	const fromColumnId = getTaskColumnId(runtimeState.board, input.taskId);
-	if (!fromColumnId) {
-		throw new Error(`Task "${input.taskId}" was not found in workspace ${workspaceRepoPath}.`);
+	// BE-03: start is a server-owned operation; the server handles worktree
+	// preparation, session launch, and the Backlog -> In Progress transition.
+	const started = await runtimeClient.tasks.start.mutate({ taskId: input.taskId });
+	if (!started.ok) {
+		throw new Error(started.error ?? `Task "${input.taskId}" could not be started.`);
 	}
+	return {
+		ok: true,
+		task: started.task
+			? {
+					id: started.task.id,
+					prompt: started.task.prompt,
+					column: "in_progress",
+					workspacePath: workspaceRepoPath,
+				}
+			: null,
+		summary: started.summary,
+		workspacePath: workspaceRepoPath,
+	};
+}
 
-	if (fromColumnId !== "backlog" && fromColumnId !== "in_progress") {
-		throw new Error(
-			`Task "${input.taskId}" is in "${fromColumnId}" and can only be started from backlog or in_progress.`,
-		);
-	}
-
-	const currentRecord = findTaskRecord(runtimeState, input.taskId);
-	const task = currentRecord?.task;
-	if (!task) {
-		throw new Error(`Task "${input.taskId}" could not be resolved.`);
-	}
-
-	const existingSession = runtimeState.sessions[task.id] ?? null;
-	const shouldStartSession = existingSession?.state !== "running";
-
-	if (shouldStartSession) {
-		const ensured = await runtimeClient.workspace.ensureWorktree.mutate({
-			taskId: task.id,
-			baseRef: task.baseRef,
-		});
-		// UPD-0: a never-started task's worktree is created by startTaskSession
-		// after the base refresh, so that refusal is expected here.
-		if (!ensured.ok && ensured.category !== "initial_start_preparation_required") {
-			throw new Error(ensured.error ?? "Could not ensure task worktree.");
-		}
-
-		const started = await runtimeClient.runtime.startTaskSession.mutate({
-			taskId: task.id,
-			prompt: task.prompt,
-			taskTitle: task.title,
-			startInPlanMode: task.startInPlanMode,
-			baseRef: task.baseRef,
-			agentId: task.agentId,
-			clineSettings: task.clineSettings,
-		});
-		if (!started.ok || !started.summary) {
-			throw new Error(started.error ?? "Could not start task session.");
-		}
-	}
-
-	const moved = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (latestState) => {
-		const movement = moveTaskToColumn(latestState.board, input.taskId, "in_progress");
-		if (!movement.task) {
-			throw new Error(`Task "${input.taskId}" could not be resolved.`);
-		}
-		if (!movement.moved) {
-			return {
-				board: latestState.board,
-				value: movement,
-			};
-		}
-		return {
-			board: movement.board,
-			value: movement,
-		};
+async function createAndStartTask(input: {
+	cwd: string;
+	title?: string;
+	prompt: string;
+	projectPath?: string;
+	baseRef?: string;
+	startInPlanMode?: boolean;
+	autoReviewEnabled?: boolean;
+	autoReviewMode?: "commit" | "pr";
+	agentId?: RuntimeAgentId;
+	clineSettings?: RuntimeTaskClineSettings;
+}): Promise<JsonRecord> {
+	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+	// BE-03: create-and-start is a server-owned operation.
+	const created = await runtimeClient.tasks.createAndStart.mutate({
+		title: input.title,
+		prompt: input.prompt,
+		baseRef: input.baseRef,
+		startInPlanMode: input.startInPlanMode,
+		autoReviewEnabled: input.autoReviewEnabled,
+		autoReviewMode: input.autoReviewMode,
+		agentId: input.agentId,
+		clineSettings: input.clineSettings,
 	});
-
-	if (!moved.moved) {
-		return {
-			ok: true,
-			message: `Task "${input.taskId}" is already in progress.`,
-			task: {
-				id: task.id,
-				prompt: task.prompt,
-				column: "in_progress",
-				workspacePath: workspaceRepoPath,
-			},
-		};
+	if (!created.ok || !created.task) {
+		throw new Error(created.error ?? "Could not create and start task.");
 	}
-
 	return {
 		ok: true,
 		task: {
-			id: task.id,
-			prompt: task.prompt,
+			id: created.task.id,
 			column: "in_progress",
 			workspacePath: workspaceRepoPath,
+			title: created.task.title,
+			prompt: created.task.prompt,
+			baseRef: created.task.baseRef,
+			startInPlanMode: created.task.startInPlanMode,
+			autoReviewEnabled: created.task.autoReviewEnabled === true,
+			autoReviewMode: created.task.autoReviewMode ?? "commit",
+			...(created.task.agentId ? { agentId: created.task.agentId } : {}),
+			...formatTaskClineSettings(created.task.clineSettings),
 		},
+		summary: created.summary,
+		workspacePath: workspaceRepoPath,
 	};
 }
 
-interface TrashTaskExecutionResult {
-	task: JsonRecord;
-	taskId: string;
-	previousColumnId: RuntimeBoardColumnId;
-	readyTaskIds: string[];
-	autoStartedTasks: JsonRecord[];
-	worktreeDeleted: boolean;
-	worktreePreserved: boolean;
-	worktreePreservationBlockedReason?: string;
-	worktreeDeleteError?: string;
-	alreadyInTrash: boolean;
+async function pauseTaskCommand(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
+	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+	// BE-03: pause is a server-owned operation.
+	const paused = await runtimeClient.tasks.pause.mutate({ taskId: input.taskId });
+	if (!paused.ok) {
+		throw new Error(paused.error ?? `Task "${input.taskId}" could not be paused.`);
+	}
+	return {
+		ok: true,
+		summary: paused.summary,
+		workspacePath: workspaceRepoPath,
+	};
 }
 
-interface TrashTaskMutationValue {
-	task: JsonRecord;
-	previousColumnId: RuntimeBoardColumnId;
-	readyTaskIds: string[];
-	alreadyInTrash: boolean;
+async function resumeTaskCommand(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
+	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+	// BE-03: resume is a server-owned operation (same as start).
+	const resumed = await runtimeClient.tasks.resume.mutate({ taskId: input.taskId });
+	if (!resumed.ok) {
+		throw new Error(resumed.error ?? `Task "${input.taskId}" could not be resumed.`);
+	}
+	return {
+		ok: true,
+		task: resumed.task
+			? {
+					id: resumed.task.id,
+					prompt: resumed.task.prompt,
+					column: "in_progress",
+					workspacePath: workspaceRepoPath,
+				}
+			: null,
+		summary: resumed.summary,
+		workspacePath: workspaceRepoPath,
+	};
 }
 
-function columnCanHaveLiveTaskSession(columnId: RuntimeBoardColumnId): boolean {
-	return columnId === "in_progress" || columnId === "review" || columnId === "done";
-}
-
-interface CompleteTaskExecutionResult {
-	task: JsonRecord;
-	taskId: string;
-	previousColumnId: RuntimeBoardColumnId;
-	readyTaskIds: string[];
-	autoStartedTasks: JsonRecord[];
-	/** B-5.9: why ready linked tasks were not started (no delivery evidence yet). */
-	dependentsBlockedReason: string | null;
-	/** B-9: the backend queue pass run after completion (null when the queue is disabled). */
-	taskDispatch: CliTaskDispatchResult | null;
-	alreadyInDone: boolean;
-}
-
-interface CliTaskDispatchResult {
-	dispatchedTaskId: string | null;
-	skippedReason: RuntimeTaskDispatchRunResponse["skippedReason"];
-	error: string | null;
-}
-
-interface CompleteTaskMutationValue {
-	task: JsonRecord;
-	previousColumnId: RuntimeBoardColumnId;
-	readyTaskIds: string[];
-	alreadyInDone: boolean;
-}
-
-async function completeTaskById(input: {
+async function returnToBacklogCommand(input: {
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
-	workspaceRepoPath: string;
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
-}): Promise<CompleteTaskExecutionResult> {
-	// PRTRACK-1: shared lifecycle gate — legacy CLI completion must not
-	// complete a task whose linked PR workflow is owned by an installed
-	// enabled consumer. Both consumers are always installed, so the gate
-	// keys off the task's own PR automation settings — except the comments
-	// half, which only owns tasks the comment automation can serve (native
-	// Cline or Pi). Resolve the effective agent the same way task start does:
-	// an unset card agentId falls back to the workspace's selected agent.
-	let selectedAgentId: RuntimeAgentId | null = null;
-	try {
-		selectedAgentId = (await input.runtimeClient.runtime.getConfig.query()).selectedAgentId;
-	} catch {
-		selectedAgentId = null;
+}): Promise<JsonRecord> {
+	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+	// BE-03: return-to-backlog is a server-owned operation.
+	const returned = await runtimeClient.tasks.returnToBacklog.mutate({ taskId: input.taskId });
+	if (!returned.ok) {
+		throw new Error(returned.error ?? `Task "${input.taskId}" could not be returned to backlog.`);
 	}
-	const mutation = await mutateWorkspaceState<CompleteTaskMutationValue>(input.workspaceRepoPath, (latestState) => {
-		const latestRecord = findTaskRecord(latestState, input.taskId);
-		if (!latestRecord) {
-			throw new Error(`Task "${input.taskId}" was not found in workspace ${input.workspaceRepoPath}.`);
-		}
-		if (latestRecord.columnId === "done") {
-			return {
-				board: latestState.board,
-				value: {
-					task: formatTaskRecord(latestState, latestRecord.task, latestRecord.columnId),
-					previousColumnId: latestRecord.columnId,
-					readyTaskIds: [] as string[],
-					alreadyInDone: true,
-				},
-				save: false,
-			};
-		}
-
-		const prGateInstalled: PrInstalledConsumers = {
-			comments: isCommentServableAgent(latestRecord.task.agentId ?? selectedAgentId),
-			mergeCompletion: true,
-			autoMerge: true,
-			autoReview: true,
-		};
-		const prLifecycleGate = evaluatePrLifecycleGate({ card: latestRecord.task, installed: prGateInstalled });
-		if (prLifecycleGate.legacyCompletionGated) {
-			throw new Error(
-				`Task "${input.taskId}" has a linked PR workflow owned by an installed PR tracking consumer; legacy completion is gated. Disable the task's PR automation settings or let the consumer complete it.`,
-			);
-		}
-
-		const completed = completeTaskAndGetReadyLinkedTaskIds(latestState.board, input.taskId);
-		if (!completed.moved || !completed.task) {
-			throw new Error(`Task "${input.taskId}" could not be completed.`);
-		}
-
-		const nextState: RuntimeWorkspaceStateResponse = {
-			...latestState,
-			board: completed.board,
-		};
-		return {
-			board: completed.board,
-			value: {
-				task: formatTaskRecord(nextState, completed.task, "done"),
-				previousColumnId: latestRecord.columnId,
-				readyTaskIds: completed.readyTaskIds,
-				alreadyInDone: false,
-			},
-		};
-	});
-
-	if (mutation.saved) {
-		await notifyRuntimeWorkspaceStateUpdated(input.runtimeClient);
-	}
-
-	if (mutation.value.alreadyInDone) {
-		return {
-			task: mutation.value.task,
-			taskId: input.taskId,
-			previousColumnId: mutation.value.previousColumnId,
-			readyTaskIds: [],
-			autoStartedTasks: [],
-			dependentsBlockedReason: null,
-			taskDispatch: null,
-			alreadyInDone: true,
-		};
-	}
-
-	// B-5.5/B-5.8: completing a task never deletes its worktree. The session is
-	// stopped best-effort; the preserved work stays recoverable.
-	if (columnCanHaveLiveTaskSession(mutation.value.previousColumnId)) {
-		await stopTaskRuntimeSession(input.runtimeClient, input.taskId);
-	}
-
-	// B-9: with the backend task queue enabled, the queue launches ready
-	// dependents (fresh context, dispatch record, worker limit); the CLI must
-	// not start them itself. A completion may also free a worker slot, so the
-	// pass runs even when this task had no dependents.
-	const taskDispatch = await runBackendTaskDispatch(input.runtimeClient);
-
-	// B-5.9/B-8.8: dependents start only once delivery evidence exists (when
-	// deterministic delivery is enabled; legacy mode keeps unlock-on-complete).
-	const dependentsBlockedReason =
-		taskDispatch === null && mutation.value.readyTaskIds.length > 0
-			? await readDependentsBlockedReason(input.runtimeClient, input.taskId)
-			: null;
-	const autoStartedTasks: JsonRecord[] = [];
-	const legacyStartTaskIds =
-		taskDispatch === null && dependentsBlockedReason === null ? mutation.value.readyTaskIds : [];
-	for (const readyTaskId of legacyStartTaskIds) {
-		const started = await startTask({
-			cwd: input.cwd,
-			taskId: readyTaskId,
-			projectPath: input.projectPath,
-		});
-		autoStartedTasks.push(started);
-	}
-
 	return {
-		task: mutation.value.task,
-		taskId: input.taskId,
-		previousColumnId: mutation.value.previousColumnId,
-		readyTaskIds: mutation.value.readyTaskIds,
-		autoStartedTasks,
-		dependentsBlockedReason,
-		taskDispatch,
-		alreadyInDone: false,
+		ok: true,
+		workspacePath: workspaceRepoPath,
 	};
 }
 
-/**
- * B-9: run one backend queue pass. Returns null when the queue is disabled, so
- * the caller keeps the legacy auto-start. A failed call is reported rather
- * than falling back to a direct start, which would bypass the queue.
- */
-async function runBackendTaskDispatch(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-): Promise<CliTaskDispatchResult | null> {
-	try {
-		const response = await runtimeClient.runtime.dispatchReadyTasks.mutate();
-		if (response.skippedReason === "disabled") {
-			return null;
-		}
-		return { dispatchedTaskId: response.dispatchedTaskId, skippedReason: response.skippedReason, error: null };
-	} catch (error) {
-		return {
-			dispatchedTaskId: null,
-			skippedReason: null,
-			error: `Could not run the task queue: ${toErrorMessage(error)}`,
-		};
+async function sendTaskMessageCommand(input: {
+	cwd: string;
+	taskId: string;
+	message: string;
+	projectPath?: string;
+}): Promise<JsonRecord> {
+	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const runtimeClient = createRuntimeTrpcClient(workspaceId);
+	// Send a message to a running task session via the runtime API.
+	const sent = await runtimeClient.runtime.sendTaskSessionInput.mutate({
+		taskId: input.taskId,
+		text: input.message,
+	});
+	if (!sent.ok) {
+		throw new Error(sent.error ?? `Could not send message to task "${input.taskId}".`);
 	}
-}
-
-/**
- * B-5.7: after completing tasks, let the runtime dispose delivered worktrees
- * and apply retention. Best-effort — the runtime also runs it at startup.
- */
-async function requestWorkspaceMaintenance(runtimeClient: ReturnType<typeof createRuntimeTrpcClient>): Promise<void> {
-	await runtimeClient.workspace.runTaskWorkspaceMaintenance.mutate().catch(() => undefined);
-}
-
-async function readDependentsBlockedReason(
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>,
-	taskId: string,
-): Promise<string | null> {
-	try {
-		const info = await runtimeClient.runtime.getTaskDeliveryInfo.query({ taskId });
-		return info.dependentsUnlock.allowed ? null : (info.dependentsUnlock.reason ?? "No delivery evidence yet.");
-	} catch (error) {
-		return `Could not read the delivery receipt: ${toErrorMessage(error)}`;
-	}
+	return {
+		ok: true,
+		workspacePath: workspaceRepoPath,
+		response: sent,
+	};
 }
 
 async function completeTask(input: {
@@ -976,177 +743,52 @@ async function completeTask(input: {
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 
+	// Resolve target task IDs.
+	let taskIds: string[];
 	if (target.kind === "task") {
-		const completed = await completeTaskById({
-			cwd: input.cwd,
-			taskId: target.taskId,
-			projectPath: input.projectPath,
-			workspaceRepoPath,
-			runtimeClient,
-		});
-		if (completed.alreadyInDone) {
-			return {
-				ok: true,
-				message: `Task "${target.taskId}" is already in done.`,
-				task: completed.task,
-				workspacePath: workspaceRepoPath,
-				readyTaskIds: [],
-				autoStartedTasks: [],
-			};
-		}
-		await requestWorkspaceMaintenance(runtimeClient);
-		return {
-			ok: true,
-			task: completed.task,
-			workspacePath: workspaceRepoPath,
-			readyTaskIds: completed.readyTaskIds,
-			autoStartedTasks: completed.autoStartedTasks,
-			dependentsBlockedReason: completed.dependentsBlockedReason,
-			taskDispatch: completed.taskDispatch,
-		};
+		taskIds = [target.taskId];
+	} else {
+		const state = await runtimeClient.workspace.getState.query();
+		taskIds = findTasksInColumn(state, target.column).map(({ task }) => task.id);
 	}
 
-	const initialState = await runtimeClient.workspace.getState.query();
-	const targetTasks = findTasksInColumn(initialState, target.column);
-	if (targetTasks.length === 0) {
+	if (taskIds.length === 0) {
 		return {
 			ok: true,
-			column: target.column,
+			column: target.kind === "column" ? target.column : null,
 			workspacePath: workspaceRepoPath,
 			completedTasks: [],
-			alreadyDoneTasks: [],
-			readyTaskIds: [],
-			autoStartedTasks: [],
 			count: 0,
 		};
 	}
 
-	const results: CompleteTaskExecutionResult[] = [];
-	for (const { task } of targetTasks) {
-		results.push(
-			await completeTaskById({
-				cwd: input.cwd,
-				taskId: task.id,
-				projectPath: input.projectPath,
-				workspaceRepoPath,
-				runtimeClient,
-			}),
-		);
-	}
+	// BE-03: complete is a server-owned operation. The server handles the
+	// lifecycle transition, session stop, dispatch, and cleanup.
+	const results = await Promise.all(
+		taskIds.map(async (taskId) => {
+			const completed = await runtimeClient.tasks.complete.mutate({ taskId });
+			return {
+				taskId,
+				ok: completed.ok,
+				moved: completed.moved,
+				readyTaskIds: completed.readyTaskIds,
+				error: completed.error,
+			};
+		}),
+	);
 
-	const completedTasks = results.filter((result) => !result.alreadyInDone);
-	const alreadyDoneTasks = results.filter((result) => result.alreadyInDone);
-	if (completedTasks.length > 0) {
-		await requestWorkspaceMaintenance(runtimeClient);
+	const failed = results.filter((r) => !r.ok);
+	if (failed.length > 0) {
+		throw new Error(`Failed to complete ${failed.length} task(s): ${failed[0].error}`);
 	}
 
 	return {
 		ok: true,
-		column: target.column,
+		column: target.kind === "column" ? target.column : null,
 		workspacePath: workspaceRepoPath,
-		completedTasks: completedTasks.map((result) => result.task),
-		alreadyDoneTasks: alreadyDoneTasks.map((result) => result.task),
-		readyTaskIds: [...new Set(completedTasks.flatMap((result) => result.readyTaskIds))],
-		autoStartedTasks: completedTasks.flatMap((result) => result.autoStartedTasks),
-		dependentsBlocked: completedTasks
-			.filter((result) => result.dependentsBlockedReason !== null)
-			.map((result) => ({ taskId: result.taskId, reason: result.dependentsBlockedReason })),
-		taskDispatch: completedTasks.flatMap((result) =>
-			result.taskDispatch ? [{ taskId: result.taskId, ...result.taskDispatch }] : [],
-		),
-		count: completedTasks.length,
-	};
-}
-
-async function trashTaskById(input: {
-	cwd: string;
-	taskId: string;
-	projectPath?: string;
-	workspaceRepoPath: string;
-	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
-}): Promise<TrashTaskExecutionResult> {
-	const mutation = await mutateWorkspaceState<TrashTaskMutationValue>(input.workspaceRepoPath, (latestState) => {
-		const latestRecord = findTaskRecord(latestState, input.taskId);
-		if (!latestRecord) {
-			throw new Error(`Task "${input.taskId}" was not found in workspace ${input.workspaceRepoPath}.`);
-		}
-		if (latestRecord.columnId === "trash") {
-			return {
-				board: latestState.board,
-				value: {
-					task: formatTaskRecord(latestState, latestRecord.task, latestRecord.columnId),
-					previousColumnId: latestRecord.columnId,
-					readyTaskIds: [] as string[],
-					alreadyInTrash: true,
-				},
-				save: false,
-			};
-		}
-
-		const trashed = trashTaskAndGetReadyLinkedTaskIds(latestState.board, input.taskId);
-		if (!trashed.moved || !trashed.task) {
-			throw new Error(`Task "${input.taskId}" could not be moved to trash.`);
-		}
-
-		const nextState: RuntimeWorkspaceStateResponse = {
-			...latestState,
-			board: trashed.board,
-		};
-		return {
-			board: trashed.board,
-			value: {
-				task: formatTaskRecord(nextState, trashed.task, "trash"),
-				previousColumnId: latestRecord.columnId,
-				readyTaskIds: trashed.readyTaskIds,
-				alreadyInTrash: false,
-			},
-		};
-	});
-
-	if (mutation.saved) {
-		await notifyRuntimeWorkspaceStateUpdated(input.runtimeClient);
-	}
-
-	if (mutation.value.alreadyInTrash) {
-		return {
-			task: mutation.value.task,
-			taskId: input.taskId,
-			previousColumnId: mutation.value.previousColumnId,
-			readyTaskIds: [],
-			autoStartedTasks: [],
-			worktreeDeleted: false,
-			worktreePreserved: false,
-			alreadyInTrash: true,
-		};
-	}
-
-	if (columnCanHaveLiveTaskSession(mutation.value.previousColumnId)) {
-		await stopTaskRuntimeSession(input.runtimeClient, input.taskId);
-	}
-
-	const autoStartedTasks: JsonRecord[] = [];
-	for (const readyTaskId of mutation.value.readyTaskIds) {
-		const started = await startTask({
-			cwd: input.cwd,
-			taskId: readyTaskId,
-			projectPath: input.projectPath,
-		});
-		autoStartedTasks.push(started);
-	}
-
-	const deletedWorkspace = await deleteTaskWorkspace(input.runtimeClient, input.taskId);
-
-	return {
-		task: mutation.value.task,
-		taskId: input.taskId,
-		previousColumnId: mutation.value.previousColumnId,
-		readyTaskIds: mutation.value.readyTaskIds,
-		autoStartedTasks,
-		worktreeDeleted: deletedWorkspace.removed,
-		worktreePreserved: deletedWorkspace.preserved,
-		worktreePreservationBlockedReason: deletedWorkspace.blockedReason ?? undefined,
-		worktreeDeleteError: deletedWorkspace.error,
-		alreadyInTrash: false,
+		completedTasks: results.map((r) => ({ taskId: r.taskId, moved: r.moved })),
+		readyTaskIds: [...new Set(results.flatMap((r) => r.readyTaskIds))],
+		count: results.length,
 	};
 }
 
@@ -1161,85 +803,59 @@ async function trashTask(input: {
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 
+	// Resolve target task IDs.
+	let taskIds: string[];
 	if (target.kind === "task") {
-		const trashed = await trashTaskById({
-			cwd: input.cwd,
-			taskId: target.taskId,
-			projectPath: input.projectPath,
-			workspaceRepoPath,
-			runtimeClient,
-		});
-		if (trashed.alreadyInTrash) {
-			return {
-				ok: true,
-				message: `Task "${target.taskId}" is already in trash.`,
-				task: trashed.task,
-				workspacePath: workspaceRepoPath,
-				readyTaskIds: [],
-				autoStartedTasks: [],
-			};
-		}
-		return {
-			ok: true,
-			task: trashed.task,
-			workspacePath: workspaceRepoPath,
-			readyTaskIds: trashed.readyTaskIds,
-			autoStartedTasks: trashed.autoStartedTasks,
-			worktreeDeleted: trashed.worktreeDeleted,
-			worktreePreserved: trashed.worktreePreserved,
-			worktreePreservationBlockedReason: trashed.worktreePreservationBlockedReason,
-			worktreeDeleteError: trashed.worktreeDeleteError,
-		};
+		taskIds = [target.taskId];
+	} else {
+		const state = await runtimeClient.workspace.getState.query();
+		taskIds = findTasksInColumn(state, target.column).map(({ task }) => task.id);
 	}
 
-	const initialState = await runtimeClient.workspace.getState.query();
-	const targetTasks = findTasksInColumn(initialState, target.column);
-	if (targetTasks.length === 0) {
+	if (taskIds.length === 0) {
 		return {
 			ok: true,
-			column: target.column,
+			column: target.kind === "column" ? target.column : null,
 			workspacePath: workspaceRepoPath,
 			trashedTasks: [],
-			alreadyTrashedTasks: [],
-			readyTaskIds: [],
-			autoStartedTasks: [],
-			worktreeCleanup: [],
 			count: 0,
+			worktreeCleanup: [],
 		};
 	}
 
-	const results: TrashTaskExecutionResult[] = [];
-	for (const { task } of targetTasks) {
-		results.push(
-			await trashTaskById({
-				cwd: input.cwd,
-				taskId: task.id,
-				projectPath: input.projectPath,
-				workspaceRepoPath,
-				runtimeClient,
-			}),
-		);
-	}
+	// BE-03: discard is a server-owned operation. The server handles the
+	// lifecycle transition, session stop, and worktree cleanup.
+	const results = await Promise.all(
+		taskIds.map(async (taskId) => {
+			const discarded = await runtimeClient.tasks.discard.mutate({ taskId });
+			return {
+				taskId,
+				ok: discarded.ok,
+				moved: discarded.moved,
+				cleanup: discarded.cleanup,
+				error: discarded.error,
+			};
+		}),
+	);
 
-	const trashedTasks = results.filter((result) => !result.alreadyInTrash);
-	const alreadyTrashedTasks = results.filter((result) => result.alreadyInTrash);
+	const failed = results.filter((r) => !r.ok);
+	if (failed.length > 0) {
+		throw new Error(`Failed to trash ${failed.length} task(s): ${failed[0].error}`);
+	}
 
 	return {
 		ok: true,
-		column: target.column,
+		column: target.kind === "column" ? target.column : null,
 		workspacePath: workspaceRepoPath,
-		trashedTasks: trashedTasks.map((result) => result.task),
-		alreadyTrashedTasks: alreadyTrashedTasks.map((result) => result.task),
-		readyTaskIds: [...new Set(trashedTasks.flatMap((result) => result.readyTaskIds))],
-		autoStartedTasks: trashedTasks.flatMap((result) => result.autoStartedTasks),
-		worktreeCleanup: trashedTasks.map((result) => ({
-			taskId: result.taskId,
-			removed: result.worktreeDeleted,
-			preserved: result.worktreePreserved,
-			blockedReason: result.worktreePreservationBlockedReason ?? null,
-			error: result.worktreeDeleteError,
+		trashedTasks: results.map((r) => ({ taskId: r.taskId, moved: r.moved })),
+		count: results.length,
+		worktreeCleanup: results.map((r) => ({
+			taskId: r.taskId,
+			removed: r.cleanup?.removed ?? false,
+			preserved: r.cleanup?.preserved ?? false,
+			blockedReason: r.cleanup?.blockedReason ?? null,
+			error: r.cleanup?.error,
 		})),
-		count: trashedTasks.length,
 	};
 }
 
@@ -1503,94 +1119,60 @@ async function deleteTaskCommand(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const mutation = await mutateWorkspaceState(workspaceRepoPath, (latestState) => {
-		const latestTargetRecords =
-			target.kind === "task"
-				? (() => {
-						const record = findTaskRecord(latestState, target.taskId);
-						if (!record) {
-							throw new Error(`Task "${target.taskId}" was not found in workspace ${workspaceRepoPath}.`);
-						}
-						return [record];
-					})()
-				: findTasksInColumn(latestState, target.column);
 
-		if (latestTargetRecords.length === 0) {
-			return {
-				board: latestState.board,
-				value: {
-					deletedTaskIds: [] as string[],
-					taskIdsRequiringStop: [] as string[],
-					deletedTasks: [] as JsonRecord[],
-				},
-				save: false,
-			};
-		}
-
-		const deleted = deleteTasksFromBoard(
-			latestState.board,
-			latestTargetRecords.map(({ task }) => task.id),
-		);
-		if (!deleted.deleted) {
-			return {
-				board: latestState.board,
-				value: {
-					deletedTaskIds: [] as string[],
-					taskIdsRequiringStop: [] as string[],
-					deletedTasks: [] as JsonRecord[],
-				},
-				save: false,
-			};
-		}
-
-		const deletedTasks = latestTargetRecords.map(({ task, columnId }) =>
-			formatTaskRecord(latestState, task, columnId),
-		);
-		const taskIdsRequiringStop = latestTargetRecords
-			.filter(({ columnId }) => columnCanHaveLiveTaskSession(columnId))
-			.map(({ task }) => task.id);
-		return {
-			board: deleted.board,
-			value: {
-				deletedTaskIds: deleted.deletedTaskIds,
-				taskIdsRequiringStop,
-				deletedTasks,
-			},
-		};
-	});
-
-	if (mutation.saved) {
-		await notifyRuntimeWorkspaceStateUpdated(runtimeClient);
+	// Resolve target task IDs first.
+	let taskIds: string[];
+	if (target.kind === "task") {
+		taskIds = [target.taskId];
+	} else {
+		const state = await runtimeClient.workspace.getState.query();
+		taskIds = findTasksInColumn(state, target.column).map(({ task }) => task.id);
 	}
 
-	if (mutation.value.deletedTaskIds.length === 0) {
+	if (taskIds.length === 0) {
 		return {
 			ok: true,
 			workspacePath: workspaceRepoPath,
 			column: target.kind === "column" ? target.column : null,
 			deletedTasks: [],
 			count: 0,
+			worktreeCleanup: [],
 		};
 	}
 
-	await Promise.all(
-		mutation.value.taskIdsRequiringStop.map(async (taskId) => await stopTaskRuntimeSession(runtimeClient, taskId)),
+	// BE-03: delete is a server-owned operation. Delete each task via the
+	// server API; the server handles session stop and worktree cleanup.
+	const results = await Promise.all(
+		taskIds.map(async (taskId) => {
+			const deleted = await runtimeClient.tasks.delete.mutate({ taskId });
+			return {
+				taskId,
+				ok: deleted.ok,
+				deleted: deleted.deleted,
+				error: deleted.error,
+				cleanup: deleted.cleanup,
+			};
+		}),
 	);
 
-	const workspaceCleanupResults = await Promise.all(
-		mutation.value.deletedTaskIds.map(async (taskId) => ({
-			taskId,
-			...(await deleteTaskWorkspace(runtimeClient, taskId)),
-		})),
-	);
+	const failed = results.filter((r) => !r.ok);
+	if (failed.length > 0) {
+		throw new Error(`Failed to delete ${failed.length} task(s): ${failed[0].error}`);
+	}
 
 	return {
 		ok: true,
 		workspacePath: workspaceRepoPath,
 		column: target.kind === "column" ? target.column : null,
-		deletedTasks: mutation.value.deletedTasks,
-		count: mutation.value.deletedTaskIds.length,
-		worktreeCleanup: workspaceCleanupResults,
+		deletedTasks: results.map((r) => ({ taskId: r.taskId })),
+		count: results.length,
+		worktreeCleanup: results.map((r) => ({
+			taskId: r.taskId,
+			removed: r.cleanup?.removed ?? false,
+			preserved: r.cleanup?.preserved ?? false,
+			blockedReason: r.cleanup?.blockedReason ?? null,
+			error: r.cleanup?.error,
+		})),
 	};
 }
 
@@ -2043,6 +1625,125 @@ export function registerTaskCommand(program: Command): void {
 					await startTask({
 						cwd: process.cwd(),
 						taskId: options.taskId,
+						projectPath: options.projectPath,
+					}),
+			);
+		});
+
+	task
+		.command("create-and-start")
+		.description("Create a task in backlog and immediately start its agent session.")
+		.option("--title <text>", "Task title.")
+		.requiredOption("--prompt <text>", "Task prompt text.")
+		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.option("--base-ref <branch>", "Task base branch/ref.")
+		.option("--start-in-plan-mode [value]", "Set plan mode (true|false). Flag-only implies true.")
+		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
+		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
+		.option("--agent-id <id>", `Agent override: ${VALID_AGENT_IDS.join(" | ")} | default.`)
+		.option("--cline-provider <id>", 'Cline provider override. Use "default" for workspace default.')
+		.option("--cline-model <id>", 'Cline model override. Use "default" for workspace default.')
+		.option(
+			"--cline-reasoning-effort <level>",
+			"Cline reasoning effort override: default | low | medium | high | xhigh.",
+		)
+		.action(
+			async (options: {
+				title?: string;
+				prompt: string;
+				projectPath?: string;
+				baseRef?: string;
+				startInPlanMode?: unknown;
+				autoReviewEnabled?: unknown;
+				autoReviewMode?: "commit" | "pr";
+				agentId?: string;
+				clineProvider?: string;
+				clineModel?: string;
+				clineReasoningEffort?: string;
+			}) => {
+				await runTaskCommand(
+					async () =>
+						await createAndStartTask({
+							cwd: process.cwd(),
+							title: options.title,
+							prompt: options.prompt,
+							projectPath: options.projectPath,
+							baseRef: options.baseRef,
+							startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
+							autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
+							autoReviewMode: options.autoReviewMode,
+							agentId: parseAgentId(options.agentId) ?? undefined,
+							clineSettings: buildTaskClineSettingsForCreate({
+								providerId: parseOptionalStringOrDefault(options.clineProvider) ?? undefined,
+								modelId: parseOptionalStringOrDefault(options.clineModel) ?? undefined,
+								reasoningEffort: parseTaskClineReasoningEffort(options.clineReasoningEffort),
+							}),
+						}),
+				);
+			},
+		);
+
+	task
+		.command("pause")
+		.description("Pause a running task session (stop the process, keep the card in place).")
+		.requiredOption("--task-id <id>", "Task ID.")
+		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.action(async (options: { taskId: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await pauseTaskCommand({
+						cwd: process.cwd(),
+						taskId: options.taskId,
+						projectPath: options.projectPath,
+					}),
+			);
+		});
+
+	task
+		.command("resume")
+		.description("Resume a paused task session.")
+		.requiredOption("--task-id <id>", "Task ID.")
+		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.action(async (options: { taskId: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await resumeTaskCommand({
+						cwd: process.cwd(),
+						taskId: options.taskId,
+						projectPath: options.projectPath,
+					}),
+			);
+		});
+
+	task
+		.command("return-to-backlog")
+		.description("Return an In Progress task to Backlog (server-owned deferral).")
+		.requiredOption("--task-id <id>", "Task ID.")
+		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.action(async (options: { taskId: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await returnToBacklogCommand({
+						cwd: process.cwd(),
+						taskId: options.taskId,
+						projectPath: options.projectPath,
+					}),
+			);
+		});
+
+	task
+		.command("send")
+		.description("Send a message to a running task agent session.")
+		.requiredOption("--task-id <id>", "Task ID.")
+		.requiredOption("--message <text>", "Message text to send to the agent.")
+		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.action(async (options: { taskId: string; message: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await sendTaskMessageCommand({
+						cwd: process.cwd(),
+						taskId: options.taskId,
+						message: options.message,
 						projectPath: options.projectPath,
 					}),
 			);
