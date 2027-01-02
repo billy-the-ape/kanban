@@ -144,7 +144,7 @@ The deterministic test suites covering this chain are:
 | `test/runtime/review/auto-review-worker.test.ts` | AUTOREV-04 worker launch, path validation, env scrubbing, prompt rendering |
 | `test/runtime/review/auto-review-publication.test.ts` | AUTOREV-05 verdict validation, rendering, publication policy |
 | `test/runtime/review/auto-review-repair.test.ts` | AUTOREV-05 credentials, self-approval blocker, reconciliation |
-| `test/runtime/review/auto-review-cross-cutting.test.ts` | AUTOREV-08 sentinel, isolation, process cleanup, agent-change independence |
+| `test/runtime/review/auto-review-cross-cutting.test.ts` | AUTOREV-08 no-shell argument passing, prompt rendering, env scrubbing, path validation, process cleanup, agent-change preservation |
 | `test/integration/auto-review-merge-gate.integration.test.ts` | AUTOREV-06 merge gate with fake GitHub |
 | `web-ui/src/components/task-auto-review-settings-controls.test.tsx` | AUTOREV-07 task panel controls |
 | `web-ui/src/hooks/use-task-editor-auto-review.test.tsx` | AUTOREV-07 task editor integration |
