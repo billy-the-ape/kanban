@@ -94,6 +94,7 @@ import {
 	mutateWorkspaceState,
 } from "../state/workspace-state";
 import { shouldRunMergedPrStartupRecovery } from "../task-dispatch/task-dispatch-service";
+import { createTaskOperationsApi } from "../task-operations/task-operations-service";
 import { sharedPiModelCapacityGate } from "../terminal/pi-model-capacity";
 import { resolvePiTurnTarget } from "../terminal/pi-turn-target";
 import type { TerminalSessionManager } from "../terminal/session-manager";
@@ -1173,48 +1174,70 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		const requestUrl = new URL(req.url ?? "/", "http://localhost");
 		const scope = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 		const runtimeApi = buildRuntimeApi();
+		const workspaceApi = createWorkspaceApi({
+			ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
+			getScopedClineTaskSessionService,
+			getClineTaskSessionSummaries: (workspaceId) => deps.runtimeStateHub.listClineTaskSessionSummaries(workspaceId),
+			broadcastRuntimeWorkspaceStateUpdated: broadcastRuntimeWorkspaceStateUpdatedWithReconcile,
+			broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,
+			buildWorkspaceStateSnapshot: deps.workspaceRegistry.buildWorkspaceStateSnapshot,
+			// B-9.2: a board save may complete prerequisites — fire a queue pass.
+			runTaskDispatchPass: (dispatchScope) => {
+				void runtimeApi.dispatchReadyTasks(dispatchScope).catch((error) => {
+					deps.warn(
+						`[task-dispatch] Queue pass after board save failed for ${dispatchScope.workspaceId}: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				});
+			},
+			// COMMENT-0: board saves can add/remove/enable PR comment
+			// subscriptions; refresh immediately (fire-and-forget).
+			refreshPrCommentTracking: (refreshScope) => {
+				void prCommentAutomationService.refreshWorkspace(refreshScope).catch((error) => {
+					deps.warn(
+						`[pr-comment-automation] Refresh failed for ${refreshScope.workspaceId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			},
+			// PRTRACK-1: reconcile task-derived PR tracking subscriptions after
+			// a board change (card created/moved/checkboxes changed).
+			runPrTrackingReconcilePass: (scope) => {
+				// Shared single-flight pass (also used by the poll-time backstop
+				// and the PR tracking API), so passes never interleave.
+				void runPrTrackingReconcilePassShared().catch((error) => {
+					deps.warn(`[pr-tracking] Reconcile pass failed for ${scope.workspaceId}: ${error}`);
+				});
+			},
+			// PRLINK-9: one-shot metadata refresh of already-linked PRs.
+			getPrTrackingCoordinator: () => getPrTrackingState().coordinator,
+		});
 		return {
 			requestedWorkspaceId: scope.requestedWorkspaceId,
 			workspaceScope: scope.workspaceScope,
 			runtimeApi,
-			workspaceApi: createWorkspaceApi({
-				ensureTerminalManagerForWorkspace: deps.ensureTerminalManagerForWorkspace,
-				getScopedClineTaskSessionService,
-				getClineTaskSessionSummaries: (workspaceId) =>
-					deps.runtimeStateHub.listClineTaskSessionSummaries(workspaceId),
-				broadcastRuntimeWorkspaceStateUpdated: broadcastRuntimeWorkspaceStateUpdatedWithReconcile,
-				broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,
-				buildWorkspaceStateSnapshot: deps.workspaceRegistry.buildWorkspaceStateSnapshot,
-				// B-9.2: a board save may complete prerequisites — fire a queue pass.
+			workspaceApi,
+			// BE-03: server-owned task operations reuse the runtime launch and
+			// workspace cleanup safeguards rather than reimplementing them.
+			taskOperationsApi: createTaskOperationsApi({
+				mutateWorkspaceState,
+				loadWorkspaceStateSnapshot: deps.workspaceRegistry.buildWorkspaceStateSnapshot,
+				startTaskSession: runtimeApi.startTaskSession,
+				stopTaskSession: runtimeApi.stopTaskSession,
+				returnQueuedTaskToBacklog: runtimeApi.returnQueuedTaskToBacklog,
+				deleteWorktree: workspaceApi.deleteWorktree,
+				runTaskWorkspaceMaintenance: workspaceApi.runTaskWorkspaceMaintenance,
 				runTaskDispatchPass: (dispatchScope) => {
 					void runtimeApi.dispatchReadyTasks(dispatchScope).catch((error) => {
 						deps.warn(
-							`[task-dispatch] Queue pass after board save failed for ${dispatchScope.workspaceId}: ${
+							`[task-dispatch] Queue pass after task operation failed for ${dispatchScope.workspaceId}: ${
 								error instanceof Error ? error.message : String(error)
 							}`,
 						);
 					});
 				},
-				// COMMENT-0: board saves can add/remove/enable PR comment
-				// subscriptions; refresh immediately (fire-and-forget).
-				refreshPrCommentTracking: (refreshScope) => {
-					void prCommentAutomationService.refreshWorkspace(refreshScope).catch((error) => {
-						deps.warn(
-							`[pr-comment-automation] Refresh failed for ${refreshScope.workspaceId}: ${error instanceof Error ? error.message : String(error)}`,
-						);
-					});
-				},
-				// PRTRACK-1: reconcile task-derived PR tracking subscriptions after
-				// a board change (card created/moved/checkboxes changed).
-				runPrTrackingReconcilePass: (scope) => {
-					// Shared single-flight pass (also used by the poll-time backstop
-					// and the PR tracking API), so passes never interleave.
-					void runPrTrackingReconcilePassShared().catch((error) => {
-						deps.warn(`[pr-tracking] Reconcile pass failed for ${scope.workspaceId}: ${error}`);
-					});
-				},
-				// PRLINK-9: one-shot metadata refresh of already-linked PRs.
-				getPrTrackingCoordinator: () => getPrTrackingState().coordinator,
+				broadcastRuntimeWorkspaceStateUpdated: broadcastRuntimeWorkspaceStateUpdatedWithReconcile,
+				broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,
 			}),
 			projectsApi: createProjectsApi({
 				getActiveWorkspacePath: deps.workspaceRegistry.getActiveWorkspacePath,

@@ -147,7 +147,7 @@ export async function preserveTaskWorktree(options: {
 
 	const existing = await readTaskPreservationRecord(taskId);
 	const now = Date.now();
-	const preserved = blockedReasons.length === 0;
+	let preserved = blockedReasons.length === 0;
 	const record: RuntimeTaskPreservationRecord = {
 		taskId: options.taskId,
 		worktreePath: options.worktreePath,
@@ -166,7 +166,11 @@ export async function preserveTaskWorktree(options: {
 	try {
 		await writeTaskPreservationRecord(record);
 	} catch (error) {
+		// A preservation that cannot be manifested is not durable: report it as
+		// blocked so a caller (e.g. worktree deletion) cannot treat it as proven.
+		preserved = false;
 		record.status = "blocked";
+		record.preservedAt = existing?.preservedAt ?? null;
 		blockedReasons.push(`Could not write preservation manifest: ${toErrorMessage(error)}`);
 		record.blockedReasons = [...blockedReasons, ...warnings];
 	}

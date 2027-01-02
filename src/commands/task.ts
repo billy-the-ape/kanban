@@ -18,16 +18,12 @@ import type {
 import { runtimeAgentIdSchema, runtimeClineReasoningEffortSchema } from "../core/api-contract";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import {
-	addTaskDependency,
-	addTaskToColumn,
 	completeTaskAndGetReadyLinkedTaskIds,
 	deleteTasksFromBoard,
 	getTaskColumnId,
 	moveTaskToColumn,
 	type RuntimeAddTaskDependencyResult,
-	removeTaskDependency,
 	trashTaskAndGetReadyLinkedTaskIds,
-	updateTask,
 } from "../core/task-board-mutations";
 import type { PrInstalledConsumers } from "../pr-tracking/pr-consumer-registry";
 import { evaluatePrLifecycleGate, isCommentServableAgent } from "../pr-tracking/pr-lifecycle-gate";
@@ -322,10 +318,6 @@ async function updateRuntimeWorkspaceState<T>(
 	return mutationResponse.value;
 }
 
-function resolveTaskBaseRef(state: RuntimeWorkspaceStateResponse): string {
-	return state.git.currentBranch ?? state.git.defaultBranch ?? state.git.branches[0] ?? "";
-}
-
 function findTaskRecord(
 	state: RuntimeWorkspaceStateResponse,
 	taskId: string,
@@ -496,46 +488,37 @@ async function createTask(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const created = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (state) => {
-		const resolvedBaseRef = (input.baseRef ?? "").trim() || resolveTaskBaseRef(state);
-		if (!resolvedBaseRef) {
-			throw new Error("Could not determine task base branch for this workspace.");
-		}
-		const result = addTaskToColumn(
-			state.board,
-			"backlog",
-			{
-				title: input.title,
-				prompt: input.prompt,
-				startInPlanMode: input.startInPlanMode,
-				autoReviewEnabled: input.autoReviewEnabled,
-				autoReviewMode: input.autoReviewMode,
-				agentId: input.agentId,
-				clineSettings: input.clineSettings,
-				baseRef: resolvedBaseRef,
-			},
-			() => globalThis.crypto.randomUUID(),
-		);
-		return {
-			board: result.board,
-			value: result.task,
-		};
+	// BE-03: creation is a server-owned operation; the CLI no longer mutates
+	// local workspace state directly.
+	const created = await runtimeClient.tasks.create.mutate({
+		title: input.title,
+		prompt: input.prompt,
+		baseRef: input.baseRef,
+		startInPlanMode: input.startInPlanMode,
+		autoReviewEnabled: input.autoReviewEnabled,
+		autoReviewMode: input.autoReviewMode,
+		agentId: input.agentId,
+		clineSettings: input.clineSettings,
 	});
+	if (!created.ok || !created.task) {
+		throw new Error(created.error ?? "Could not create task.");
+	}
+	const task = created.task;
 
 	return {
 		ok: true,
 		task: {
-			id: created.id,
+			id: task.id,
 			column: "backlog",
 			workspacePath: workspaceRepoPath,
-			title: created.title,
-			prompt: created.prompt,
-			baseRef: created.baseRef,
-			startInPlanMode: created.startInPlanMode,
-			autoReviewEnabled: created.autoReviewEnabled === true,
-			autoReviewMode: created.autoReviewMode ?? "commit",
-			...(created.agentId ? { agentId: created.agentId } : {}),
-			...formatTaskClineSettings(created.clineSettings),
+			title: task.title,
+			prompt: task.prompt,
+			baseRef: task.baseRef,
+			startInPlanMode: task.startInPlanMode,
+			autoReviewEnabled: task.autoReviewEnabled === true,
+			autoReviewMode: task.autoReviewMode ?? "commit",
+			...(task.agentId ? { agentId: task.agentId } : {}),
+			...formatTaskClineSettings(task.clineSettings),
 		},
 	};
 }
@@ -573,45 +556,36 @@ async function updateTaskCommand(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const updated = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (runtimeState) => {
-		const taskRecord = findTaskRecord(runtimeState, input.taskId);
-		if (!taskRecord) {
-			throw new Error(`Task "${input.taskId}" was not found in workspace ${workspaceRepoPath}.`);
-		}
-		const nextTaskClineSettings = buildTaskClineSettingsForUpdate(taskRecord.task.clineSettings, {
-			providerId: input.clineProviderId,
-			modelId: input.clineModelId,
-			reasoningEffort: input.clineReasoningEffort,
-		});
-
-		const updatedTask = updateTask(runtimeState.board, input.taskId, {
-			title: input.title ?? taskRecord.task.title,
-			prompt: input.prompt ?? taskRecord.task.prompt,
-			baseRef: input.baseRef ?? taskRecord.task.baseRef,
-			startInPlanMode: input.startInPlanMode ?? taskRecord.task.startInPlanMode,
-			autoReviewEnabled: input.autoReviewEnabled ?? taskRecord.task.autoReviewEnabled === true,
-			autoReviewMode: input.autoReviewMode ?? taskRecord.task.autoReviewMode ?? "commit",
-			agentId: input.agentId,
-			clineSettings: nextTaskClineSettings,
-		});
-		if (!updatedTask.updated || !updatedTask.task) {
-			throw new Error(`Task "${input.taskId}" could not be updated.`);
-		}
-
-		const nextState: RuntimeWorkspaceStateResponse = {
-			...runtimeState,
-			board: updatedTask.board,
-		};
-
-		return {
-			board: updatedTask.board,
-			value: formatTaskRecord(nextState, updatedTask.task, taskRecord.columnId),
-		};
+	const runtimeState = await runtimeClient.workspace.getState.query();
+	const taskRecord = findTaskRecord(runtimeState, input.taskId);
+	if (!taskRecord) {
+		throw new Error(`Task "${input.taskId}" was not found in workspace ${workspaceRepoPath}.`);
+	}
+	const nextTaskClineSettings = buildTaskClineSettingsForUpdate(taskRecord.task.clineSettings, {
+		providerId: input.clineProviderId,
+		modelId: input.clineModelId,
+		reasoningEffort: input.clineReasoningEffort,
 	});
+
+	// BE-03: the edit is applied by the server-owned update operation.
+	const updated = await runtimeClient.tasks.update.mutate({
+		taskId: input.taskId,
+		title: input.title ?? taskRecord.task.title,
+		prompt: input.prompt ?? taskRecord.task.prompt,
+		baseRef: input.baseRef ?? taskRecord.task.baseRef,
+		startInPlanMode: input.startInPlanMode ?? taskRecord.task.startInPlanMode,
+		autoReviewEnabled: input.autoReviewEnabled ?? taskRecord.task.autoReviewEnabled === true,
+		autoReviewMode: input.autoReviewMode ?? taskRecord.task.autoReviewMode ?? "commit",
+		agentId: input.agentId,
+		clineSettings: nextTaskClineSettings,
+	});
+	if (!updated.ok || !updated.updated || !updated.task) {
+		throw new Error(updated.error ?? `Task "${input.taskId}" could not be updated.`);
+	}
 
 	return {
 		ok: true,
-		task: updated,
+		task: formatTaskRecord(runtimeState, updated.task, taskRecord.columnId),
 		workspacePath: workspaceRepoPath,
 	};
 }
@@ -625,25 +599,19 @@ async function linkTasks(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const dependency = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (runtimeState) => {
-		const linked = addTaskDependency(runtimeState.board, input.taskId, input.linkedTaskId);
-		if (!linked.added || !linked.dependency) {
-			throw new Error(getLinkFailureMessage(linked.reason));
-		}
-
-		const nextState: RuntimeWorkspaceStateResponse = {
-			...runtimeState,
-			board: linked.board,
-		};
-		return {
-			board: linked.board,
-			value: formatDependencyRecord(nextState, linked.dependency),
-		};
+	// BE-03: linking is a server-owned operation.
+	const linked = await runtimeClient.tasks.linkDependency.mutate({
+		taskId: input.taskId,
+		linkedTaskId: input.linkedTaskId,
 	});
+	if (!linked.ok || !linked.added || !linked.dependency) {
+		throw new Error(linked.error ?? getLinkFailureMessage(linked.reason ?? undefined));
+	}
+	const runtimeState = await runtimeClient.workspace.getState.query();
 	return {
 		ok: true,
 		workspacePath: workspaceRepoPath,
-		dependency,
+		dependency: formatDependencyRecord(runtimeState, linked.dependency),
 	};
 }
 
@@ -651,31 +619,20 @@ async function unlinkTasks(input: { cwd: string; dependencyId: string; projectPa
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const removedDependency = await updateRuntimeWorkspaceState(runtimeClient, workspaceRepoPath, (runtimeState) => {
-		const dependency =
-			runtimeState.board.dependencies.find((candidate) => candidate.id === input.dependencyId) ?? null;
-		if (!dependency) {
-			throw new Error(`Dependency "${input.dependencyId}" was not found in workspace ${workspaceRepoPath}.`);
-		}
-
-		const unlinked = removeTaskDependency(runtimeState.board, input.dependencyId);
-		if (!unlinked.removed) {
-			throw new Error(`Dependency "${input.dependencyId}" could not be removed.`);
-		}
-
-		const nextState: RuntimeWorkspaceStateResponse = {
-			...runtimeState,
-			board: unlinked.board,
-		};
-		return {
-			board: unlinked.board,
-			value: formatDependencyRecord(nextState, dependency),
-		};
-	});
+	const runtimeState = await runtimeClient.workspace.getState.query();
+	const dependency = runtimeState.board.dependencies.find((candidate) => candidate.id === input.dependencyId) ?? null;
+	if (!dependency) {
+		throw new Error(`Dependency "${input.dependencyId}" was not found in workspace ${workspaceRepoPath}.`);
+	}
+	// BE-03: unlinking is a server-owned operation.
+	const unlinked = await runtimeClient.tasks.unlinkDependency.mutate({ dependencyId: input.dependencyId });
+	if (!unlinked.ok || !unlinked.removed) {
+		throw new Error(unlinked.error ?? `Dependency "${input.dependencyId}" could not be removed.`);
+	}
 	return {
 		ok: true,
 		workspacePath: workspaceRepoPath,
-		removedDependency,
+		removedDependency: formatDependencyRecord(runtimeState, dependency),
 	};
 }
 

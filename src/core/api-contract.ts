@@ -6197,3 +6197,192 @@ export const runtimePreviewFollowStatusResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimePreviewFollowStatusResponse = z.infer<typeof runtimePreviewFollowStatusResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// BE-03: server-owned task operations.
+//
+// Typed procedures that consolidate task creation, editing, dependency
+// linking, lifecycle transitions (start/pause/resume/return-to-backlog,
+// complete, discard, delete) into authoritative server-side operations.
+// Clients request an action and display the outcome; they do not orchestrate
+// multi-step workflows or bypass server safeguards. Every mutation runs under
+// the per-workspace lock, validates the lifecycle transition, and returns a
+// stable, structured result so retries are idempotent.
+// ---------------------------------------------------------------------------
+
+/** Fields accepted when creating a task card (placed in Backlog). */
+export const runtimeTaskCreateRequestSchema = z.object({
+	title: z.string().optional(),
+	prompt: z.string().min(1),
+	baseRef: z.string().optional(),
+	startInPlanMode: z.boolean().optional(),
+	autoReviewEnabled: z.boolean().optional(),
+	autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
+	images: z.array(runtimeTaskImageSchema).optional(),
+	agentId: runtimeAgentIdSchema.optional(),
+	clineSettings: runtimeTaskClineSettingsSchema.optional(),
+});
+export type RuntimeTaskCreateRequest = z.infer<typeof runtimeTaskCreateRequestSchema>;
+
+export const runtimeTaskCreateResponseSchema = z.object({
+	ok: z.boolean(),
+	task: runtimeBoardCardSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskCreateResponse = z.infer<typeof runtimeTaskCreateResponseSchema>;
+
+/** Create a task and start its agent session as one server-owned workflow. */
+export const runtimeTaskCreateAndStartRequestSchema = runtimeTaskCreateRequestSchema;
+export type RuntimeTaskCreateAndStartRequest = z.infer<typeof runtimeTaskCreateAndStartRequestSchema>;
+
+export const runtimeTaskCreateAndStartResponseSchema = z.object({
+	ok: z.boolean(),
+	task: runtimeBoardCardSchema.nullable(),
+	summary: runtimeTaskSessionSummarySchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskCreateAndStartResponse = z.infer<typeof runtimeTaskCreateAndStartResponseSchema>;
+
+/** Edit a task card's mutable fields. Server-owned fields are preserved. */
+export const runtimeTaskUpdateRequestSchema = z.object({
+	taskId: z.string().min(1),
+	title: z.string().optional(),
+	prompt: z.string().min(1),
+	baseRef: z.string().optional(),
+	startInPlanMode: z.boolean().optional(),
+	autoReviewEnabled: z.boolean().optional(),
+	autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
+	images: z.array(runtimeTaskImageSchema).optional(),
+	agentId: runtimeAgentIdSchema.nullable().optional(),
+	clineSettings: runtimeTaskClineSettingsSchema.nullable().optional(),
+});
+export type RuntimeTaskUpdateRequest = z.infer<typeof runtimeTaskUpdateRequestSchema>;
+
+export const runtimeTaskUpdateResponseSchema = z.object({
+	ok: z.boolean(),
+	updated: z.boolean(),
+	task: runtimeBoardCardSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskUpdateResponse = z.infer<typeof runtimeTaskUpdateResponseSchema>;
+
+/** Link two tasks as a dependency edge (at least one endpoint in Backlog). */
+export const runtimeTaskLinkDependencyRequestSchema = z.object({
+	taskId: z.string().min(1),
+	linkedTaskId: z.string().min(1),
+});
+export type RuntimeTaskLinkDependencyRequest = z.infer<typeof runtimeTaskLinkDependencyRequestSchema>;
+
+export const runtimeTaskLinkDependencyResponseSchema = z.object({
+	ok: z.boolean(),
+	added: z.boolean(),
+	dependency: runtimeBoardDependencySchema.nullable(),
+	reason: z.enum(["missing_task", "same_task", "duplicate", "trash_task", "non_backlog"]).nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskLinkDependencyResponse = z.infer<typeof runtimeTaskLinkDependencyResponseSchema>;
+
+/** Remove a dependency edge by its id. */
+export const runtimeTaskUnlinkDependencyRequestSchema = z.object({
+	dependencyId: z.string().min(1),
+});
+export type RuntimeTaskUnlinkDependencyRequest = z.infer<typeof runtimeTaskUnlinkDependencyRequestSchema>;
+
+export const runtimeTaskUnlinkDependencyResponseSchema = z.object({
+	ok: z.boolean(),
+	removed: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskUnlinkDependencyResponse = z.infer<typeof runtimeTaskUnlinkDependencyResponseSchema>;
+
+/** Start a task's agent session (server-owned launch with safeguards). */
+export const runtimeTaskStartRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskStartRequest = z.infer<typeof runtimeTaskStartRequestSchema>;
+
+export const runtimeTaskStartResponseSchema = z.object({
+	ok: z.boolean(),
+	task: runtimeBoardCardSchema.nullable(),
+	summary: runtimeTaskSessionSummarySchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskStartResponse = z.infer<typeof runtimeTaskStartResponseSchema>;
+
+/** Pause a running task session (stop the process, keep the card in place). */
+export const runtimeTaskPauseRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskPauseRequest = z.infer<typeof runtimeTaskPauseRequestSchema>;
+
+export const runtimeTaskPauseResponseSchema = z.object({
+	ok: z.boolean(),
+	summary: runtimeTaskSessionSummarySchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskPauseResponse = z.infer<typeof runtimeTaskPauseResponseSchema>;
+
+/** Resume a paused task session. */
+export const runtimeTaskResumeRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskResumeRequest = z.infer<typeof runtimeTaskResumeRequestSchema>;
+
+export const runtimeTaskResumeResponseSchema = runtimeTaskStartResponseSchema;
+export type RuntimeTaskResumeResponse = z.infer<typeof runtimeTaskResumeResponseSchema>;
+
+/** Return an In Progress task to Backlog (server-owned deferral). */
+export const runtimeTaskReturnToBacklogRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskReturnToBacklogRequest = z.infer<typeof runtimeTaskReturnToBacklogRequestSchema>;
+
+export const runtimeTaskReturnToBacklogResponseSchema = z.object({
+	ok: z.boolean(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskReturnToBacklogResponse = z.infer<typeof runtimeTaskReturnToBacklogResponseSchema>;
+
+/** Complete a task: move to Done, stop sessions, and let the server queue
+ * dispatch any newly-ready dependents according to policy. */
+export const runtimeTaskCompleteRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskCompleteRequest = z.infer<typeof runtimeTaskCompleteRequestSchema>;
+
+export const runtimeTaskCompleteResponseSchema = z.object({
+	ok: z.boolean(),
+	moved: z.boolean(),
+	/** Backlog dependents that became ready; the server queue owns their dispatch. */
+	readyTaskIds: z.array(z.string()),
+	error: z.string().optional(),
+});
+export type RuntimeTaskCompleteResponse = z.infer<typeof runtimeTaskCompleteResponseSchema>;
+
+/** Discard a task: move to Trash, stop sessions, and reconcile worktree cleanup. */
+export const runtimeTaskDiscardRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskDiscardRequest = z.infer<typeof runtimeTaskDiscardRequestSchema>;
+
+export const runtimeTaskDiscardResponseSchema = z.object({
+	ok: z.boolean(),
+	moved: z.boolean(),
+	cleanup: runtimeWorktreeDeleteResponseSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskDiscardResponse = z.infer<typeof runtimeTaskDiscardResponseSchema>;
+
+/** Delete a task: remove it from the board, stop sessions, and delete its worktree. */
+export const runtimeTaskDeleteRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type RuntimeTaskDeleteRequest = z.infer<typeof runtimeTaskDeleteRequestSchema>;
+
+export const runtimeTaskDeleteResponseSchema = z.object({
+	ok: z.boolean(),
+	deleted: z.boolean(),
+	cleanup: runtimeWorktreeDeleteResponseSchema.nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskDeleteResponse = z.infer<typeof runtimeTaskDeleteResponseSchema>;
