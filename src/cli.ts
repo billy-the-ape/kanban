@@ -8,6 +8,7 @@ import ora, { type Ora } from "ora";
 import packageJson from "../package.json" with { type: "json" };
 import { disposeCliTelemetryService } from "./cline-sdk/cline-telemetry-service.js";
 import { registerHooksCommand } from "./commands/hooks";
+import { registerMcpCommand } from "./commands/mcp";
 import { registerPreviewCommand } from "./commands/preview";
 import { registerRecordsCommand } from "./commands/records";
 import { registerTaskCommand } from "./commands/task";
@@ -714,13 +715,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerHooksCommand(program);
 	registerPreviewCommand(program);
 	registerRecordsCommand(program);
-
-	program
-		.command("mcp")
-		.description("Deprecated compatibility command.")
-		.action(() => {
-			console.warn("Deprecated. Please uninstall Kanban MCP.");
-		});
+	registerMcpCommand(program);
 
 	program
 		.command("update")
