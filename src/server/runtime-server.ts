@@ -27,6 +27,10 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import {
+	AUTO_REVIEW_PUBLICATION_JOURNAL_SCHEMA_VERSION,
+	type AutoReviewPublicationJournal,
+} from "../core/api-contract";
+import {
 	buildKanbanRuntimeUrl,
 	getKanbanRuntimeHost,
 	getKanbanRuntimeOrigin,
@@ -73,6 +77,7 @@ import {
 } from "../preview/preview-registry";
 import { resolvePreviewSharePolicy } from "../preview/preview-share-policy";
 import { buildLlamaSwapConfig, readAutoReviewHostConfig } from "../review/host-config";
+import { GitHubAutoReviewPublisher, type PublicationJournalEntry } from "../review/review-publisher";
 import { LocalAutoReviewWorkerLauncher } from "../review/worker-launcher";
 import {
 	extractBearerToken,
@@ -919,6 +924,33 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					stateRoot: host.stateRoot ?? undefined,
 				});
 			})();
+			const autoReviewPublisher = new GitHubAutoReviewPublisher(
+				ghAdapter,
+				async (journal: PublicationJournalEntry) => {
+					const updated = await store.updateRecord(journal.canonicalPrKey, undefined, (record) => {
+						const autoReview = record.autoReview;
+						if (!autoReview) {
+							return null;
+						}
+						let found = false;
+						const runs = autoReview.runs.map((run) => {
+							if (run.fingerprint !== journal.fingerprint) {
+								return run;
+							}
+							found = true;
+							const publicationJournal: AutoReviewPublicationJournal = {
+								schemaVersion: AUTO_REVIEW_PUBLICATION_JOURNAL_SCHEMA_VERSION,
+								...journal,
+							};
+							return { ...run, publicationJournal };
+						});
+						return found ? { ...record, autoReview: { ...autoReview, runs } } : null;
+					});
+					if (!updated.ok) {
+						throw new Error(`auto-review journal update failed: ${updated.reason}`);
+					}
+				},
+			);
 			const autoReviewOrchestrator = new AutoReviewOrchestrator({
 				store,
 				getCoordinator: () => (prTrackingState ? prTrackingState.coordinator : null),
@@ -955,6 +987,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					return null;
 				},
 				launcher: autoReviewLauncher,
+				publisher: autoReviewPublisher,
 				notifyIterationLimit: (input) => {
 					deps.warn(
 						`[auto-review] Iteration limit reached for ${input.canonicalPrKey} (${input.workspaceId}/${input.taskId}): ${input.launchesUsed}/${input.cap} launches used. Automatic review and repair stopped until an explicit resume/reset.`,

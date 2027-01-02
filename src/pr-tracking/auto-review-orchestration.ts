@@ -16,11 +16,11 @@
 //   - active:   explicit scheduling (backfill of eligible existing heads on
 //               activation; queued-work cancellation when leaving active).
 //
-// V1 does NOT launch real reviewers or publish to GitHub: the worker handoff
-// is a stubbed port (AUTOREV-04 owns adapters, AUTOREV-05 owns publication
-// attribution/routing). A launcher that reports `launched: false` produces a
-// visible blocked receipt and never activates the episode budget, so legacy
-// comment-repair behavior is unchanged until a real adapter exists.
+// AUTOREV-05 can publish a validated verdict when a publisher is configured.
+// Without a publisher, a successful launcher still persists only the running
+// receipt. A launcher that reports `launched: false` produces a visible blocked
+// receipt and never activates the episode budget, so legacy comment-repair
+// behavior is unchanged until a real adapter exists.
 import { createHash } from "node:crypto";
 
 import {
@@ -42,6 +42,7 @@ import {
 	type RuntimeReviewHarnessCatalog,
 } from "../core/api-contract";
 import { getRuntimeReviewHarnessCatalog, resolveEffectiveReviewHarness } from "../core/review-harness-catalog";
+import type { AutoReviewPublisherPort } from "../review/review-publisher";
 import type {
 	AutoReviewEvidenceOptions,
 	AutoReviewEvidenceResult,
@@ -98,7 +99,9 @@ export interface AutoReviewLaunchInput {
 }
 
 export interface AutoReviewWorkerLauncher {
-	launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string; verdict?: unknown }>;
+	launch(
+		input: AutoReviewLaunchInput,
+	): Promise<{ launched: boolean; error?: string; verdict?: unknown; diffText?: string }>;
 }
 
 /** Production V1 stub: no local reviewer execution exists in this phase. */
@@ -123,6 +126,8 @@ export interface AutoReviewOrchestratorDeps {
 		taskId: string,
 	) => Promise<{ card: RuntimeBoardCard; columnId: RuntimeBoardColumnId } | null>;
 	launcher: AutoReviewWorkerLauncher;
+	/** AUTOREV-05: review publisher for validated verdicts. */
+	publisher?: AutoReviewPublisherPort;
 	/** One-shot cap notification (task panel/activity + optional browser). */
 	notifyIterationLimit?: (input: {
 		workspaceId: string;
@@ -951,7 +956,12 @@ export class AutoReviewOrchestrator {
 				files: evidence.files,
 				receiptFingerprint: fingerprint,
 			})
-			.catch((error: unknown) => ({ launched: false, error: String(error) }));
+			.catch((error: unknown): { launched: boolean; error?: string; verdict?: unknown; diffText?: string } => ({
+				launched: false,
+				error: String(error),
+				verdict: undefined,
+				diffText: undefined,
+			}));
 		if (!launch.launched) {
 			// No actual launch: visible blocker, no budget consumption, and the
 			// episode stays unactivated (legacy comment repair unchanged).
@@ -971,6 +981,40 @@ export class AutoReviewOrchestrator {
 			reason: null,
 			launchedAt: this.now(),
 		});
+
+		// AUTOREV-05: If the launcher produced a verdict AND a publisher is
+		// configured, validate and publish it. Otherwise preserve the original
+		// behavior: the run stays "running" and the reservation is released.
+		if (launch.verdict && this.deps.publisher) {
+			try {
+				const publishResult = await this.deps.publisher.publish(launch.verdict, {
+					canonicalPrKey: prKey,
+					headSha: evidence.headSha ?? "",
+					baseSha: evidence.baseSha,
+					canApprove: settings.canApprove,
+					rolloutMode: global.autoReviewRolloutMode,
+					manifestFiles: evidence.files,
+					diffText: launch.diffText ?? "",
+					fingerprint,
+				});
+				if (publishResult.ok) {
+					await this.upsertRun(prKey, fingerprint, claimantTask, identity, {
+						state: "submitted",
+						reason: publishResult.event === "APPROVE" ? "approved" : "commented",
+					});
+				} else {
+					await this.upsertRun(prKey, fingerprint, claimantTask, identity, {
+						state: "needs_attention",
+						reason: publishResult.blocker ?? "publication_failed",
+					});
+				}
+			} catch (error) {
+				await this.upsertRun(prKey, fingerprint, claimantTask, identity, {
+					state: "needs_attention",
+					reason: `publication_error: ${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		}
 		await releasePrOperation(this.deps.store, prKey, "auto_review", claimantTask).catch(() => undefined);
 	}
 

@@ -4081,6 +4081,31 @@ export const autoReviewCiPolicySchema = z
 	.passthrough();
 export type AutoReviewCiPolicy = z.infer<typeof autoReviewCiPolicySchema>;
 
+/** AUTOREV-05: durable publication attempt journal, persisted before a write. */
+export const AUTO_REVIEW_PUBLICATION_JOURNAL_SCHEMA_VERSION = 1;
+export const autoReviewPublicationJournalSchema = z
+	.object({
+		schemaVersion: z.literal(AUTO_REVIEW_PUBLICATION_JOURNAL_SCHEMA_VERSION),
+		canonicalPrKey: z.string().min(1),
+		fingerprint: z.string().min(1),
+		publicationMarker: z.string().min(1),
+		candidateDigest: z.string().min(1),
+		repository: z.string().min(1),
+		prNumber: z.number().int().positive(),
+		headSha: z.string().min(1),
+		baseSha: z.string().nullable(),
+		actorLogin: z.string().min(1),
+		accessScopeId: z.string().min(1),
+		event: z.enum(["COMMENT", "APPROVE"]),
+		journaledAt: z.number(),
+		published: z.boolean(),
+		reviewId: z.number().nullable(),
+		readBackState: z.string().nullable(),
+		error: z.string().nullable(),
+	})
+	.passthrough();
+export type AutoReviewPublicationJournal = z.infer<typeof autoReviewPublicationJournalSchema>;
+
 /**
  * One durable auto-review run receipt. The `fingerprint` is the stable
  * logical review identity (repository + canonical PR + exact head/base/
@@ -4114,6 +4139,8 @@ export const autoReviewRunReceiptSchema = z
 		launchedAt: z.number().nullable(),
 		createdAt: z.number(),
 		updatedAt: z.number(),
+		/** AUTOREV-05: publication attempt persisted before and after the write. */
+		publicationJournal: autoReviewPublicationJournalSchema.nullable().optional(),
 	})
 	.passthrough();
 export type AutoReviewRunReceipt = z.infer<typeof autoReviewRunReceiptSchema>;
