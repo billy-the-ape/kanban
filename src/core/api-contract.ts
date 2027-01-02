@@ -2495,6 +2495,17 @@ export const runtimePrConsumerReadSourceSchema = z.enum([
 	"threads",
 ]);
 export type RuntimePrConsumerReadSource = z.infer<typeof runtimePrConsumerReadSourceSchema>;
+export const runtimeKanbaniMcpSettingsResponseSchema = z.object({
+	enabled: z.boolean(),
+	path: z.string(),
+});
+export type RuntimeKanbaniMcpSettingsResponse = z.infer<typeof runtimeKanbaniMcpSettingsResponseSchema>;
+
+export const runtimeKanbaniMcpSettingsSaveRequestSchema = z.object({
+	enabled: z.boolean(),
+});
+export type RuntimeKanbaniMcpSettingsSaveRequest = z.infer<typeof runtimeKanbaniMcpSettingsSaveRequestSchema>;
+
 export const runtimeConfigResponseSchema = z.object({
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),

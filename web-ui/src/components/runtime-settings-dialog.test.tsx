@@ -152,6 +152,14 @@ vi.mock("@/runtime/runtime-config-query", () => ({
 	openFileOnHost: vi.fn(async () => undefined),
 }));
 
+vi.mock("@/runtime/kanbani-mcp", () => ({
+	fetchKanbaniMcpSettings: vi.fn(async () => ({ enabled: false, path: "/tmp/kanban/mcp-settings.json" })),
+	saveKanbaniMcpSettings: vi.fn(async (_workspaceId: string | null, enabled: boolean) => ({
+		enabled,
+		path: "/tmp/kanban/mcp-settings.json",
+	})),
+}));
+
 vi.mock("@/utils/notification-permission", () => ({
 	getBrowserNotificationPermission: () => "unsupported",
 	requestBrowserNotificationPermission: vi.fn(async () => "unsupported"),

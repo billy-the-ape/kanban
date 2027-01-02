@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AccountOrganizationSection } from "@/components/shared/account-organization-section";
 import { ClineSetupSection } from "@/components/shared/cline-setup-section";
+import { KanbaniMcpSettings } from "@/components/shared/kanbani-mcp-settings";
 import { PreviewProfileSettings } from "@/components/shared/preview-profile-settings";
 import {
 	getRuntimeShortcutIconComponent,
@@ -1094,6 +1095,8 @@ export function RuntimeSettingsDialog({
 							Allows agents to use tools without stopping for permission. Use at your own risk.
 						</p>
 					</div>
+
+					<KanbaniMcpSettings open={open} workspaceId={workspaceId} controlsDisabled={controlsDisabled} />
 
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
 						<label

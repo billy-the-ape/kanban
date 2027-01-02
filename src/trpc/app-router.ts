@@ -240,6 +240,8 @@ import {
 	runtimeGitSyncResponseSchema,
 	runtimeHookIngestRequestSchema,
 	runtimeHookIngestResponseSchema,
+	runtimeKanbaniMcpSettingsResponseSchema,
+	runtimeKanbaniMcpSettingsSaveRequestSchema,
 	runtimeOpenFileRequestSchema,
 	runtimeOpenFileResponseSchema,
 	runtimePrAuthorizedSnapshotRequestSchema,
@@ -390,6 +392,7 @@ import {
 	runtimeWorktreeEnsureResponseSchema,
 } from "../core/api-contract";
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
+import { loadKanbaniMcpSettings, saveKanbaniMcpSettings } from "../mcp/settings";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import type { PreviewApi } from "./preview-api";
 import type { PreviewChecksApi } from "./preview-checks-api";
@@ -1639,6 +1642,17 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeDirectoryListResponseSchema)
 			.query(async ({ ctx, input }) => {
 				return await ctx.projectsApi.listDirectoryContents(ctx.requestedWorkspaceId, input);
+			}),
+	}),
+	kanbaniMcp: t.router({
+		getSettings: t.procedure.output(runtimeKanbaniMcpSettingsResponseSchema).query(async () => {
+			return await loadKanbaniMcpSettings();
+		}),
+		setEnabled: t.procedure
+			.input(runtimeKanbaniMcpSettingsSaveRequestSchema)
+			.output(runtimeKanbaniMcpSettingsResponseSchema)
+			.mutation(async ({ input }) => {
+				return await saveKanbaniMcpSettings(input);
 			}),
 	}),
 	hooks: t.router({
