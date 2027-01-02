@@ -31,6 +31,7 @@ import {
 	setKanbanRuntimePort,
 	setKanbanRuntimeTls,
 } from "./core/runtime-endpoint";
+import { runKanbaniMcpServer } from "./mcp/server";
 import { disablePasscode, generateInternalToken, generatePasscode } from "./security/passcode-manager";
 import { terminateProcessForTimeout } from "./server/process-termination";
 import type { RuntimeStateHub } from "./server/runtime-state-hub";
@@ -715,9 +716,9 @@ function createProgram(invocationArgs: string[]): Command {
 
 	program
 		.command("mcp")
-		.description("Deprecated compatibility command.")
-		.action(() => {
-			console.warn("Deprecated. Please uninstall Kanban MCP.");
+		.description("Run Kanbani as a local MCP stdio server.")
+		.action(async () => {
+			await runKanbaniMcpServer(process.cwd());
 		});
 
 	program
@@ -754,7 +755,9 @@ async function run(): Promise<void> {
 	const argv = process.argv.slice(2);
 	const program = createProgram(argv);
 	await program.parseAsync(argv, { from: "user" });
-	if (!shouldAutoOpenBrowserTabForInvocation(argv)) {
+	// The MCP stdio transport must remain alive after the command action returns.
+	// Other subcommands are one-shot and can dispose telemetry/exit immediately.
+	if (argv[0] !== "mcp" && !shouldAutoOpenBrowserTabForInvocation(argv)) {
 		await Promise.allSettled([disposeCliTelemetryService(), flushNodeTelemetry()]);
 		process.exit(process.exitCode ?? 0);
 	}
