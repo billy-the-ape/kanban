@@ -5,6 +5,7 @@
 // Each entry links to the file at the exact reviewed head and retains the
 // reviewer's note as Markdown. CI run ID, conclusion, and URL are contextual
 // metadata only; never present them as reviewer-executed verification.
+import { createHash } from "node:crypto";
 import type { AutoReviewVerdict } from "./verdict-schema";
 
 /** Context for rendering the review body. */
@@ -102,16 +103,9 @@ export function generatePublicationMarker(input: {
 	headSha: string;
 	fingerprint: string;
 }): string {
-	// Use a hash of the stable run fingerprint + head SHA for uniqueness
-	// while keeping the marker short and readable.
 	const material = `${input.canonicalPrKey}|${input.headSha}|${input.fingerprint}`;
-	// Simple non-crypto hash for a readable marker (not a security token)
-	let hash = 0;
-	for (let i = 0; i < material.length; i++) {
-		hash = (hash << 5) - hash + material.charCodeAt(i);
-		hash |= 0;
-	}
-	return `kanban-autorev-${Math.abs(hash).toString(36)}`;
+	const digest = createHash("sha256").update(material, "utf8").digest("hex");
+	return `kanban-autorev-${digest}`;
 }
 
 /**
@@ -119,12 +113,5 @@ export function generatePublicationMarker(input: {
  * Used for journal and read-back reconciliation.
  */
 export function computeCandidateDigest(verdict: AutoReviewVerdict): string {
-	const material = JSON.stringify(verdict);
-	// Simple hash for digest (not cryptographic, just for identity)
-	let hash = 0;
-	for (let i = 0; i < material.length; i++) {
-		hash = (hash << 5) - hash + material.charCodeAt(i);
-		hash |= 0;
-	}
-	return Math.abs(hash).toString(36);
+	return createHash("sha256").update(JSON.stringify(verdict), "utf8").digest("hex");
 }

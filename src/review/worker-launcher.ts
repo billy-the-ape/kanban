@@ -168,7 +168,9 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 		this.config = config;
 	}
 
-	async launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string; verdict?: unknown }> {
+	async launch(
+		input: AutoReviewLaunchInput,
+	): Promise<{ launched: boolean; error?: string; verdict?: unknown; diffText?: string }> {
 		const controller = new AbortController();
 		const timeoutId = setTimeout(() => controller.abort(), this.config.timeoutMs ?? 120_000);
 
@@ -301,7 +303,7 @@ export class LocalAutoReviewWorkerLauncher implements AutoReviewWorkerLauncher {
 
 			// 11. Return the normalized verdict. AUTOREV-05 owns validation
 			// and publication.
-			return { launched: true, verdict: result.verdict };
+			return { launched: true, verdict: result.verdict, diffText: diffResult.diffText };
 		} catch (error) {
 			return {
 				launched: false,

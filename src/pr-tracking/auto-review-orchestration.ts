@@ -16,11 +16,11 @@
 //   - active:   explicit scheduling (backfill of eligible existing heads on
 //               activation; queued-work cancellation when leaving active).
 //
-// V1 does NOT launch real reviewers or publish to GitHub: the worker handoff
-// is a stubbed port (AUTOREV-04 owns adapters, AUTOREV-05 owns publication
-// attribution/routing). A launcher that reports `launched: false` produces a
-// visible blocked receipt and never activates the episode budget, so legacy
-// comment-repair behavior is unchanged until a real adapter exists.
+// AUTOREV-05 can publish a validated verdict when a publisher is configured.
+// Without a publisher, a successful launcher still persists only the running
+// receipt. A launcher that reports `launched: false` produces a visible blocked
+// receipt and never activates the episode budget, so legacy comment-repair
+// behavior is unchanged until a real adapter exists.
 import { createHash } from "node:crypto";
 
 import {
@@ -42,6 +42,7 @@ import {
 	type RuntimeReviewHarnessCatalog,
 } from "../core/api-contract";
 import { getRuntimeReviewHarnessCatalog, resolveEffectiveReviewHarness } from "../core/review-harness-catalog";
+import type { AutoReviewPublisherPort } from "../review/review-publisher";
 import type {
 	AutoReviewEvidenceOptions,
 	AutoReviewEvidenceResult,
@@ -98,7 +99,9 @@ export interface AutoReviewLaunchInput {
 }
 
 export interface AutoReviewWorkerLauncher {
-	launch(input: AutoReviewLaunchInput): Promise<{ launched: boolean; error?: string; verdict?: unknown }>;
+	launch(
+		input: AutoReviewLaunchInput,
+	): Promise<{ launched: boolean; error?: string; verdict?: unknown; diffText?: string }>;
 }
 
 /** Production V1 stub: no local reviewer execution exists in this phase. */
@@ -135,25 +138,6 @@ export interface AutoReviewOrchestratorDeps {
 	}) => void | Promise<void>;
 	warn?: (message: string) => void;
 	now?: () => number;
-}
-
-/** AUTOREV-05: publisher port (structural, injectable for tests). */
-export interface AutoReviewPublisherPort {
-	publish(
-		verdict: unknown,
-		input: {
-			canonicalPrKey: string;
-			headSha: string;
-			baseSha: string | null;
-			currentHeadSha: string;
-			prAuthorLogin: string;
-			canApprove: boolean;
-			rolloutMode: RuntimeAutoReviewRolloutMode;
-			manifestFiles: AutoReviewFileEvidence[];
-			diffText: string;
-			fingerprint: string;
-		},
-	): Promise<{ ok: boolean; blocker: string | null; event: "COMMENT" | "APPROVE" | null }>;
 }
 
 function emptyAutoReviewState(): AutoReviewState {
@@ -972,10 +956,11 @@ export class AutoReviewOrchestrator {
 				files: evidence.files,
 				receiptFingerprint: fingerprint,
 			})
-			.catch((error: unknown): { launched: boolean; error?: string; verdict?: unknown } => ({
+			.catch((error: unknown): { launched: boolean; error?: string; verdict?: unknown; diffText?: string } => ({
 				launched: false,
 				error: String(error),
 				verdict: undefined,
+				diffText: undefined,
 			}));
 		if (!launch.launched) {
 			// No actual launch: visible blocker, no budget consumption, and the
@@ -1006,12 +991,10 @@ export class AutoReviewOrchestrator {
 					canonicalPrKey: prKey,
 					headSha: evidence.headSha ?? "",
 					baseSha: evidence.baseSha,
-					currentHeadSha: evidence.headSha ?? "",
-					prAuthorLogin: "", // Resolved by the publisher via gh api
 					canApprove: settings.canApprove,
 					rolloutMode: global.autoReviewRolloutMode,
 					manifestFiles: evidence.files,
-					diffText: "", // The publisher fetches this via the adapter
+					diffText: launch.diffText ?? "",
 					fingerprint,
 				});
 				if (publishResult.ok) {

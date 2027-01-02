@@ -160,7 +160,7 @@ export interface GhRunnerCommandResult {
 }
 
 /** Injectable gh runner (tests substitute a scripted runner). */
-export type GhApiRunner = (args: string[], cwd: string) => Promise<GhRunnerCommandResult>;
+export type GhApiRunner = (args: string[], cwd: string, env?: NodeJS.ProcessEnv) => Promise<GhRunnerCommandResult>;
 
 export interface GitHubGhAdapterOptions {
 	ghRunner?: GhApiRunner;
@@ -178,13 +178,13 @@ function sanitizeErrorDetail(stderr: string): string {
 }
 
 function createDefaultGhRunner(timeoutMs: number, maxBufferBytes: number): GhApiRunner {
-	return async (args, cwd) => {
+	return async (args, cwd, env) => {
 		try {
 			const { stdout, stderr } = await execFileAsync("gh", args, {
 				cwd,
 				encoding: "utf8",
 				maxBuffer: maxBufferBytes,
-				env: createNonInteractiveGhEnv(),
+				env: createNonInteractiveGhEnv(env),
 				signal: AbortSignal.timeout(timeoutMs),
 			});
 			return {
@@ -373,8 +373,8 @@ export class GitHubGhAdapter {
 	 * slot is busy with rate-limit failures. The `rate_limit` endpoint is
 	 * not itself rate limited, so a direct runner call is safe.
 	 */
-	private async fetchRateLimitReset(): Promise<number | null> {
-		const result = await this.runner(["api", "--hostname", GITHUB_TRACKING_HOST, "rate_limit"], this.cwd);
+	private async fetchRateLimitReset(env?: NodeJS.ProcessEnv): Promise<number | null> {
+		const result = await this.runner(["api", "--hostname", GITHUB_TRACKING_HOST, "rate_limit"], this.cwd, env);
 		const outcome = this.classifyExit(result);
 		if (outcome.kind !== "json") {
 			return null;
@@ -394,15 +394,15 @@ export class GitHubGhAdapter {
 	}
 
 	/** One REST call through gh (single page or single object). */
-	async callRest(endpoint: string): Promise<RestCallOutcome> {
+	async callRest(endpoint: string, env?: NodeJS.ProcessEnv): Promise<RestCallOutcome> {
 		await this.acquireSlot();
 		try {
-			const result = await this.runner(["api", "--hostname", GITHUB_TRACKING_HOST, endpoint], this.cwd);
+			const result = await this.runner(["api", "--hostname", GITHUB_TRACKING_HOST, endpoint], this.cwd, env);
 			const outcome = this.classifyExit(result);
 			if (outcome.kind === "failure" && outcome.failure.category === "rate_limit") {
 				// Refresh on EVERY rate-limit failure (never cached forever):
 				// the next throttled window an hour later carries a new reset.
-				const resetAt = await this.fetchRateLimitReset();
+				const resetAt = await this.fetchRateLimitReset(env);
 				if (resetAt !== null) {
 					outcome.failure.rateLimitResetAt = resetAt;
 				}
@@ -469,11 +469,15 @@ export class GitHubGhAdapter {
 	 * an inactive one). 401, missing binary, or missing login are the auth
 	 * blocker.
 	 */
-	async resolveAccessScope(): Promise<AccessScopeResult> {
+	async resolveAccessScope(token?: string): Promise<AccessScopeResult> {
 		const at = this.now();
 		await this.acquireSlot();
 		try {
-			const result = await this.runner(["api", "--hostname", GITHUB_TRACKING_HOST, "user"], this.cwd);
+			const result = await this.runner(
+				["api", "--hostname", GITHUB_TRACKING_HOST, "user"],
+				this.cwd,
+				token ? { GH_TOKEN: token } : undefined,
+			);
 			const outcome = this.classifyExit(result);
 			if (outcome.kind === "failure") {
 				// Missing binary, 401, or any other failure on the identity
@@ -497,7 +501,7 @@ export class GitHubGhAdapter {
 					failure: { category: "auth", message: "gh api user returned no authenticated login", at },
 				};
 			}
-			return { ok: true, scope: this.buildAccessScope(data.login) };
+			return { ok: true, scope: this.buildAccessScope(data.login, token) };
 		} finally {
 			this.releaseSlot();
 		}
@@ -611,6 +615,8 @@ export class GitHubGhAdapter {
 			event: "COMMENT" | "APPROVE";
 			body: string;
 			commitId: string;
+			/** Reviewer credential for this invocation only; never ambient gh auth. */
+			token: string;
 		},
 	): Promise<ReviewWriteOutcome> {
 		const at = this.now();
@@ -631,7 +637,7 @@ export class GitHubGhAdapter {
 				"-f",
 				`commit_id=${options.commitId}`,
 			];
-			const result = await this.runner(args, this.cwd);
+			const result = await this.runner(args, this.cwd, { GH_TOKEN: options.token });
 			const detail = sanitizeErrorDetail(result.stderr);
 			if (result.missingBinary) {
 				return { kind: "failed", failure: { category: "auth", message: "gh CLI is not installed (ENOENT)", at } };
@@ -669,11 +675,8 @@ export class GitHubGhAdapter {
 			if (status === 422) {
 				return { kind: "rejected", status, detail: detail || "validation failed" };
 			}
-			if (status === 403 || status === 451) {
-				return { kind: "rejected", status, detail: detail || "permission denied" };
-			}
 			if (status === 429 || (status === 403 && /rate limit|abuse|secondary/i.test(result.stderr))) {
-				const resetAt = await this.fetchRateLimitReset();
+				const resetAt = await this.fetchRateLimitReset({ GH_TOKEN: options.token });
 				return {
 					kind: "failed",
 					failure: {
@@ -683,6 +686,9 @@ export class GitHubGhAdapter {
 						...(resetAt !== null ? { rateLimitResetAt: resetAt } : {}),
 					},
 				};
+			}
+			if (status === 403 || status === 451) {
+				return { kind: "rejected", status, detail: detail || "permission denied" };
 			}
 			return {
 				kind: "failed",
@@ -700,12 +706,14 @@ export class GitHubGhAdapter {
 	 * rotation or `gh auth switch` to another account yields a new scope and
 	 * invalidates the old one.
 	 */
-	private buildAccessScope(login: string): AccessScope {
-		const configRevision = sha256Digest([process.env.GH_TOKEN ?? "", process.env.GITHUB_TOKEN ?? ""].join("|"));
+	private buildAccessScope(login: string, token?: string): AccessScope {
+		const configRevision = token
+			? sha256Digest(`auto-review|${token}`)
+			: sha256Digest([process.env.GH_TOKEN ?? "", process.env.GITHUB_TOKEN ?? ""].join("|"));
 		return {
 			accessScopeId: sha256Digest(`${GITHUB_TRACKING_HOST}|${login}|${configRevision}`),
 			login,
-			tokenSource: `gh-config-${configRevision.slice(0, 12)}`,
+			tokenSource: token ? `auto-review-${configRevision.slice(0, 12)}` : `gh-config-${configRevision.slice(0, 12)}`,
 		};
 	}
 
@@ -743,10 +751,10 @@ export class GitHubGhAdapter {
 	async readPrMetadata(
 		parsed: ParsedCanonicalPrKey,
 		scope: AccessScope,
-		options?: { fresh?: boolean; recordDigest?: boolean },
+		options?: { fresh?: boolean; recordDigest?: boolean; token?: string },
 	): Promise<MetadataReadResult> {
 		const endpoint = `repos/${parsed.repository}/pulls/${parsed.number}`;
-		const outcome = await this.callRest(endpoint);
+		const outcome = await this.callRest(endpoint, options?.token ? { GH_TOKEN: options.token } : undefined);
 		if (outcome.kind === "not_modified") {
 			return { kind: "not_modified" };
 		}

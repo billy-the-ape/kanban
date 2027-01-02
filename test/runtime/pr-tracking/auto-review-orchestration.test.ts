@@ -19,10 +19,14 @@ import {
 	selectAutoReviewClaimant,
 	stubAutoReviewWorkerLauncher,
 } from "../../../src/pr-tracking/auto-review-orchestration";
+import { type GhApiRunner, GitHubGhAdapter } from "../../../src/pr-tracking/github-gh-adapter";
 import { InMemoryPrRecordStore } from "../../../src/pr-tracking/in-memory-pr-record-store";
 import type { PrConsumerObservation } from "../../../src/pr-tracking/pr-consumer-registry";
 import type { PrBoardSnapshot } from "../../../src/pr-tracking/pr-owner-selection";
 import { reservePrOperation } from "../../../src/pr-tracking/pr-reservations";
+import type { AutoReviewPublisherPort } from "../../../src/review/review-publisher";
+import { GitHubAutoReviewPublisher, type PublicationJournalEntry } from "../../../src/review/review-publisher";
+import { AUTO_REVIEW_VERDICT_SCHEMA_VERSION, type AutoReviewVerdict } from "../../../src/review/verdict-schema";
 
 const NOW = 1_700_000_000_000;
 const PR_KEY = "github|github.com|cline/kanban|49";
@@ -165,6 +169,7 @@ interface SetupOptions {
 	maxIterations?: number;
 	policy?: AutoMergePolicy | null;
 	launcher?: AutoReviewWorkerLauncher;
+	publisher?: (store: InMemoryPrRecordStore) => AutoReviewPublisherPort;
 	/** Evidence supplier; use a closure to simulate head changes between observations. */
 	evidence?: () => AutoReviewEvidenceEnvelope;
 	cards?: RuntimeBoardCard[];
@@ -225,6 +230,7 @@ function setup(options: SetupOptions = {}) {
 			return null;
 		},
 		launcher: options.launcher ?? stubAutoReviewWorkerLauncher,
+		publisher: options.publisher?.(store),
 		notifyIterationLimit: (input) => {
 			notifications.push({ canonicalPrKey: input.canonicalPrKey, launchesUsed: input.launchesUsed, cap: input.cap });
 		},
@@ -734,5 +740,125 @@ describe("rollout transitions and competing claims", () => {
 		expect(inputs).toHaveLength(1);
 		expect(inputs[0]?.taskId).toBe("task-2");
 		expect((await loadRecord(store)).autoReview?.runs[0]?.taskId).toBe("task-2");
+	});
+
+	it("publishes through the real publisher with live context and a durable journal", async () => {
+		const verdict: AutoReviewVerdict = {
+			schemaVersion: AUTO_REVIEW_VERDICT_SCHEMA_VERSION,
+			body: "No blocking issues found.",
+			noBlockingIssues: true,
+			coverageComplete: true,
+			findings: [],
+			changedFilesInspected: [],
+			relatedFilesInspected: [],
+			inlineAnchors: [],
+		};
+		const diffText =
+			"diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n context\n+added\n";
+		let postCount = 0;
+		let reviewBody = "";
+		const tokens: Array<string | undefined> = [];
+		const runner: GhApiRunner = async (args, _cwd, env) => {
+			tokens.push(env?.GH_TOKEN);
+			if (args.includes("POST")) {
+				postCount += 1;
+				const bodyArg = args.find((arg) => arg.startsWith("body="));
+				reviewBody = bodyArg?.slice("body=".length) ?? "";
+				return {
+					ok: true,
+					stdout: JSON.stringify({ id: 456, state: "COMMENTED", user: { login: "reviewer-bot" } }),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			}
+			if (args.includes("user")) {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ login: "reviewer-bot" }),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			}
+			if (args.some((arg) => arg.includes("/reviews?"))) {
+				return {
+					ok: true,
+					stdout: JSON.stringify(
+						postCount === 0
+							? []
+							: [
+									{
+										id: 456,
+										state: "COMMENTED",
+										commit_id: HEAD,
+										user: { login: "reviewer-bot" },
+										body: reviewBody,
+									},
+								],
+					),
+					stderr: "",
+					exitCode: 0,
+					missingBinary: false,
+				};
+			}
+			return {
+				ok: true,
+				stdout: JSON.stringify({
+					state: "open",
+					user: { login: "human-author" },
+					head: { sha: HEAD, ref: "feature-branch", repo: { full_name: "cline/kanban" } },
+					base: { sha: BASE, ref: "main", repo: { full_name: "cline/kanban" } },
+				}),
+				stderr: "",
+				exitCode: 0,
+				missingBinary: false,
+			};
+		};
+		const journalWrites: PublicationJournalEntry[] = [];
+		const launcher: AutoReviewWorkerLauncher = {
+			launch: async () => ({ launched: true, verdict, diffText }),
+		};
+		const { store, orchestrator } = setup({
+			launcher,
+			publisher: (store) =>
+				new GitHubAutoReviewPublisher(
+					new GitHubGhAdapter({ ghRunner: runner }),
+					async (journal) => {
+						journalWrites.push({ ...journal });
+						const updated = await store.updateRecord(PR_KEY, undefined, (record) => {
+							const autoReview = record.autoReview;
+							if (!autoReview) {
+								return null;
+							}
+							return {
+								...record,
+								autoReview: {
+									...autoReview,
+									runs: autoReview.runs.map((run) =>
+										run.fingerprint === journal.fingerprint
+											? { ...run, publicationJournal: { schemaVersion: 1 as const, ...journal } }
+											: run,
+									),
+								},
+							};
+						});
+						if (!updated.ok) {
+							throw new Error(updated.reason);
+						}
+					},
+					{ KANBAN_AUTO_REVIEW_GH_TOKEN: "reviewer-token" },
+				),
+		});
+		await seedRecord(store);
+		await orchestrator.handleObservation(makeObservation(await loadRecord(store), makeMetadata()));
+		expect(postCount).toBe(1);
+		expect(journalWrites).toHaveLength(2);
+		expect(journalWrites[0]?.published).toBe(false);
+		expect(journalWrites[1]?.published).toBe(true);
+		expect(tokens.every((token) => token === "reviewer-token")).toBe(true);
+		const run = (await loadRecord(store)).autoReview?.runs[0];
+		expect(run?.state).toBe("submitted");
+		expect(run?.publicationJournal?.published).toBe(true);
 	});
 });

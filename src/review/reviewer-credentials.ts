@@ -18,6 +18,7 @@
 // required check/status reads. Approval-enabled deployment requires a
 // separate scoped reviewer identity.
 import { createHash } from "node:crypto";
+import type { GitHubGhAdapter } from "../pr-tracking/github-gh-adapter";
 
 /** Environment variable for the separate reviewer credential. */
 export const AUTO_REVIEW_GH_TOKEN_ENV = "KANBAN_AUTO_REVIEW_GH_TOKEN";
@@ -121,41 +122,19 @@ function hashCredentialScope(token: string, purpose: string): string {
 }
 
 /**
- * Verify the reviewer credential's identity and permission.
- * Calls `gh api user` with the selected token to resolve the login.
- * This is a separate verification from the adapter's scope resolution.
- *
- * @param token - The credential token
- * @param runner - Injectable gh runner for testing
+ * Verify the reviewer credential's identity through the adapter's per-invocation
+ * token path. No process-global credential is mutated or reused implicitly.
  */
 export async function verifyReviewerIdentity(
 	token: string,
-	runner: (args: string[], env?: NodeJS.ProcessEnv) => Promise<{ ok: boolean; stdout: string; stderr: string }>,
+	adapter: Pick<GitHubGhAdapter, "resolveAccessScope">,
 ): Promise<{ ok: true; login: string } | { ok: false; error: string; category: "auth" | "permission" }> {
-	try {
-		// Pass the selected token only to this invocation's gh process.
-		const result = await runner(["api", "--hostname", "github.com", "user"], { GH_TOKEN: token });
-		if (!result.ok) {
-			if (/401|unauthorized/i.test(result.stderr)) {
-				return { ok: false, error: "invalid or expired token", category: "auth" };
-			}
-			if (/403|forbidden/i.test(result.stderr)) {
-				return { ok: false, error: "insufficient permission", category: "permission" };
-			}
-			return { ok: false, error: `identity verification failed: ${result.stderr.slice(0, 200)}`, category: "auth" };
-		}
-		const data = JSON.parse(result.stdout) as { login?: unknown };
-		if (typeof data.login !== "string" || data.login.length === 0) {
-			return { ok: false, error: "no login in identity response", category: "auth" };
-		}
-		return { ok: true, login: data.login };
-	} catch (error) {
-		return {
-			ok: false,
-			error: `identity verification error: ${error instanceof Error ? error.message : String(error)}`,
-			category: "auth",
-		};
+	const result = await adapter.resolveAccessScope(token);
+	if (!result.ok) {
+		const category = result.failure.category === "access" ? "permission" : "auth";
+		return { ok: false, error: result.failure.message, category };
 	}
+	return { ok: true, login: result.scope.login };
 }
 
 /**
