@@ -105,6 +105,7 @@ import { createPrTrackingApi } from "../trpc/pr-tracking-api";
 import { createPreviewApi, createPreviewApiDependencies } from "../trpc/preview-api";
 import { createPreviewChecksApi, type PreviewCheckWriterIdentity } from "../trpc/preview-checks-api";
 import { createProjectsApi } from "../trpc/projects-api";
+import { createRecordsApi } from "../trpc/records-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
 import { evaluateDependentsUnlock, readTaskDeliveryReceipt } from "../workspace/git-delivery";
@@ -1317,6 +1318,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				// PCR-1/PCR-2: conflict signal + explicit Resolve-conflicts dispatch.
 				getConflictStateService: () => conflictStateService,
 				getConflictRepairService: () => conflictRepairService,
+			}),
+			recordsApi: createRecordsApi({
+				runtimeApi,
+				workspaceApi,
 			}),
 		};
 	};
