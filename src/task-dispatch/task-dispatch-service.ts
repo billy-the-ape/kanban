@@ -192,6 +192,7 @@ export type TaskDispatchReadinessCode =
 	| "prerequisite_delivery_missing"
 	| "prerequisite_delivery_paused"
 	| "prerequisite_delivery_failed"
+	| "prerequisite_delivery_incomplete"
 	| "prerequisite_discarded";
 
 export type TaskDispatchReadiness =
@@ -414,6 +415,15 @@ function resolveTaskReadiness(card: RuntimeBoardCard, input: TaskDispatchReadine
 			return blocked(
 				"prerequisite_delivery_failed",
 				`Prerequisite "${prereqName}" delivery failed; fix and re-deliver it before "${name}" can start.`,
+			);
+		}
+		// B-9: only a completed receipt (delivered/no_op) is delivery
+		// evidence. A receipt stuck mid-pipeline (in_progress, e.g. after a
+		// crash) must not unlock dependents.
+		if (prereq.deliveryStatus !== "delivered" && prereq.deliveryStatus !== "no_op") {
+			return blocked(
+				"prerequisite_delivery_incomplete",
+				`Prerequisite "${prereqName}" delivery is ${prereq.deliveryStatus}; finish it before "${name}" can start.`,
 			);
 		}
 	}

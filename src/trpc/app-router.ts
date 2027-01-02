@@ -108,6 +108,14 @@ import type {
 	RuntimeTaskChatReloadResponse,
 	RuntimeTaskChatSendRequest,
 	RuntimeTaskChatSendResponse,
+	RuntimeTaskCompleteRequest,
+	RuntimeTaskCompleteResponse,
+	RuntimeTaskCreateAndStartRequest,
+	RuntimeTaskCreateAndStartResponse,
+	RuntimeTaskCreateRequest,
+	RuntimeTaskCreateResponse,
+	RuntimeTaskDeleteRequest,
+	RuntimeTaskDeleteResponse,
 	RuntimeTaskDeliveryInfoRequest,
 	RuntimeTaskDeliveryInfoResponse,
 	RuntimeTaskDeliveryStartRequest,
@@ -116,6 +124,8 @@ import type {
 	RuntimeTaskDiagnosticsActionResponse,
 	RuntimeTaskDiagnosticsRequest,
 	RuntimeTaskDiagnosticsResponse,
+	RuntimeTaskDiscardRequest,
+	RuntimeTaskDiscardResponse,
 	RuntimeTaskDispatchReconcileResponse,
 	RuntimeTaskDispatchRunResponse,
 	RuntimeTaskDispatchStatusResponse,
@@ -127,7 +137,11 @@ import type {
 	RuntimeTaskInitialStartStatusResponse,
 	RuntimeTaskLaunchRecoveryRequest,
 	RuntimeTaskLaunchRecoveryResponse,
+	RuntimeTaskLinkDependencyRequest,
+	RuntimeTaskLinkDependencyResponse,
 	RuntimeTaskMergeBindingUpdateRequest,
+	RuntimeTaskPauseRequest,
+	RuntimeTaskPauseResponse,
 	RuntimeTaskPhasesRequest,
 	RuntimeTaskPhasesResponse,
 	RuntimeTaskPrAutomationSettingsRequest,
@@ -152,6 +166,10 @@ import type {
 	RuntimeTaskPullRequestsRefreshResponse,
 	RuntimeTaskQualitySummaryRequest,
 	RuntimeTaskQualitySummaryResponse,
+	RuntimeTaskResumeRequest,
+	RuntimeTaskResumeResponse,
+	RuntimeTaskReturnToBacklogRequest,
+	RuntimeTaskReturnToBacklogResponse,
 	RuntimeTaskReviewInfoRequest,
 	RuntimeTaskReviewInfoResponse,
 	RuntimeTaskReviewStartRequest,
@@ -162,10 +180,16 @@ import type {
 	RuntimeTaskSessionStartResponse,
 	RuntimeTaskSessionStopRequest,
 	RuntimeTaskSessionStopResponse,
+	RuntimeTaskStartRequest,
+	RuntimeTaskStartResponse,
 	RuntimeTaskTrackingStateRequest,
 	RuntimeTaskTrackingStateResponse,
 	RuntimeTaskTranscriptRequest,
 	RuntimeTaskTranscriptResponse,
+	RuntimeTaskUnlinkDependencyRequest,
+	RuntimeTaskUnlinkDependencyResponse,
+	RuntimeTaskUpdateRequest,
+	RuntimeTaskUpdateResponse,
 	RuntimeTaskWorkspaceInfoRequest,
 	RuntimeTaskWorkspaceInfoResponse,
 	RuntimeTaskWorkspaceMaintenanceReport,
@@ -314,6 +338,14 @@ import {
 	runtimeTaskChatReloadResponseSchema,
 	runtimeTaskChatSendRequestSchema,
 	runtimeTaskChatSendResponseSchema,
+	runtimeTaskCompleteRequestSchema,
+	runtimeTaskCompleteResponseSchema,
+	runtimeTaskCreateAndStartRequestSchema,
+	runtimeTaskCreateAndStartResponseSchema,
+	runtimeTaskCreateRequestSchema,
+	runtimeTaskCreateResponseSchema,
+	runtimeTaskDeleteRequestSchema,
+	runtimeTaskDeleteResponseSchema,
 	runtimeTaskDeliveryInfoRequestSchema,
 	runtimeTaskDeliveryInfoResponseSchema,
 	runtimeTaskDeliveryStartRequestSchema,
@@ -322,6 +354,8 @@ import {
 	runtimeTaskDiagnosticsActionResponseSchema,
 	runtimeTaskDiagnosticsRequestSchema,
 	runtimeTaskDiagnosticsResponseSchema,
+	runtimeTaskDiscardRequestSchema,
+	runtimeTaskDiscardResponseSchema,
 	runtimeTaskDispatchReconcileResponseSchema,
 	runtimeTaskDispatchRunResponseSchema,
 	runtimeTaskDispatchStatusResponseSchema,
@@ -333,7 +367,11 @@ import {
 	runtimeTaskInitialStartStatusResponseSchema,
 	runtimeTaskLaunchRecoveryRequestSchema,
 	runtimeTaskLaunchRecoveryResponseSchema,
+	runtimeTaskLinkDependencyRequestSchema,
+	runtimeTaskLinkDependencyResponseSchema,
 	runtimeTaskMergeBindingUpdateRequestSchema,
+	runtimeTaskPauseRequestSchema,
+	runtimeTaskPauseResponseSchema,
 	runtimeTaskPhasesRequestSchema,
 	runtimeTaskPhasesResponseSchema,
 	runtimeTaskPrAutomationSettingsRequestSchema,
@@ -358,6 +396,10 @@ import {
 	runtimeTaskPullRequestsRefreshResponseSchema,
 	runtimeTaskQualitySummaryRequestSchema,
 	runtimeTaskQualitySummaryResponseSchema,
+	runtimeTaskResumeRequestSchema,
+	runtimeTaskResumeResponseSchema,
+	runtimeTaskReturnToBacklogRequestSchema,
+	runtimeTaskReturnToBacklogResponseSchema,
 	runtimeTaskReviewInfoRequestSchema,
 	runtimeTaskReviewInfoResponseSchema,
 	runtimeTaskReviewStartRequestSchema,
@@ -368,10 +410,16 @@ import {
 	runtimeTaskSessionStartResponseSchema,
 	runtimeTaskSessionStopRequestSchema,
 	runtimeTaskSessionStopResponseSchema,
+	runtimeTaskStartRequestSchema,
+	runtimeTaskStartResponseSchema,
 	runtimeTaskTrackingStateRequestSchema,
 	runtimeTaskTrackingStateResponseSchema,
 	runtimeTaskTranscriptRequestSchema,
 	runtimeTaskTranscriptResponseSchema,
+	runtimeTaskUnlinkDependencyRequestSchema,
+	runtimeTaskUnlinkDependencyResponseSchema,
+	runtimeTaskUpdateRequestSchema,
+	runtimeTaskUpdateResponseSchema,
 	runtimeTaskWorkspaceInfoRequestSchema,
 	runtimeTaskWorkspaceInfoResponseSchema,
 	runtimeTaskWorkspaceMaintenanceReportSchema,
@@ -835,6 +883,59 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimePrSubscriptionRequest,
 		) => Promise<RuntimePrSubscriptionResponse>;
+	};
+	// BE-03: authoritative server-owned task operations. Clients request an
+	// action and display the outcome; the server owns the multi-step workflow,
+	// lifecycle validation, and follow-up dispatch/cleanup.
+	taskOperationsApi: {
+		createTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCreateRequest,
+		) => Promise<RuntimeTaskCreateResponse>;
+		createAndStartTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCreateAndStartRequest,
+		) => Promise<RuntimeTaskCreateAndStartResponse>;
+		updateTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskUpdateRequest,
+		) => Promise<RuntimeTaskUpdateResponse>;
+		linkTaskDependency: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskLinkDependencyRequest,
+		) => Promise<RuntimeTaskLinkDependencyResponse>;
+		unlinkTaskDependency: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskUnlinkDependencyRequest,
+		) => Promise<RuntimeTaskUnlinkDependencyResponse>;
+		startTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskStartRequest,
+		) => Promise<RuntimeTaskStartResponse>;
+		pauseTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskPauseRequest,
+		) => Promise<RuntimeTaskPauseResponse>;
+		resumeTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskResumeRequest,
+		) => Promise<RuntimeTaskResumeResponse>;
+		returnTaskToBacklog: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskReturnToBacklogRequest,
+		) => Promise<RuntimeTaskReturnToBacklogResponse>;
+		completeTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCompleteRequest,
+		) => Promise<RuntimeTaskCompleteResponse>;
+		discardTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskDiscardRequest,
+		) => Promise<RuntimeTaskDiscardResponse>;
+		deleteTask: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskDeleteRequest,
+		) => Promise<RuntimeTaskDeleteResponse>;
 	};
 }
 
@@ -1647,6 +1748,83 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeHookIngestResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.hooksApi.ingest(input);
+			}),
+	}),
+	// BE-03: server-owned task operations. Each procedure is a single
+	// authoritative action; follow-up dispatch, cleanup, and broadcasts are
+	// handled by the server, not orchestrated by the caller.
+	tasks: t.router({
+		create: workspaceProcedure
+			.input(runtimeTaskCreateRequestSchema)
+			.output(runtimeTaskCreateResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.createTask(ctx.workspaceScope, input);
+			}),
+		createAndStart: workspaceProcedure
+			.input(runtimeTaskCreateAndStartRequestSchema)
+			.output(runtimeTaskCreateAndStartResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.createAndStartTask(ctx.workspaceScope, input);
+			}),
+		update: workspaceProcedure
+			.input(runtimeTaskUpdateRequestSchema)
+			.output(runtimeTaskUpdateResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.updateTask(ctx.workspaceScope, input);
+			}),
+		linkDependency: workspaceProcedure
+			.input(runtimeTaskLinkDependencyRequestSchema)
+			.output(runtimeTaskLinkDependencyResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.linkTaskDependency(ctx.workspaceScope, input);
+			}),
+		unlinkDependency: workspaceProcedure
+			.input(runtimeTaskUnlinkDependencyRequestSchema)
+			.output(runtimeTaskUnlinkDependencyResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.unlinkTaskDependency(ctx.workspaceScope, input);
+			}),
+		start: workspaceProcedure
+			.input(runtimeTaskStartRequestSchema)
+			.output(runtimeTaskStartResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.startTask(ctx.workspaceScope, input);
+			}),
+		pause: workspaceProcedure
+			.input(runtimeTaskPauseRequestSchema)
+			.output(runtimeTaskPauseResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.pauseTask(ctx.workspaceScope, input);
+			}),
+		resume: workspaceProcedure
+			.input(runtimeTaskResumeRequestSchema)
+			.output(runtimeTaskResumeResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.resumeTask(ctx.workspaceScope, input);
+			}),
+		returnToBacklog: workspaceProcedure
+			.input(runtimeTaskReturnToBacklogRequestSchema)
+			.output(runtimeTaskReturnToBacklogResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.returnTaskToBacklog(ctx.workspaceScope, input);
+			}),
+		complete: workspaceProcedure
+			.input(runtimeTaskCompleteRequestSchema)
+			.output(runtimeTaskCompleteResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.completeTask(ctx.workspaceScope, input);
+			}),
+		discard: workspaceProcedure
+			.input(runtimeTaskDiscardRequestSchema)
+			.output(runtimeTaskDiscardResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.discardTask(ctx.workspaceScope, input);
+			}),
+		delete: workspaceProcedure
+			.input(runtimeTaskDeleteRequestSchema)
+			.output(runtimeTaskDeleteResponseSchema)
+			.mutation(async ({ ctx, input }) => {
+				return await ctx.taskOperationsApi.deleteTask(ctx.workspaceScope, input);
 			}),
 	}),
 });
