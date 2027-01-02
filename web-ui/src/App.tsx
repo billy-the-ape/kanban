@@ -430,7 +430,6 @@ export default function App(): ReactElement {
 
 	const {
 		runningGitAction,
-		taskGitActionLoadingByTaskId,
 		commitTaskLoadingById,
 		openPrTaskLoadingById,
 		agentCommitTaskLoadingById,
@@ -447,7 +446,6 @@ export default function App(): ReactElement {
 		handleOpenPrTask,
 		handleAgentCommitTask,
 		handleAgentOpenPrTask,
-		runAutoReviewGitAction,
 		resetGitActionState,
 	} = useGitActions({
 		currentProjectId,
@@ -542,7 +540,6 @@ export default function App(): ReactElement {
 		workspaceRevision,
 		hydrationNonce: workspaceHydrationNonce,
 		canPersistWorkspaceState,
-		isDocumentVisible,
 		isWorkspaceStateRefreshing,
 		persistWorkspaceState: persistWorkspaceStateAsync,
 		refetchWorkspaceState: refreshWorkspaceState,
@@ -670,11 +667,8 @@ export default function App(): ReactElement {
 		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
 		deterministicDeliveryEnabled: runtimeProjectConfig?.gitDeliveryPolicy?.enabled === true,
 		backendTaskDispatchEnabled: runtimeProjectConfig?.taskDispatchPolicy?.enabled === true,
-		selectedAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
 	});
 	const cleanupBlockedReasonByTaskId = useBlockedTaskCleanups(currentProjectId, board);
 

@@ -34,6 +34,7 @@ Architecture opinions
 - Avoid thin shell wrappers that only forward props or relocate JSX for a single call site.
 - Prefer extracting domain logic (state, effects, async orchestration) over presentation-only pass-through layers.
 - Do not optimize for line count alone. Optimize for codebase navigability and clarity.
+- **BE-01: Automatic task lifecycle transitions, scheduling, dispatch, recovery, delivery, and workflow decisions are server-owned and must operate with zero connected clients.** The backend autonomously manages card transitions (Backlog → In Progress → Review → Done), Auto PR/Commit eligibility and dispatch, and completion based on authoritative agent session events and Git state. The frontend retains only presentation, manual actions, and animations — it must not drive server workflow.
 
 Git guardrails
 - NEVER commit to main unless user asks.
