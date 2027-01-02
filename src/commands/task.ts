@@ -20,6 +20,7 @@ import { getTaskColumnId, type RuntimeAddTaskDependencyResult } from "../core/ta
 import { resolveProjectInputPath } from "../projects/project-path";
 import { loadWorkspaceContext } from "../state/workspace-state";
 import type { RuntimeAppRouter } from "../trpc/app-router";
+import { sendTaskMessageWithClient } from "./task-message";
 
 const LIST_TASK_COLUMNS = ["backlog", "in_progress", "review", "done", "trash"] as const;
 type ListTaskColumn = (typeof LIST_TASK_COLUMNS)[number];
@@ -717,19 +718,11 @@ async function sendTaskMessageCommand(input: {
 	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
 	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	// Send a message to a running task session via the runtime API.
-	const sent = await runtimeClient.runtime.sendTaskSessionInput.mutate({
+	const result = await sendTaskMessageWithClient(runtimeClient, {
 		taskId: input.taskId,
-		text: input.message,
+		message: input.message,
 	});
-	if (!sent.ok) {
-		throw new Error(sent.error ?? `Could not send message to task "${input.taskId}".`);
-	}
-	return {
-		ok: true,
-		workspacePath: workspaceRepoPath,
-		response: sent,
-	};
+	return { ...result, workspacePath: workspaceRepoPath };
 }
 
 async function completeTask(input: {

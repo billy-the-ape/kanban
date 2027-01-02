@@ -406,6 +406,23 @@ describe("task-operations service", () => {
 		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
 	});
 
+	it("discardTask does not start linked dependents", async () => {
+		const dependency = { id: "dep-1", fromTaskId: "dependent", toTaskId: "t1", createdAt: 1 };
+		const harness = createHarness(
+			createBoard({ in_progress: [createCard("t1")], backlog: [createCard("dependent")] }, [dependency]),
+		);
+		const result = await harness.api.discardTask(scope, { taskId: "t1" });
+		expect(result.ok).toBe(true);
+		expect(harness.mocks.startTaskSession).not.toHaveBeenCalled();
+		expect(harness.mocks.runTaskDispatchPass).not.toHaveBeenCalled();
+		expect(
+			harness
+				.getBoard()
+				.columns.find((c) => c.id === "backlog")
+				?.cards.map((c) => c.id),
+		).toEqual(["dependent"]);
+	});
+
 	it("deleteTask removes the card and cleans up the worktree", async () => {
 		const harness = createHarness(createBoard({ backlog: [createCard("t1")] }));
 		const result = await harness.api.deleteTask(scope, { taskId: "t1" });
