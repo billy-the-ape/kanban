@@ -15,9 +15,12 @@
 // so a client disconnect cannot strand completion, cleanup, or successor
 // dispatch.
 
+import type { RuntimeConfigState } from "../config/runtime-config";
 import type {
+	RuntimeAgentId,
 	RuntimeBoardCard,
 	RuntimeBoardData,
+	RuntimeGitDeliveryReceipt,
 	RuntimeTaskCompleteResponse,
 	RuntimeTaskCreateAndStartResponse,
 	RuntimeTaskCreateRequest,
@@ -51,16 +54,21 @@ import {
 	trashTaskAndGetReadyLinkedTaskIds,
 	updateTask,
 } from "../core/task-board-mutations";
+import type { PrInstalledConsumers } from "../pr-tracking/pr-consumer-registry";
+import { evaluatePrLifecycleGate, isCommentServableAgent } from "../pr-tracking/pr-lifecycle-gate";
 import type {
 	RuntimeWorkspaceAtomicMutationResponse,
 	RuntimeWorkspaceAtomicMutationResult,
 } from "../state/workspace-state";
+import { evaluateDependentsUnlock } from "../workspace/git-delivery";
 
 /** Workspace scope, structurally identical to the tRPC scope. */
 export interface TaskOperationScope {
 	workspaceId: string;
 	workspacePath: string;
 }
+
+type TaskDispatchConfig = Pick<RuntimeConfigState, "taskDispatchPolicy" | "gitDeliveryPolicy">;
 
 /**
  * Dependencies are wired from the existing runtime/workspace services so the
@@ -74,6 +82,12 @@ export interface TaskOperationsApiDependencies {
 	) => Promise<RuntimeWorkspaceAtomicMutationResponse<T>>;
 	/** Load a full workspace snapshot (board, sessions, git info) for base-ref resolution. */
 	loadWorkspaceStateSnapshot: (workspaceId: string, workspacePath: string) => Promise<RuntimeWorkspaceStateResponse>;
+	/** Resolve the workspace default agent for PR comment-workflow ownership. */
+	getSelectedAgentId: (scope: TaskOperationScope) => Promise<RuntimeAgentId | null>;
+	/** Read only the policies needed for dependent dispatch after completion. */
+	loadTaskDispatchConfig: (scope: TaskOperationScope) => Promise<TaskDispatchConfig>;
+	/** Read durable delivery evidence for the legacy dependent-unlock fallback. */
+	readTaskDeliveryReceipt: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
 	/** Launch a task session with the existing launch safeguards (capability, recovery, worktree prep). */
 	startTaskSession: (
 		scope: TaskOperationScope,
@@ -173,6 +187,35 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 	const notifyStateChanged = (scope: TaskOperationScope): void => {
 		deps.broadcastRuntimeWorkspaceStateUpdated(scope.workspaceId, scope.workspacePath);
 		deps.broadcastRuntimeProjectsUpdated(scope.workspaceId);
+	};
+
+	const dispatchCompletedTaskDependents = async (
+		scope: TaskOperationScope,
+		taskId: string,
+		readyTaskIds: string[],
+		config: TaskDispatchConfig,
+	): Promise<void> => {
+		if (config.taskDispatchPolicy?.enabled) {
+			deps.runTaskDispatchPass(scope);
+			return;
+		}
+		if (readyTaskIds.length === 0) {
+			return;
+		}
+		const receipt = config.gitDeliveryPolicy?.enabled
+			? await deps.readTaskDeliveryReceipt(taskId).catch(() => null)
+			: null;
+		const unlock = evaluateDependentsUnlock(config.gitDeliveryPolicy, receipt);
+		if (!unlock.allowed) {
+			return;
+		}
+		const board = (await deps.loadWorkspaceStateSnapshot(scope.workspaceId, scope.workspacePath)).board;
+		for (const readyTaskId of readyTaskIds) {
+			const card = findCard(board, readyTaskId);
+			if (card) {
+				await deps.startTaskSession(scope, sessionStartInputFromCard(card));
+			}
+		}
 	};
 
 	const createTask = async (
@@ -384,23 +427,73 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 		completeTask: async (scope, input) => {
 			const taskId = input.taskId.trim();
 			try {
-				const result = await deps.mutateWorkspaceState(scope.workspacePath, (state) => {
-					const completed = completeTaskAndGetReadyLinkedTaskIds(state.board, taskId);
-					return { board: completed.board, value: completed };
-				});
+				const selectedAgentId = await deps.getSelectedAgentId(scope).catch(() => null);
+				const config = await deps.loadTaskDispatchConfig(scope);
+				const result = await deps.mutateWorkspaceState<RuntimeTaskCompleteResponse>(
+					scope.workspacePath,
+					(state) => {
+						const card = findCard(state.board, taskId);
+						if (!card) {
+							return {
+								board: state.board,
+								save: false,
+								value: {
+									ok: false,
+									moved: false,
+									readyTaskIds: [],
+									error: `Task "${taskId}" was not found in workspace ${scope.workspacePath}.`,
+								},
+							};
+						}
+						// Match the legacy manual-completion gate: an installed PR
+						// consumer owns the linked workflow instead of the operator's
+						// direct Done transition.
+						if (getTaskColumnId(state.board, taskId) !== "done") {
+							const installed: PrInstalledConsumers = {
+								comments: isCommentServableAgent(card.agentId ?? selectedAgentId),
+								mergeCompletion: true,
+								autoMerge: true,
+								autoReview: true,
+							};
+							const gate = evaluatePrLifecycleGate({ card, installed });
+							if (gate.legacyCompletionGated) {
+								return {
+									board: state.board,
+									save: false,
+									value: {
+										ok: false,
+										moved: false,
+										readyTaskIds: [],
+										error: `Task "${taskId}" has a linked PR workflow owned by an installed PR tracking consumer; legacy completion is gated. Disable the task's PR automation settings or let the consumer complete it.`,
+									},
+								};
+							}
+						}
+						const completed = completeTaskAndGetReadyLinkedTaskIds(state.board, taskId);
+						return {
+							board: completed.board,
+							value: { ok: true, moved: completed.moved, readyTaskIds: completed.readyTaskIds },
+						};
+					},
+				);
 				const completed = result.value;
+				if (!completed.ok) {
+					return completed;
+				}
 				// Stop any live session behind the terminal card (best-effort; the
 				// stop is idempotent and safe to retry).
 				await deps.stopTaskSession(scope, { taskId }).catch(() => null);
 				if (completed.moved) {
 					notifyStateChanged(scope);
 				}
-				// The server queue owns dependent dispatch. It respects the
-				// delivery-evidence gate and automation policy, and its durable
-				// records survive restarts and client disconnects.
-				deps.runTaskDispatchPass(scope);
+				// The queue owns dependent dispatch when enabled. With the queue
+				// disabled, preserve the legacy unlock-on-completion behavior,
+				// but only for a transition that actually moved the card.
+				if (completed.moved || config.taskDispatchPolicy?.enabled) {
+					await dispatchCompletedTaskDependents(scope, taskId, completed.readyTaskIds, config);
+				}
 				void deps.runTaskWorkspaceMaintenance(scope).catch(() => null);
-				return { ok: true, moved: completed.moved, readyTaskIds: completed.readyTaskIds };
+				return completed;
 			} catch (error) {
 				return { ok: false, moved: false, readyTaskIds: [], error: errorMessage(error) };
 			}
@@ -408,11 +501,29 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 		discardTask: async (scope, input) => {
 			const taskId = input.taskId.trim();
 			try {
-				const result = await deps.mutateWorkspaceState(scope.workspacePath, (state) => {
+				const result = await deps.mutateWorkspaceState<RuntimeTaskDiscardResponse>(scope.workspacePath, (state) => {
+					if (!findCard(state.board, taskId)) {
+						return {
+							board: state.board,
+							save: false,
+							value: {
+								ok: false,
+								moved: false,
+								cleanup: null,
+								error: `Task "${taskId}" was not found in workspace ${scope.workspacePath}.`,
+							},
+						};
+					}
 					const trashed = trashTaskAndGetReadyLinkedTaskIds(state.board, taskId);
-					return { board: trashed.board, value: trashed };
+					return {
+						board: trashed.board,
+						value: { ok: true, moved: trashed.moved, cleanup: null },
+					};
 				});
 				const trashed = result.value;
+				if (!trashed.ok) {
+					return trashed;
+				}
 				await deps.stopTaskSession(scope, { taskId }).catch(() => null);
 				// Cleanup runs server-side with the active-writer, preview, and
 				// preservation guards; a blocked cleanup is retained and retried
@@ -422,7 +533,7 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 					notifyStateChanged(scope);
 				}
 				void deps.runTaskWorkspaceMaintenance(scope).catch(() => null);
-				return { ok: true, moved: trashed.moved, cleanup };
+				return { ...trashed, cleanup };
 			} catch (error) {
 				return { ok: false, moved: false, cleanup: null, error: errorMessage(error) };
 			}
@@ -430,18 +541,46 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 		deleteTask: async (scope, input) => {
 			const taskId = input.taskId.trim();
 			try {
-				const result = await deps.mutateWorkspaceState(scope.workspacePath, (state) => {
+				const result = await deps.mutateWorkspaceState<RuntimeTaskDeleteResponse>(scope.workspacePath, (state) => {
+					if (!findCard(state.board, taskId)) {
+						return {
+							board: state.board,
+							save: false,
+							value: {
+								ok: false,
+								deleted: false,
+								cleanup: null,
+								error: `Task "${taskId}" was not found in workspace ${scope.workspacePath}.`,
+							},
+						};
+					}
 					const deleted = deleteTasksFromBoard(state.board, [taskId]);
-					return { board: deleted.board, value: deleted };
+					if (!deleted.deleted) {
+						return {
+							board: state.board,
+							save: false,
+							value: {
+								ok: false,
+								deleted: false,
+								cleanup: null,
+								error: `Task "${taskId}" could not be deleted.`,
+							},
+						};
+					}
+					return {
+						board: deleted.board,
+						value: { ok: true, deleted: true, cleanup: null },
+					};
 				});
 				const deleted = result.value;
+				if (!deleted.ok) {
+					return deleted;
+				}
 				await deps.stopTaskSession(scope, { taskId }).catch(() => null);
 				const cleanup = await deps.deleteWorktree(scope, { taskId }).catch(() => null);
-				if (deleted.deleted) {
-					notifyStateChanged(scope);
-				}
+				notifyStateChanged(scope);
 				void deps.runTaskWorkspaceMaintenance(scope).catch(() => null);
-				return { ok: true, deleted: deleted.deleted, cleanup };
+				return { ...deleted, cleanup };
 			} catch (error) {
 				return { ok: false, deleted: false, cleanup: null, error: errorMessage(error) };
 			}

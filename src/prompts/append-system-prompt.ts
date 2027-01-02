@@ -302,6 +302,67 @@ Parameters:
 - \`--task-id <task_id>\` required task ID.
 - \`--project-path <path>\` optional workspace path. If not already registered in Kanban, it is auto-added for git repos.
 
+## task create-and-start
+
+Purpose: create a task in \`backlog\` and immediately start its agent session in one server-owned operation.
+
+Command:
+\`${kanbanCommand} task create-and-start [--title "<text>"] --prompt "<text>" [--project-path <path>] [--base-ref <branch>] [--start-in-plan-mode <true|false>] [--auto-review-enabled <true|false>] [--auto-review-mode commit|pr]\`
+
+Parameters:
+- \`--title "<text>"\` optional task title. If omitted, Kanban derives one from the prompt.
+- \`--prompt "<text>"\` required task prompt text.
+- \`--project-path <path>\` optional workspace path. If not already registered in Kanban, it is auto-added for git repos.
+- \`--base-ref <branch>\` optional base branch/worktree ref.
+- \`--start-in-plan-mode <true|false>\` optional. Default false.
+- \`--auto-review-enabled <true|false>\` optional. Default false.
+- \`--auto-review-mode commit|pr\` optional auto-review action. Default \`commit\`.
+
+## task pause
+
+Purpose: pause a running task session (stop the process, keep the card in place).
+
+Command:
+\`${kanbanCommand} task pause --task-id <task_id> [--project-path <path>]\`
+
+Parameters:
+- \`--task-id <task_id>\` required task ID.
+- \`--project-path <path>\` optional workspace path.
+
+## task resume
+
+Purpose: resume a paused task session.
+
+Command:
+\`${kanbanCommand} task resume --task-id <task_id> [--project-path <path>]\`
+
+Parameters:
+- \`--task-id <task_id>\` required task ID.
+- \`--project-path <path>\` optional workspace path.
+
+## task return-to-backlog
+
+Purpose: return an In Progress task to Backlog (server-owned deferral).
+
+Command:
+\`${kanbanCommand} task return-to-backlog --task-id <task_id> [--project-path <path>]\`
+
+Parameters:
+- \`--task-id <task_id>\` required task ID.
+- \`--project-path <path>\` optional workspace path.
+
+## task send
+
+Purpose: send a message to a running task agent session.
+
+Command:
+\`${kanbanCommand} task send --task-id <task_id> --message "<text>" [--project-path <path>]\`
+
+Parameters:
+- \`--task-id <task_id>\` required task ID.
+- \`--message "<text>"\` required message text to send to the agent.
+- \`--project-path <path>\` optional workspace path.
+
 # Workflow Notes
 
 - Prefer \`task list\` first when task IDs or dependency IDs are needed.
