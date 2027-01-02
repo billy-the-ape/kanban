@@ -6243,7 +6243,10 @@ export const runtimeTaskCreateAndStartResponseSchema = z.object({
 });
 export type RuntimeTaskCreateAndStartResponse = z.infer<typeof runtimeTaskCreateAndStartResponseSchema>;
 
-/** Edit a task card's mutable fields. Server-owned fields are preserved. */
+/**
+ * Edit a task card's mutable fields. Omitted optional fields preserve the
+ * card's current values; null clears agentId/clineSettings.
+ */
 export const runtimeTaskUpdateRequestSchema = z.object({
 	taskId: z.string().min(1),
 	title: z.string().optional(),

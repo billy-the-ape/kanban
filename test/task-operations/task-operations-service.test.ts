@@ -179,6 +179,32 @@ describe("task-operations service", () => {
 		expect(result.task?.title).toBe("New title");
 	});
 
+	it("updateTask preserves omitted fields from the persisted card", async () => {
+		const card: RuntimeBoardCard = {
+			...createCard("t1"),
+			baseRef: "task-base",
+			startInPlanMode: true,
+			autoReviewEnabled: true,
+			autoReviewMode: "pr",
+		};
+		const harness = createHarness(createBoard({ backlog: [card] }));
+		const result = await harness.api.updateTask(scope, { taskId: "t1", prompt: "updated prompt" });
+		expect(result.ok).toBe(true);
+		expect(result.task?.title).toBe(card.title);
+		expect(result.task?.baseRef).toBe("task-base");
+		expect(result.task?.startInPlanMode).toBe(true);
+		expect(result.task?.autoReviewEnabled).toBe(true);
+		expect(result.task?.autoReviewMode).toBe("pr");
+	});
+
+	it("updateTask reports a missing task without saving", async () => {
+		const harness = createHarness(createBoard());
+		const result = await harness.api.updateTask(scope, { taskId: "missing", prompt: "prompt" });
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("not found");
+		expect(harness.getRevision()).toBe(0);
+	});
+
 	it("linkTaskDependency adds an edge and rejects duplicates and self-links", async () => {
 		const harness = createHarness(createBoard({ backlog: [createCard("a"), createCard("b")] }));
 		const added = await harness.api.linkTaskDependency(scope, { taskId: "a", linkedTaskId: "b" });

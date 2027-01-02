@@ -269,28 +269,52 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 		},
 		updateTask: async (scope, input) => {
 			try {
-				const baseRef = await resolveBaseRef(deps, scope, input.baseRef);
-				if (!baseRef) {
-					return { ok: false, updated: false, task: null, error: "Could not determine task base branch." };
-				}
-				const result = await deps.mutateWorkspaceState(scope.workspacePath, (state) => {
+				const result = await deps.mutateWorkspaceState<RuntimeTaskUpdateResponse>(scope.workspacePath, (state) => {
+					const existing = findCard(state.board, input.taskId);
+					if (!existing) {
+						return {
+							board: state.board,
+							save: false,
+							value: {
+								ok: false,
+								updated: false,
+								task: null,
+								error: `Task "${input.taskId}" was not found.`,
+							},
+						};
+					}
 					const updated = updateTask(state.board, input.taskId, {
-						title: input.title,
+						title: input.title ?? existing.title,
 						prompt: input.prompt,
-						baseRef,
-						startInPlanMode: input.startInPlanMode,
-						autoReviewEnabled: input.autoReviewEnabled,
-						autoReviewMode: input.autoReviewMode,
+						baseRef: input.baseRef ?? existing.baseRef,
+						startInPlanMode: input.startInPlanMode ?? existing.startInPlanMode,
+						autoReviewEnabled: input.autoReviewEnabled ?? existing.autoReviewEnabled ?? false,
+						autoReviewMode: input.autoReviewMode ?? existing.autoReviewMode,
 						images: input.images,
 						agentId: input.agentId,
 						clineSettings: input.clineSettings,
 					});
-					return { board: updated.board, value: updated };
+					if (!updated.updated || !updated.task) {
+						return {
+							board: state.board,
+							save: false,
+							value: {
+								ok: false,
+								updated: false,
+								task: updated.task,
+								error: `Task "${input.taskId}" could not be updated.`,
+							},
+						};
+					}
+					return {
+						board: updated.board,
+						value: { ok: true, updated: true, task: updated.task },
+					};
 				});
 				if (result.value.updated) {
 					notifyStateChanged(scope);
 				}
-				return { ok: true, updated: result.value.updated, task: result.value.task };
+				return result.value;
 			} catch (error) {
 				return { ok: false, updated: false, task: null, error: errorMessage(error) };
 			}
@@ -344,9 +368,7 @@ export function createTaskOperationsApi(deps: TaskOperationsApiDependencies): Ta
 				return { ok: false, summary: null, error: errorMessage(error) };
 			}
 		},
-		resumeTask: async (scope, input) => {
-			return await startTask(scope, input);
-		},
+		resumeTask: startTask,
 		returnTaskToBacklog: async (scope, input) => {
 			try {
 				const returned = await deps.returnQueuedTaskToBacklog(scope, { taskId: input.taskId });
