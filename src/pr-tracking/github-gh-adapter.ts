@@ -137,6 +137,18 @@ export type MergeWriteOutcome =
 	| { kind: "rejected"; status: number | null; detail: string }
 	| { kind: "failed"; failure: GhAdapterFailure };
 
+/**
+ * AUTOREV-05: one bounded, non-interactive GitHub review write. `submitted`
+ * carries the created review's identity; `rejected` carries the GitHub denial
+ * status (422 validation, 403/451 permission); `failed` is an adapter-level
+ * failure (timeout, network, auth, rate_limit). The caller must confirm the
+ * published state with a fresh read regardless of this outcome.
+ */
+export type ReviewWriteOutcome =
+	| { kind: "submitted"; reviewId: number | null; state: string | null; userLogin: string | null }
+	| { kind: "rejected"; status: number | null; detail: string }
+	| { kind: "failed"; failure: GhAdapterFailure };
+
 export interface GhRunnerCommandResult {
 	ok: boolean;
 	stdout: string;
@@ -573,6 +585,104 @@ export class GitHubGhAdapter {
 			// classifies these; none of them is a transient retry.
 			if (status === 403 || status === 451 || status === 405 || status === 409 || status === 422) {
 				return { kind: "rejected", status, detail };
+			}
+			return {
+				kind: "failed",
+				failure: { category: "network", message: detail || `gh exited ${result.exitCode}`, at },
+			};
+		} finally {
+			this.releaseSlot();
+		}
+	}
+
+	/**
+	 * AUTOREV-05: submit a single GitHub review (COMMENT or APPROVED) through
+	 * `gh api --method POST repos/{owner}/{repo}/pulls/{n}/reviews` with the
+	 * exact expected head SHA as `commit_id`. Distinguishes API request
+	 * `APPROVE` from read-back state `APPROVED`. Never submits
+	 * `REQUEST_CHANGES`, never merges.
+	 *
+	 * The caller must confirm the published state with a fresh read regardless
+	 * of this outcome — a write response alone never confirms publication.
+	 */
+	async submitReview(
+		parsed: ParsedCanonicalPrKey,
+		options: {
+			event: "COMMENT" | "APPROVE";
+			body: string;
+			commitId: string;
+		},
+	): Promise<ReviewWriteOutcome> {
+		const at = this.now();
+		await this.acquireSlot();
+		try {
+			const endpoint = `repos/${parsed.repository}/pulls/${parsed.number}/reviews`;
+			const args = [
+				"api",
+				"--hostname",
+				GITHUB_TRACKING_HOST,
+				"--method",
+				"POST",
+				endpoint,
+				"-f",
+				`event=${options.event}`,
+				"-f",
+				`body=${options.body}`,
+				"-f",
+				`commit_id=${options.commitId}`,
+			];
+			const result = await this.runner(args, this.cwd);
+			const detail = sanitizeErrorDetail(result.stderr);
+			if (result.missingBinary) {
+				return { kind: "failed", failure: { category: "auth", message: "gh CLI is not installed (ENOENT)", at } };
+			}
+			if (result.timeout) {
+				return { kind: "failed", failure: { category: "timeout", message: detail || "request timed out", at } };
+			}
+			if (result.bufferBound) {
+				return {
+					kind: "failed",
+					failure: { category: "buffer_bound", message: detail || "output bound exceeded", at },
+				};
+			}
+			if (result.ok) {
+				try {
+					const data = JSON.parse(result.stdout) as { id?: unknown; state?: unknown; user?: { login?: unknown } };
+					return {
+						kind: "submitted",
+						reviewId: typeof data.id === "number" ? data.id : null,
+						state: typeof data.state === "string" ? data.state : null,
+						userLogin: data.user && typeof data.user.login === "string" ? data.user.login : null,
+					};
+				} catch {
+					return { kind: "failed", failure: { category: "network", message: "unparseable review response", at } };
+				}
+			}
+			const statusMatch = /HTTP (\d{3})/.exec(result.stderr);
+			const status = statusMatch ? Number(statusMatch[1]) : null;
+			if (status === 401) {
+				return { kind: "failed", failure: { category: "auth", message: detail, at } };
+			}
+			if (status === 404) {
+				return { kind: "failed", failure: { category: "not_found", message: detail, at } };
+			}
+			if (status === 422) {
+				return { kind: "rejected", status, detail: detail || "validation failed" };
+			}
+			if (status === 403 || status === 451) {
+				return { kind: "rejected", status, detail: detail || "permission denied" };
+			}
+			if (status === 429 || (status === 403 && /rate limit|abuse|secondary/i.test(result.stderr))) {
+				const resetAt = await this.fetchRateLimitReset();
+				return {
+					kind: "failed",
+					failure: {
+						category: "rate_limit",
+						message: detail,
+						at,
+						...(resetAt !== null ? { rateLimitResetAt: resetAt } : {}),
+					},
+				};
 			}
 			return {
 				kind: "failed",
