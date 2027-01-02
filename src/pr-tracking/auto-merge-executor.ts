@@ -52,6 +52,7 @@ import {
 	type AutoMergeEvidenceEnvelope,
 	type AutoMergePolicy,
 	type AutoMergePolicyMergeMethod,
+	type RuntimeAutoReviewRolloutMode,
 	type RuntimeBoardCard,
 	type RuntimeBoardColumnId,
 } from "../core/api-contract";
@@ -124,6 +125,8 @@ export interface AutoMergeExecutorDeps {
 	/** All managed boards (other-claimant count for this PR). */
 	listBoards: () => Promise<PrBoardSnapshot[]>;
 	loadPolicy: (repository: string) => Promise<AutoMergePolicy | null>;
+	/** AUTOREV-06: server rollout switch for the auto-review merge gate. */
+	getRolloutMode?: () => Promise<RuntimeAutoReviewRolloutMode> | RuntimeAutoReviewRolloutMode;
 	/** Live writer liveness for the task (defaults to inactive). */
 	isTaskWriterActive?: (workspaceId: string, taskId: string) => Promise<boolean> | boolean;
 	/** The fenced merge writer (the runtime's shared gh adapter). */
@@ -399,11 +402,13 @@ export function createAutoMergeExecutor(deps: AutoMergeExecutorDeps): AutoMergeE
 				reason: freshRecord.reason === "malformed" ? "malformed_record" : "no_record",
 			};
 		}
-		const [policy, otherClaimantCount, writerRaw] = await Promise.all([
+		const [policy, otherClaimantCount, writerRaw, rolloutModeRaw] = await Promise.all([
 			deps.loadPolicy(freshRecord.record.repository),
 			countOtherEligibleClaimants(prKey, task, deps.listBoards),
 			Promise.resolve(deps.isTaskWriterActive?.(task.workspaceId, task.taskId)),
+			Promise.resolve(deps.getRolloutMode?.() ?? "off"),
 		]);
+		const rolloutMode = rolloutModeRaw ?? "off";
 		const envelope = await coordinator.readAutoMergeEvidence(prKey, handoff.accessScopeId, {
 			policyRevision: handoff.policy.revision,
 			declaredHeadSha: handoff.headSha,
@@ -417,6 +422,7 @@ export function createAutoMergeExecutor(deps: AutoMergeExecutorDeps): AutoMergeE
 				armedPolicyRevision: armedRevision,
 				expectedRepository: freshRecord.record.repository,
 				expectedBaseRef: card.baseRef ?? null,
+				autoReviewEnabled: card.autoPrReviewEnabled !== false,
 			},
 			policy,
 			envelope,
@@ -425,6 +431,7 @@ export function createAutoMergeExecutor(deps: AutoMergeExecutorDeps): AutoMergeE
 			writerActive: writerRaw === true,
 			accessScopeId: handoff.accessScopeId,
 			now: now(),
+			rolloutMode,
 		});
 		if (result.kind !== "eligible") {
 			const codes = result.blockers.map((blocker) => blocker.code);

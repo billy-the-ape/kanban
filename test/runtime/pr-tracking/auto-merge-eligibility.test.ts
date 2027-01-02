@@ -8,10 +8,12 @@ import {
 	type AutoMergeEvidenceEnvelope,
 	type AutoMergePolicy,
 	type AutoMergeReviewEvidence,
+	type AutoReviewRunReceipt,
 	autoMergeEligibilitySummarySchema,
 	type GitHubPrMetadataSnapshot,
 	type GitHubPrTaskIdentity,
 	type GitHubPrTrackingRecord,
+	type RuntimeAutoReviewRolloutMode,
 	type RuntimeBoardCard,
 	type RuntimeBoardColumnId,
 } from "../../../src/core/api-contract";
@@ -22,6 +24,7 @@ import {
 	classifyAutoMergeReviews,
 	classifyRequiredChecks,
 	evaluateAutoMergeEligibility,
+	evaluateAutoReviewMergeGate,
 	reconcileAutoMergeEligibility,
 	registerAutoMergeConsumer,
 	toAutoMergeEligibilitySummary,
@@ -67,6 +70,7 @@ function makeTask(overrides: Partial<AutoMergeEligibilityTaskFacts> = {}): AutoM
 		armedPolicyRevision: 1,
 		expectedRepository: "cline/kanban",
 		expectedBaseRef: "main",
+		autoReviewEnabled: true,
 		...overrides,
 	};
 }
@@ -150,6 +154,7 @@ function makeInput(
 		writerActive?: boolean;
 		accessScopeId?: string;
 		now?: number;
+		rolloutMode?: RuntimeAutoReviewRolloutMode;
 		maxEvidenceAgeMs?: number;
 	} = {},
 	record: GitHubPrTrackingRecord,
@@ -163,6 +168,7 @@ function makeInput(
 		writerActive: overrides.writerActive ?? false,
 		accessScopeId: overrides.accessScopeId ?? "scope-1",
 		now: overrides.now ?? NOW + 10_000,
+		rolloutMode: overrides.rolloutMode ?? "off",
 		...(overrides.maxEvidenceAgeMs !== undefined ? { maxEvidenceAgeMs: overrides.maxEvidenceAgeMs } : {}),
 	};
 }
@@ -951,6 +957,374 @@ describe("AM-3 pure eligibility evaluation", () => {
 
 			expect(harness.handoffs).toEqual([]);
 			expect(harness.envelopeReads).toEqual([]);
+		});
+	});
+
+	describe("AUTOREV-06 auto-review merge gate", () => {
+		function makeRun(overrides: Partial<AutoReviewRunReceipt> = {}): AutoReviewRunReceipt {
+			return {
+				schemaVersion: 1,
+				fingerprint: "fp-1",
+				canonicalPrKey: PR_KEY,
+				workspaceId: TASK.workspaceId,
+				taskId: TASK.taskId,
+				headSha: HEAD,
+				baseSha: BASE,
+				mergeBaseSha: BASE,
+				harnessId: "pi",
+				harnessRevision: "rev-1",
+				promptRevision: "prompt-1",
+				canApprove: true,
+				accessScopeId: "scope-1",
+				ciPolicy: { state: "inherit", policyRevision: 1, monitoredChecks: ["ci"] },
+				state: "submitted",
+				reason: "approved",
+				attempt: 1,
+				launchedAt: NOW - 5_000,
+				createdAt: NOW - 10_000,
+				updatedAt: NOW - 1_000,
+				publicationJournal: {
+					schemaVersion: 1,
+					canonicalPrKey: PR_KEY,
+					fingerprint: "fp-1",
+					publicationMarker: "marker-1",
+					candidateDigest: "digest-1",
+					repository: "cline/kanban",
+					prNumber: 49,
+					headSha: HEAD,
+					baseSha: BASE,
+					actorLogin: "reviewer-bot",
+					accessScopeId: "scope-1",
+					event: "APPROVE",
+					journaledAt: NOW - 2_000,
+					published: true,
+					reviewId: 123,
+					readBackState: "APPROVED",
+					error: null,
+				},
+				...overrides,
+			};
+		}
+
+		async function makeRecordWithRuns(runs: AutoReviewRunReceipt[]): Promise<GitHubPrTrackingRecord> {
+			const store = new InMemoryPrRecordStore({ now: () => NOW });
+			await store.createRecord(RECORD_IDENTITY);
+			const loaded = await store.loadRecord(PR_KEY);
+			if (!loaded.ok) {
+				throw new Error("record missing after create");
+			}
+			await store.updateRecord(PR_KEY, undefined, (record) => ({
+				...record,
+				autoReview: { schemaVersion: 1, episode: null, runs },
+			}));
+			const after = await store.loadRecord(PR_KEY);
+			if (!after.ok) {
+				throw new Error("record missing after update");
+			}
+			return after.record;
+		}
+
+		it("is a no-op when rollout is off", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "off",
+				autoReviewEnabled: true,
+				runs: [makeRun({ state: "running" })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("is a no-op when rollout is dry-run", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "dry-run",
+				autoReviewEnabled: true,
+				runs: [makeRun({ state: "running" })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("is a no-op when the per-card auto-review setting is disabled", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: false,
+				runs: [makeRun({ state: "running" })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("is a no-op when no run exists for the current head", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun({ headSha: "oldhead" })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("is a no-op when the run's CI policy revision does not match", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun({ ciPolicy: { state: "inherit", policyRevision: 2, monitoredChecks: ["ci"] } })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("blocks when a run is queued for the current head", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun({ state: "queued", publicationJournal: null, reason: null })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_pending");
+		});
+
+		it("blocks when a run is running for the current head", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun({ state: "running", publicationJournal: null, reason: null })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_pending");
+		});
+
+		it("blocks when the latest submitted run is a COMMENT (not approved)", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [
+					makeRun({
+						reason: "commented",
+						publicationJournal: {
+							schemaVersion: 1,
+							canonicalPrKey: PR_KEY,
+							fingerprint: "fp-1",
+							publicationMarker: "marker-1",
+							candidateDigest: "digest-1",
+							repository: "cline/kanban",
+							prNumber: 49,
+							headSha: HEAD,
+							baseSha: BASE,
+							actorLogin: "reviewer-bot",
+							accessScopeId: "scope-1",
+							event: "COMMENT",
+							journaledAt: NOW - 2_000,
+							published: true,
+							reviewId: 124,
+							readBackState: "COMMENTED",
+							error: null,
+						},
+					}),
+				],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_not_approved");
+		});
+
+		it("blocks when there is no submitted outcome (blocked/stale/capped)", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun({ state: "blocked", reason: "ci_policy_missing", publicationJournal: null })],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_unresolved");
+		});
+
+		it("blocks when there is no submitted outcome (iteration_limit_reached)", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [
+					makeRun({
+						state: "iteration_limit_reached",
+						reason: "iteration_limit_reached",
+						publicationJournal: null,
+					}),
+				],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_unresolved");
+		});
+
+		it("blocks when the publication is ambiguous (not published)", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [
+					makeRun({
+						publicationJournal: {
+							schemaVersion: 1,
+							canonicalPrKey: PR_KEY,
+							fingerprint: "fp-1",
+							publicationMarker: "marker-1",
+							candidateDigest: "digest-1",
+							repository: "cline/kanban",
+							prNumber: 49,
+							headSha: HEAD,
+							baseSha: BASE,
+							actorLogin: "reviewer-bot",
+							accessScopeId: "scope-1",
+							event: "APPROVE",
+							journaledAt: NOW - 2_000,
+							published: false,
+							reviewId: null,
+							readBackState: null,
+							error: "read_back_ambiguous",
+						},
+					}),
+				],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_not_approved");
+		});
+
+		it("allows merge when the latest submitted run has a valid APPROVED receipt", () => {
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [makeRun()],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("uses the latest submitted run when multiple exist", () => {
+			const olderComment = makeRun({
+				fingerprint: "fp-old",
+				reason: "commented",
+				updatedAt: NOW - 5_000,
+				publicationJournal: {
+					schemaVersion: 1,
+					canonicalPrKey: PR_KEY,
+					fingerprint: "fp-old",
+					publicationMarker: "marker-old",
+					candidateDigest: "digest-old",
+					repository: "cline/kanban",
+					prNumber: 49,
+					headSha: HEAD,
+					baseSha: BASE,
+					actorLogin: "reviewer-bot",
+					accessScopeId: "scope-1",
+					event: "COMMENT",
+					journaledAt: NOW - 6_000,
+					published: true,
+					reviewId: 120,
+					readBackState: "COMMENTED",
+					error: null,
+				},
+			});
+			const newerApproval = makeRun({ fingerprint: "fp-new", updatedAt: NOW - 1_000 });
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [olderComment, newerApproval],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toEqual([]);
+		});
+
+		it("blocks when the latest submitted run is a COMMENT after an earlier approval", () => {
+			const olderApproval = makeRun({ fingerprint: "fp-old", updatedAt: NOW - 5_000 });
+			const newerComment = makeRun({
+				fingerprint: "fp-new",
+				reason: "commented",
+				updatedAt: NOW - 1_000,
+				publicationJournal: {
+					schemaVersion: 1,
+					canonicalPrKey: PR_KEY,
+					fingerprint: "fp-new",
+					publicationMarker: "marker-new",
+					candidateDigest: "digest-new",
+					repository: "cline/kanban",
+					prNumber: 49,
+					headSha: HEAD,
+					baseSha: BASE,
+					actorLogin: "reviewer-bot",
+					accessScopeId: "scope-1",
+					event: "COMMENT",
+					journaledAt: NOW - 2_000,
+					published: true,
+					reviewId: 125,
+					readBackState: "COMMENTED",
+					error: null,
+				},
+			});
+			const gate = evaluateAutoReviewMergeGate({
+				rolloutMode: "active",
+				autoReviewEnabled: true,
+				runs: [olderApproval, newerComment],
+				headSha: HEAD,
+				baseSha: BASE,
+				policyRevision: 1,
+			});
+			expect(gate.blockers).toHaveLength(1);
+			expect(gate.blockers[0]?.code).toBe("auto_review_not_approved");
+		});
+
+		it("integrates into evaluateAutoMergeEligibility as a blocked result", async () => {
+			const record = await makeRecordWithRuns([
+				makeRun({ state: "running", publicationJournal: null, reason: null }),
+			]);
+			const result = evaluateAutoMergeEligibility(makeInput({ rolloutMode: "active" }, record));
+			expect(result.kind).toBe("blocked");
+			expect(codes(result)).toContain("auto_review_pending");
+		});
+
+		it("does not block evaluateAutoMergeEligibility when rollout is off", async () => {
+			const record = await makeRecordWithRuns([
+				makeRun({ state: "running", publicationJournal: null, reason: null }),
+			]);
+			const result = evaluateAutoMergeEligibility(makeInput({ rolloutMode: "off" }, record));
+			expect(codes(result)).not.toContain("auto_review_pending");
+		});
+
+		it("does not block evaluateAutoMergeEligibility when per-card auto-review is disabled", async () => {
+			const record = await makeRecordWithRuns([
+				makeRun({ state: "running", publicationJournal: null, reason: null }),
+			]);
+			const result = evaluateAutoMergeEligibility(
+				makeInput({ rolloutMode: "active", task: makeTask({ autoReviewEnabled: false }) }, record),
+			);
+			expect(codes(result)).not.toContain("auto_review_pending");
 		});
 	});
 

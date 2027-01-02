@@ -763,6 +763,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				},
 				listBoards: listManagedWorkspaceBoards,
 				loadPolicy: (repository) => autoMergePolicyStore.loadPolicy(repository),
+				getRolloutMode: async () => (await readGlobalRuntimeAutoReviewSettings()).autoReviewRolloutMode,
 				isTaskWriterActive: probeTaskWriterActive,
 				adapter: ghAdapter,
 				warn: (message) => deps.warn(`[pr-tracking] ${message}`),
@@ -887,6 +888,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				},
 				listBoards: listManagedWorkspaceBoards,
 				loadPolicy: (repository) => autoMergePolicyStore.loadPolicy(repository),
+				getRolloutMode: async () => (await readGlobalRuntimeAutoReviewSettings()).autoReviewRolloutMode,
 				isTaskWriterActive: probeTaskWriterActive,
 				// AM-4: hand off to the fenced merge executor — the only code
 				// path allowed to write a GitHub PR merge.

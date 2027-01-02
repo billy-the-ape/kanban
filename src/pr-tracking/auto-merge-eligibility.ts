@@ -44,7 +44,9 @@ import {
 	type AutoMergeEvidenceEnvelope,
 	type AutoMergePolicy,
 	type AutoMergeReviewEvidence,
+	type AutoReviewRunReceipt,
 	type GitHubPrTrackingRecord,
+	type RuntimeAutoReviewRolloutMode,
 	type RuntimeBoardCard,
 	type RuntimeBoardColumnId,
 } from "../core/api-contract";
@@ -77,6 +79,11 @@ export interface AutoMergeEligibilityTaskFacts {
 	expectedRepository: string | null;
 	/** The card's expected target base ref (its `baseRef`). */
 	expectedBaseRef: string | null;
+	/**
+	 * AUTOREV-06: the live per-card `autoPrReviewEnabled` setting (defaults
+	 * on when absent). When false, the auto-review merge gate is a no-op.
+	 */
+	autoReviewEnabled: boolean;
 }
 
 interface AutoMergeEligibilityInput {
@@ -86,7 +93,7 @@ interface AutoMergeEligibilityInput {
 	envelope: AutoMergeEvidenceEnvelope;
 	/** Other simultaneously-eligible opted-in tasks claiming this canonical PR. */
 	otherClaimantCount: number;
-	/** The durable PR record state (reservation, comment dispatch, ...). */
+	/** The durable PR record state (reservation, comment dispatch, autoReview runs, ...). */
 	record: GitHubPrTrackingRecord;
 	/** True while the task's own writer (terminal/Cline/review session) is live. */
 	writerActive: boolean;
@@ -94,6 +101,8 @@ interface AutoMergeEligibilityInput {
 	accessScopeId: string;
 	/** The wall-clock instant of this evaluation. */
 	now: number;
+	/** AUTOREV-06: server rollout switch for auto-review merge gating. */
+	rolloutMode: RuntimeAutoReviewRolloutMode;
 	/** Maximum tolerated evidence age (defaults to AUTO_MERGE_MAX_EVIDENCE_AGE_MS). */
 	maxEvidenceAgeMs?: number;
 }
@@ -125,6 +134,10 @@ const AUTO_MERGE_BLOCKED_CODES = [
 	"native_auto_merge",
 	"review_inconsistent",
 	"no_required_checks",
+	// AUTOREV-06: auto-review merge gate (fail-closed when active).
+	"auto_review_pending",
+	"auto_review_not_approved",
+	"auto_review_unresolved",
 ] as const;
 
 /** Envelope reason tokens that map to `blocked` (permission/configuration). */
@@ -278,6 +291,112 @@ export function classifyRequiredChecks(
 		verdicts.push({ name, outcome: classifyCheckAttempt(effective) });
 	}
 	return verdicts;
+}
+
+// ── AUTOREV-06: auto-review merge gate ───────────────────────────────────────
+
+/**
+ * Pure fail-closed merge gate for auto-review (AUTOREV-06).
+ *
+ * When the server rollout switch is `active`, the task's per-card auto-review
+ * setting is enabled, and a durable review run exists for the CURRENT
+ * head/base/policy identity, auto-review participates as a local, fail-closed
+ * prerequisite to Kanban auto-merge:
+ *
+ *   - A run still `queued`/`running` (pending auto-review work) blocks merge.
+ *   - A run in `blocked`/`stale`/`iteration_limit_reached`/`needs_attention`
+ *     with no submitted outcome blocks merge (unresolved current review).
+ *   - The latest `submitted` run must carry a valid APPROVED publication
+ *     receipt (event APPROVE, readBackState APPROVED, published, matching
+ *     head/base). A submitted COMMENT (auto-review did not approve) blocks
+ *     merge — auto-review never submits REQUEST_CHANGES, so a comment is the
+ *     only way blocking findings surface, and we fail closed rather than
+ *     guess from body text.
+ *
+ * The gate is a no-op when rollout is `off`/`dry-run`, the per-card setting
+ * is disabled, or no durable run exists for the current identity. It never
+ * bypasses other reviewers' CHANGES_REQUESTED or GitHub's own rules, and it
+ * cannot prevent external/manual/native GitHub merges.
+ */
+export function evaluateAutoReviewMergeGate(input: {
+	rolloutMode: RuntimeAutoReviewRolloutMode;
+	autoReviewEnabled: boolean;
+	runs: readonly AutoReviewRunReceipt[];
+	headSha: string | null;
+	baseSha: string | null;
+	policyRevision: number | null;
+}): { blockers: AutoMergeEligibilityBlocker[] } {
+	const blockers: AutoMergeEligibilityBlocker[] = [];
+	// No-op conditions: rollout off/dry-run, per-card disabled, or unknown
+	// head/base identity (the AM-3 evaluator already blocks on those).
+	if (input.rolloutMode !== "active" || !input.autoReviewEnabled) {
+		return { blockers };
+	}
+	if (input.headSha === null || input.baseSha === null) {
+		return { blockers };
+	}
+	// Match durable runs to the CURRENT head/base/policy identity. A run whose
+	// CI policy is inherited must match the current policy revision; a run
+	// with a missing CI policy is itself a blocker and will not match.
+	const matching = input.runs.filter((run) => {
+		if (run.headSha !== input.headSha || run.baseSha !== input.baseSha) {
+			return false;
+		}
+		if (run.ciPolicy.state === "inherit") {
+			return input.policyRevision !== null && run.ciPolicy.policyRevision === input.policyRevision;
+		}
+		return false;
+	});
+	// No current-head run exists: the gate is a no-op (existing AM-3/AM-4
+	// behavior is unchanged).
+	if (matching.length === 0) {
+		return { blockers };
+	}
+	// Pending auto-review work (queued or running) blocks merge until a fresh
+	// valid outcome or an explicit operator override/disable.
+	const pending = matching.filter((run) => run.state === "queued" || run.state === "running");
+	if (pending.length > 0) {
+		blockers.push({
+			code: "auto_review_pending",
+			message: `Auto-review is still ${pending[0]?.state} for the current head; merge is blocked until a fresh valid outcome.`,
+		});
+		return { blockers };
+	}
+	// The latest submitted run governs (same reviewer identity supersedes
+	// earlier decisions, mirroring GitHub review semantics).
+	const submitted = matching.filter((run) => run.state === "submitted").sort((a, b) => b.updatedAt - a.updatedAt);
+	const latest = submitted[0];
+	if (!latest) {
+		// No submitted outcome for the current head: the run is blocked, stale,
+		// capped, or needs attention — an unresolved current review.
+		const unresolved = matching
+			.filter((run) => run.state !== "submitted")
+			.sort((a, b) => b.updatedAt - a.updatedAt)[0];
+		blockers.push({
+			code: "auto_review_unresolved",
+			message: `Auto-review has no valid outcome for the current head (latest state: ${unresolved?.state ?? "unknown"}${unresolved?.reason ? `: ${unresolved.reason}` : ""}).`,
+		});
+		return { blockers };
+	}
+	const journal = latest.publicationJournal;
+	const validApproval =
+		journal !== null &&
+		journal !== undefined &&
+		journal.published === true &&
+		journal.event === "APPROVE" &&
+		journal.readBackState === "APPROVED" &&
+		journal.headSha === input.headSha &&
+		journal.baseSha === input.baseSha;
+	if (!validApproval) {
+		// Auto-review submitted a COMMENT (or the publication is ambiguous):
+		// it did not approve the current head. Fail closed — the operator must
+		// override or disable auto-review to proceed.
+		blockers.push({
+			code: "auto_review_not_approved",
+			message: `Auto-review did not approve the current head (latest submitted event: ${journal?.event ?? "unknown"}, read-back: ${journal?.readBackState ?? "none"}).`,
+		});
+	}
+	return { blockers };
 }
 
 // ── The pure eligibility evaluation ──────────────────────────────────────────
@@ -498,6 +617,23 @@ export function evaluateAutoMergeEligibility(input: AutoMergeEligibilityInput): 
 		}
 	}
 
+	// Phase H: AUTOREV-06 auto-review merge gate. When the rollout is active,
+	// the per-card auto-review setting is enabled, and a durable run exists
+	// for the current head/base/policy identity, auto-review is a local,
+	// fail-closed prerequisite to merge. Otherwise the gate is a no-op and
+	// existing AM-3/AM-4 behavior is unchanged.
+	const gate = evaluateAutoReviewMergeGate({
+		rolloutMode: input.rolloutMode,
+		autoReviewEnabled: task.autoReviewEnabled,
+		runs: record.autoReview?.runs ?? [],
+		headSha: envelope.headSha,
+		baseSha: envelope.baseSha,
+		policyRevision: policy?.revision ?? null,
+	});
+	for (const blocker of gate.blockers) {
+		add(blocker.code, blocker.message);
+	}
+
 	const hasBlocked = blockers.some((blocker) =>
 		(AUTO_MERGE_BLOCKED_CODES as readonly string[]).includes(blocker.code),
 	);
@@ -574,6 +710,8 @@ export interface AutoMergeConsumerDeps {
 	) => Promise<{ card: RuntimeBoardCard; columnId: RuntimeBoardColumnId } | null>;
 	listBoards: () => Promise<PrBoardSnapshot[]>;
 	loadPolicy: (repository: string) => Promise<AutoMergePolicy | null>;
+	/** AUTOREV-06: server rollout switch for the auto-review merge gate. */
+	getRolloutMode?: () => Promise<RuntimeAutoReviewRolloutMode> | RuntimeAutoReviewRolloutMode;
 	/** Live writer liveness for the task (defaults to inactive). */
 	isTaskWriterActive?: (workspaceId: string, taskId: string) => Promise<boolean> | boolean;
 	/** The AM-4 executor seam: the runtime binds this to the fenced auto-merge executor. */
@@ -679,12 +817,14 @@ export async function reconcileAutoMergeEligibility(
 	}
 	const armedRevision = card.armedAutoMergePolicyRevision;
 	const accessScopeId = observation.snapshot.accessScopeId;
-	const [policy, otherClaimantCount, writerRaw] = await Promise.all([
+	const [policy, otherClaimantCount, writerRaw, rolloutModeRaw] = await Promise.all([
 		deps.loadPolicy(observation.record.repository),
 		countOtherEligibleClaimants(observation.record.canonicalPrKey, task, deps.listBoards),
 		Promise.resolve(deps.isTaskWriterActive?.(task.workspaceId, task.taskId)),
+		Promise.resolve(deps.getRolloutMode?.() ?? "off"),
 	]);
 	const writerActive = writerRaw === true;
+	const rolloutMode = rolloutModeRaw ?? "off";
 	// The evidence read is consumer-requested and coalesced per (PR, scope,
 	// options) — never a new timer, never duplicated within a poll.
 	const envelope = await coordinator.readAutoMergeEvidence(observation.record.canonicalPrKey, accessScopeId, {
@@ -699,6 +839,7 @@ export async function reconcileAutoMergeEligibility(
 			armedPolicyRevision: armedRevision,
 			expectedRepository: observation.record.repository,
 			expectedBaseRef: card.baseRef ?? null,
+			autoReviewEnabled: card.autoPrReviewEnabled !== false,
 		},
 		policy,
 		envelope,
@@ -707,6 +848,7 @@ export async function reconcileAutoMergeEligibility(
 		writerActive,
 		accessScopeId,
 		now: (deps.now ?? Date.now)(),
+		rolloutMode,
 	});
 	// Persist the small summary/diagnostic (best-effort: a failed write is
 	// retried on the next observation; the handoff re-verifies state itself).
