@@ -18,6 +18,8 @@
 // - Linked-PR suppression (no Auto PR when PR already linked)
 // - PR lifecycle gates (PRTRACK-1)
 // - Never mistake permission requests, failed turns, or interrupted sessions for completion
+
+import type { ClineTaskSessionService } from "../cline-sdk/cline-task-session-service";
 import type {
 	RuntimeBoardCard,
 	RuntimeBoardData,
@@ -27,16 +29,15 @@ import type {
 } from "../core/api-contract";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { isLiveTaskSessionState } from "../core/task-display-state";
+import { type PrConsumerRegistry, toInstalledConsumerFlags } from "../pr-tracking/pr-consumer-registry";
 import { evaluatePrLifecycleGate } from "../pr-tracking/pr-lifecycle-gate";
-import { toInstalledConsumerFlags, type PrConsumerRegistry } from "../pr-tracking/pr-consumer-registry";
-import { acquireTaskGitActionPrompt, releaseTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
 import { mutateWorkspaceState } from "../state/workspace-state";
 import type { TerminalSessionManager } from "../terminal/session-manager";
-import type { ClineTaskSessionService } from "../cline-sdk/cline-task-session-service";
+import { isDeliveryReceiptComplete, readTaskDeliveryReceipt } from "../workspace/git-delivery";
 import { probeGitWorkspaceState } from "../workspace/git-sync";
 import { hasCommittedTaskChanges, resolveTaskChangeBaseline } from "../workspace/task-change-baseline";
+import { acquireTaskGitActionPrompt, releaseTaskGitActionPrompt } from "../workspace/task-git-action-prompt";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
-import { isDeliveryReceiptComplete, readTaskDeliveryReceipt } from "../workspace/git-delivery";
 
 const AUTOMATION_POLL_INTERVAL_MS = 5_000;
 
@@ -107,9 +108,7 @@ async function getTaskGitMetadata(
 				}).catch(() => null)
 			: null;
 		const hasCommittedChanges =
-			baseline && probe.headCommit
-				? await hasCommittedTaskChanges(pathInfo.path, baseline, probe.headCommit)
-				: null;
+			baseline && probe.headCommit ? await hasCommittedTaskChanges(pathInfo.path, baseline, probe.headCommit) : null;
 		return {
 			changedFiles: probe.changedFiles,
 			hasCommittedChanges,
@@ -137,10 +136,7 @@ function shouldSuppressAutoPr(card: RuntimeBoardCard, mode: RuntimeTaskAutoRevie
 	return mode === "pr" && hasLinkedPullRequests(card);
 }
 
-function getSessionSummary(
-	workspace: AutomationWorkspace,
-	taskId: string,
-): RuntimeTaskSessionSummary | null {
+function getSessionSummary(workspace: AutomationWorkspace, taskId: string): RuntimeTaskSessionSummary | null {
 	const terminalSummary = workspace.terminalManager?.getSummary(taskId) ?? null;
 	const clineSummaries = workspace.clineService?.listSummaries() ?? [];
 	const clineSummary = clineSummaries.find((s) => s.taskId === taskId) ?? null;
@@ -290,10 +286,7 @@ async function evaluateCardTransitions(workspace: AutomationWorkspace): Promise<
 				continue;
 			}
 			// Review → In Progress when session resumes (running or paused)
-			if (
-				(summary.state === "running" || summary.state === "paused") &&
-				currentColumnId === "review"
-			) {
+			if ((summary.state === "running" || summary.state === "paused") && currentColumnId === "review") {
 				const result = await mutateWorkspaceState(workspace.workspacePath, (state) => {
 					const moved = moveTaskToColumn(state.board, card.id, "in_progress");
 					return { board: moved.moved ? moved.board : state.board, value: null, save: moved.moved };
@@ -307,10 +300,7 @@ async function evaluateCardTransitions(workspace: AutomationWorkspace): Promise<
 	}
 }
 
-async function evaluateAutoCompletion(
-	workspace: AutomationWorkspace,
-	registry: PrConsumerRegistry,
-): Promise<void> {
+async function evaluateAutoCompletion(workspace: AutomationWorkspace, registry: PrConsumerRegistry): Promise<void> {
 	let changed = false;
 	for (const column of workspace.board.columns) {
 		if (column.id !== "review") continue;
@@ -368,7 +358,11 @@ export function createTaskLifecycleAutomationService(
 ): TaskLifecycleAutomationService {
 	const workspaces = new Map<string, AutomationWorkspace>();
 
-	const ensureWorkspace = (workspaceId: string, workspacePath: string | null, terminalManager: TerminalSessionManager) => {
+	const ensureWorkspace = (
+		workspaceId: string,
+		workspacePath: string | null,
+		terminalManager: TerminalSessionManager,
+	) => {
 		if (!workspacePath) return null;
 		let workspace = workspaces.get(workspaceId);
 		if (!workspace) {
@@ -400,11 +394,7 @@ export function createTaskLifecycleAutomationService(
 	return {
 		start: () => {
 			for (const managed of deps.listManagedWorkspaces()) {
-				const workspace = ensureWorkspace(
-					managed.workspaceId,
-					managed.workspacePath,
-					managed.terminalManager,
-				);
+				const workspace = ensureWorkspace(managed.workspaceId, managed.workspacePath, managed.terminalManager);
 				if (!workspace) continue;
 				startPolling(workspace);
 				void reconcileWorkspace(workspace, deps).catch(() => {});

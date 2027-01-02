@@ -111,8 +111,8 @@ import {
 } from "./request-auth-gate";
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { runStartupTaskWorkspaceMaintenance } from "./startup-maintenance";
-import { createTaskLifecycleAutomationService } from "./task-lifecycle-automation";
 import { handleTaskDiagnosticsDownload, TASK_DIAGNOSTICS_DOWNLOAD_PATHNAME } from "./task-diagnostics-download";
+import { createTaskLifecycleAutomationService } from "./task-lifecycle-automation";
 import { getTaskWriterActivity, isTaskWriterActive } from "./task-writer-activity";
 import type { WorkspaceRegistry, WorkspaceRegistryScope } from "./workspace-registry";
 
