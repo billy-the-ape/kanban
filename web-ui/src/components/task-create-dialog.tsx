@@ -23,11 +23,17 @@ import { useHotkeys } from "react-hotkeys-hook";
 import type { BranchSelectOption } from "@/components/branch-select-dropdown";
 import { BranchSelectDropdown } from "@/components/branch-select-dropdown";
 import { TaskAgentModelPicker, useTaskAgentModelPicker } from "@/components/task-agent-model-picker";
+import { TaskAutoReviewSettingsControls } from "@/components/task-auto-review-settings-controls";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
-import type { RuntimeAgentId, RuntimeClineReasoningEffort, RuntimeTaskClineSettings } from "@/runtime/types";
+import type {
+	RuntimeAgentId,
+	RuntimeClineReasoningEffort,
+	RuntimeReviewHarnessCatalogEntry,
+	RuntimeTaskClineSettings,
+} from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import type { TaskAutoReviewMode, TaskImage } from "@/types";
 import { isMacPlatform, pasteShortcutLabel } from "@/utils/platform";
@@ -117,11 +123,16 @@ export function TaskCreateDialog({
 	prAutoAddressComments,
 	prAutoFinishOnMerge,
 	prAutoMergeWhenApproved,
+	prAutoReviewEnabled,
+	prAutoReviewHarnessOverride,
+	prAutoReviewMaxIterationsOverride,
+	prAutoReviewCanApproveOverride,
 	startInPlanModeDisabled = false,
 	/** AA-UNSUPPORTED: why plan mode is unavailable for the effective agent. */
 	planModeNotice = null,
 	/** Shown when the effective agent cannot receive image attachments. */
 	attachmentsNotice = null,
+	reviewHarnesses = [],
 	workspaceId,
 	branchRef,
 	branchOptions,
@@ -163,11 +174,20 @@ export function TaskCreateDialog({
 	prAutoFinishOnMerge?: { checked: boolean; onChange: (value: boolean) => void };
 	/** AM: auto-merge when CI passes (server-owned; the opt-in is default on). */
 	prAutoMergeWhenApproved?: { checked: boolean; onChange: (value: boolean) => void };
+	/** AUTOREV-07: enable auto review (default on). */
+	prAutoReviewEnabled?: { checked: boolean; onChange: (value: boolean) => void };
+	/** AUTOREV-07: harness override (null = inherit global). */
+	prAutoReviewHarnessOverride?: { value: string | null; onChange: (value: string | null) => void };
+	/** AUTOREV-07: iteration override (null = inherit global, 1–64). */
+	prAutoReviewMaxIterationsOverride?: { value: number | null; onChange: (value: number | null) => void };
+	/** AUTOREV-07: approval tri-state (null = inherit global). */
+	prAutoReviewCanApproveOverride?: { value: boolean | null; onChange: (value: boolean | null) => void };
 	startInPlanModeDisabled?: boolean;
 	/** Explanatory text rendered beside the disabled plan-mode option. */
 	planModeNotice?: string | null;
 	/** Explanatory text rendered beside the prompt attachments. */
 	attachmentsNotice?: string | null;
+	reviewHarnesses?: RuntimeReviewHarnessCatalogEntry[];
 	workspaceId: string | null;
 	branchRef: string;
 	branchOptions: BranchSelectOption[];
@@ -695,6 +715,23 @@ export function TaskCreateDialog({
 								</label>
 							) : null}
 						</div>
+					) : null}
+
+					{prAutoReviewEnabled &&
+					prAutoReviewHarnessOverride &&
+					prAutoReviewMaxIterationsOverride &&
+					prAutoReviewCanApproveOverride ? (
+						<TaskAutoReviewSettingsControls
+							enabled={prAutoReviewEnabled.checked}
+							onEnabledChange={prAutoReviewEnabled.onChange}
+							harnessOverride={prAutoReviewHarnessOverride.value}
+							onHarnessOverrideChange={prAutoReviewHarnessOverride.onChange}
+							maxIterationsOverride={prAutoReviewMaxIterationsOverride.value}
+							onMaxIterationsOverrideChange={prAutoReviewMaxIterationsOverride.onChange}
+							canApproveOverride={prAutoReviewCanApproveOverride.value}
+							onCanApproveOverrideChange={prAutoReviewCanApproveOverride.onChange}
+							harnesses={reviewHarnesses}
+						/>
 					) : null}
 
 					{onAgentIdChange && onClineSettingsChange ? (

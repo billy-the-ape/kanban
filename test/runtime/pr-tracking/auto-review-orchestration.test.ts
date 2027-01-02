@@ -336,6 +336,7 @@ describe("selectAutoReviewClaimant", () => {
 			canApprove,
 			promptTemplate: "t",
 			promptRevision: "p",
+			rolloutMode: "active" as const,
 		});
 		const claimant = selectAutoReviewClaimant([
 			{ workspaceId: "ws-1", taskId: "a", settings: settings(true, 8) },

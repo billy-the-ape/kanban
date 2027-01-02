@@ -22,6 +22,7 @@ import type {
 	GitHubPrTaskIdentity,
 	GitHubPrTrackingRecord,
 	RuntimeAgentId,
+	RuntimeAutoReviewEffectiveSettings,
 	RuntimeAutoReviewResetEpisodeRequest,
 	RuntimeAutoReviewResetEpisodeResponse,
 	RuntimeBoardCard,
@@ -59,7 +60,11 @@ import type {
 } from "../core/api-contract";
 import { setTaskSelectedAutomationPr, updateTaskPrSettings } from "../core/task-board-mutations";
 import { type AutoMergePolicyStore, normalizeAutoMergeRepository } from "../pr-tracking/auto-merge-policy-store";
-import type { AutoReviewOrchestrator } from "../pr-tracking/auto-review-orchestration";
+import {
+	type AutoReviewGlobalSettings,
+	type AutoReviewOrchestrator,
+	resolveAutoReviewTaskSettings,
+} from "../pr-tracking/auto-review-orchestration";
 import { type ConflictRepairService, findLinkForPrKey } from "../pr-tracking/conflict-repair-dispatch";
 import type { ConflictStateService } from "../pr-tracking/conflict-state-service";
 import type { PrInstalledConsumers } from "../pr-tracking/pr-consumer-registry";
@@ -87,6 +92,8 @@ export interface CreatePrTrackingApiDependencies {
 	getPrTrackingStore: () => PrRecordStoreBase;
 	/** AUTOREV-03: server-owned auto-review orchestration (episode reset). */
 	getAutoReviewOrchestrator?: () => AutoReviewOrchestrator | null;
+	/** AUTOREV-07: load global auto-review settings for effective-settings resolution. */
+	loadGlobalAutoReviewSettings?: () => Promise<AutoReviewGlobalSettings> | AutoReviewGlobalSettings;
 	/**
 	 * AM-1: the durable per-repository auto-merge policy store. Used to
 	 * resolve the CURRENT policy for a task's selected Automation PR before
@@ -454,6 +461,12 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 				autoAddressComments: false,
 				autoFinishOnMerge: false,
 				autoMergeWhenApproved: false,
+				autoPrReviewEnabled: true,
+				autoReviewHarnessOverride: null,
+				autoReviewMaxIterationsOverride: null,
+				autoReviewCanApproveOverride: null,
+				autoReviewEffective: null,
+				autoReviewState: null,
 				armedAutoMergePolicyRevision: null,
 				selectedAutomationPrKey: null,
 				explicitAutomationPrKey: null,
@@ -584,6 +597,33 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 		if (binding?.terminalStop?.reason === "merged_unresolved") {
 			blockers.push({ kind: "needs_human", message: "Merge reconciliation needs a human decision." });
 		}
+		// AUTOREV-07: resolve effective auto-review settings for this task.
+		let autoReviewEffective: RuntimeAutoReviewEffectiveSettings | null = null;
+		if (deps.loadGlobalAutoReviewSettings) {
+			try {
+				const global = await deps.loadGlobalAutoReviewSettings();
+				autoReviewEffective = resolveAutoReviewTaskSettings(card, global, effectiveAgentId);
+			} catch {
+				autoReviewEffective = null;
+			}
+		}
+		// AUTOREV-07: a PR record is shared by same-PR cards. Send only this
+		// task's receipts, and only expose the shared episode when this task
+		// has a receipt that can use it; never let another card drive this
+		// panel's status or reset action.
+		const autoReviewState = record?.autoReview
+			? {
+					...record.autoReview,
+					episode: record.autoReview.runs.some(
+						(run) => run.workspaceId === scope.workspaceId && run.taskId === input.taskId,
+					)
+						? record.autoReview.episode
+						: null,
+					runs: record.autoReview.runs.filter(
+						(run) => run.workspaceId === scope.workspaceId && run.taskId === input.taskId,
+					),
+				}
+			: null;
 		const snapshot = coordinator ? coordinator.getTaskAuthorizedSnapshot(scope.workspaceId, input.taskId) : null;
 		// PCR-1: the conflict block for the resolved Automation PR. Read from
 		// the durable record (never auto-merge's opt-in-gated status); the
@@ -624,6 +664,12 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 			autoAddressComments: card.autoAddressComments === true,
 			autoFinishOnMerge: card.autoFinishOnMerge === true,
 			autoMergeWhenApproved: card.autoMergeWhenApproved !== false,
+			autoPrReviewEnabled: card.autoPrReviewEnabled !== false,
+			autoReviewHarnessOverride: card.autoReviewHarnessOverride ?? null,
+			autoReviewMaxIterationsOverride: card.autoReviewMaxIterationsOverride ?? null,
+			autoReviewCanApproveOverride: card.autoReviewCanApproveOverride ?? null,
+			autoReviewEffective,
+			autoReviewState,
 			armedAutoMergePolicyRevision: card.armedAutoMergePolicyRevision ?? null,
 			selectedAutomationPrKey: resolved.key,
 			explicitAutomationPrKey:

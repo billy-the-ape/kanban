@@ -4727,6 +4727,18 @@ export const runtimeTaskTrackingStateResponseSchema = z.object({
 	autoFinishOnMerge: z.boolean(),
 	/** The task's auto-merge preference (absent defaults to on). */
 	autoMergeWhenApproved: z.boolean(),
+	/** AUTOREV-07: effective auto-review enabled (default true when absent). */
+	autoPrReviewEnabled: z.boolean(),
+	/** AUTOREV-07: task harness override (null = inherit global). */
+	autoReviewHarnessOverride: z.string().nullable(),
+	/** AUTOREV-07: task iteration override (null = inherit global). */
+	autoReviewMaxIterationsOverride: runtimeAutoReviewMaxIterationsSchema.nullable(),
+	/** AUTOREV-07: task approve override (null = inherit global). */
+	autoReviewCanApproveOverride: z.boolean().nullable(),
+	/** AUTOREV-07: effective auto-review settings resolved server-side. */
+	autoReviewEffective: runtimeAutoReviewEffectiveSettingsSchema.nullable().optional(),
+	/** AUTOREV-07: durable auto-review run receipts + episode budget from the PR record. */
+	autoReviewState: autoReviewStateSchema.nullable().optional(),
 	/** AM-1: the repository policy revision the opt-in is armed against (null = not armed). */
 	armedAutoMergePolicyRevision: z.number().nullable(),
 	selectedAutomationPrKey: z.string().nullable(),
