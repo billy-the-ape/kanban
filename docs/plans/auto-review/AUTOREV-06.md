@@ -1,6 +1,12 @@
 # AUTOREV-06: Approval, CI, auto-merge, and merge-completion handoff
 
-**Status:** planning. **One implementation PR into `main`.** Depends on: AUTOREV-05 and the existing implemented AM-3/AM-4 auto-merge path. Read [README.md](./README.md), [auto-merge README](../auto-merge/README.md), the referenced AUTOREV documents, and `AGENTS.md`.
+**Status:** implemented. **One implementation PR into `main`.** Depends on: AUTOREV-05 and the existing implemented AM-3/AM-4 auto-merge path. Read [README.md](./README.md), [auto-merge README](../auto-merge/README.md), the referenced AUTOREV documents, and `AGENTS.md`.
+
+## Implementation notes
+
+The auto-review merge gate is implemented as a pure fail-closed prerequisite inside the existing AM-3 eligibility evaluator (`evaluateAutoMergeEligibility`, Phase H). It reads the durable auto-review run receipts from the PR record and the server rollout mode, and adds blocker codes `auto_review_pending`, `auto_review_not_approved`, and `auto_review_unresolved` when the gate applies. The gate is a no-op when rollout is `off`/`dry-run`, the per-card `autoPrReviewEnabled` setting is disabled, or no durable run exists for the current head/base/policy identity. The AM-4 executor re-validation path passes the same gate inputs, so a merge cannot proceed under a stale gate state. No second merge executor, merge policy, or task-completion rule was created; `autoFinishOnMerge` and `pr-merge-completion.ts` remain the sole Done/successor pathway.
+
+Tests: 44 unit tests in `test/runtime/pr-tracking/auto-merge-eligibility.test.ts` (including 17 new gate cases) and 5 fake-GitHub integration tests in `test/integration/auto-review-merge-gate.integration.test.ts`. All pass; root and web-ui typechecks are clean.
 
 ## Deliverable
 
