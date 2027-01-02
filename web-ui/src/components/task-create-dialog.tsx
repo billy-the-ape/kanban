@@ -23,11 +23,17 @@ import { useHotkeys } from "react-hotkeys-hook";
 import type { BranchSelectOption } from "@/components/branch-select-dropdown";
 import { BranchSelectDropdown } from "@/components/branch-select-dropdown";
 import { TaskAgentModelPicker, useTaskAgentModelPicker } from "@/components/task-agent-model-picker";
+import { TaskAutoReviewSettingsControls } from "@/components/task-auto-review-settings-controls";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
-import type { RuntimeAgentId, RuntimeClineReasoningEffort, RuntimeTaskClineSettings } from "@/runtime/types";
+import type {
+	RuntimeAgentId,
+	RuntimeClineReasoningEffort,
+	RuntimeReviewHarnessCatalogEntry,
+	RuntimeTaskClineSettings,
+} from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import type { TaskAutoReviewMode, TaskImage } from "@/types";
 import { isMacPlatform, pasteShortcutLabel } from "@/utils/platform";
@@ -126,6 +132,7 @@ export function TaskCreateDialog({
 	planModeNotice = null,
 	/** Shown when the effective agent cannot receive image attachments. */
 	attachmentsNotice = null,
+	reviewHarnesses = [],
 	workspaceId,
 	branchRef,
 	branchOptions,
@@ -180,6 +187,7 @@ export function TaskCreateDialog({
 	planModeNotice?: string | null;
 	/** Explanatory text rendered beside the prompt attachments. */
 	attachmentsNotice?: string | null;
+	reviewHarnesses?: RuntimeReviewHarnessCatalogEntry[];
 	workspaceId: string | null;
 	branchRef: string;
 	branchOptions: BranchSelectOption[];
@@ -211,7 +219,6 @@ export function TaskCreateDialog({
 	const prAutoAddressCommentsId = useId();
 	const prAutoFinishOnMergeId = useId();
 	const prAutoMergeWhenApprovedId = useId();
-	const prAutoReviewEnabledId = useId();
 	const createMoreId = useId();
 	const [primaryStartAction, setPrimaryStartAction] = useRawLocalStorageValue<TaskCreateStartAction>(
 		LocalStorageKey.TaskCreatePrimaryStartAction,
@@ -648,7 +655,7 @@ export function TaskCreateDialog({
 						</NativeSelect>
 					</div>
 
-					{prAutoAddressComments || prAutoFinishOnMerge || prAutoMergeWhenApproved || prAutoReviewEnabled ? (
+					{prAutoAddressComments || prAutoFinishOnMerge || prAutoMergeWhenApproved ? (
 						<div className="flex items-center gap-4 flex-wrap">
 							{prAutoAddressComments ? (
 								<label
@@ -707,26 +714,24 @@ export function TaskCreateDialog({
 									Auto-merge when CI passes
 								</label>
 							) : null}
-							{prAutoReviewEnabled ? (
-								<label
-									htmlFor={prAutoReviewEnabledId}
-									className="flex items-center gap-2 text-[12px] select-none text-text-primary cursor-pointer"
-								>
-									<RadixCheckbox.Root
-										id={prAutoReviewEnabledId}
-										aria-label="Enable auto review"
-										checked={prAutoReviewEnabled.checked}
-										onCheckedChange={(checked) => prAutoReviewEnabled.onChange(checked === true)}
-										className="flex h-3.5 w-3.5 items-center justify-center rounded-sm border border-border-bright bg-surface-3 data-[state=checked]:bg-accent data-[state=checked]:border-accent data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
-									>
-										<RadixCheckbox.Indicator>
-											<Check size={10} className="text-white" />
-										</RadixCheckbox.Indicator>
-									</RadixCheckbox.Root>
-									Enable auto review
-								</label>
-							) : null}
 						</div>
+					) : null}
+
+					{prAutoReviewEnabled &&
+					prAutoReviewHarnessOverride &&
+					prAutoReviewMaxIterationsOverride &&
+					prAutoReviewCanApproveOverride ? (
+						<TaskAutoReviewSettingsControls
+							enabled={prAutoReviewEnabled.checked}
+							onEnabledChange={prAutoReviewEnabled.onChange}
+							harnessOverride={prAutoReviewHarnessOverride.value}
+							onHarnessOverrideChange={prAutoReviewHarnessOverride.onChange}
+							maxIterationsOverride={prAutoReviewMaxIterationsOverride.value}
+							onMaxIterationsOverrideChange={prAutoReviewMaxIterationsOverride.onChange}
+							canApproveOverride={prAutoReviewCanApproveOverride.value}
+							onCanApproveOverrideChange={prAutoReviewCanApproveOverride.onChange}
+							harnesses={reviewHarnesses}
+						/>
 					) : null}
 
 					{onAgentIdChange && onClineSettingsChange ? (

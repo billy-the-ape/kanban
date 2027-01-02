@@ -47,6 +47,10 @@ interface UseTaskEditorInput {
 			autoAddressComments?: boolean;
 			autoFinishOnMerge?: boolean;
 			autoMergeWhenApproved?: boolean;
+			autoPrReviewEnabled?: boolean;
+			autoReviewHarnessOverride?: string | null;
+			autoReviewMaxIterationsOverride?: number | null;
+			autoReviewCanApproveOverride?: boolean | null;
 			expectedSettingsRevision: number;
 		},
 	) => Promise<{ ok: boolean; reason?: string | null }>;
@@ -87,6 +91,15 @@ export interface UseTaskEditorResult {
 	/** AM: auto-merge when CI passes for new tasks (server-owned; default on). */
 	newTaskPrAutoMergeWhenApproved: boolean;
 	setNewTaskPrAutoMergeWhenApproved: Dispatch<SetStateAction<boolean>>;
+	/** AUTOREV-07: auto-review controls for new tasks (server-owned on save). */
+	newTaskPrAutoReviewEnabled: boolean;
+	setNewTaskPrAutoReviewEnabled: Dispatch<SetStateAction<boolean>>;
+	newTaskPrAutoReviewHarnessOverride: string | null;
+	setNewTaskPrAutoReviewHarnessOverride: Dispatch<SetStateAction<string | null>>;
+	newTaskPrAutoReviewMaxIterationsOverride: number | null;
+	setNewTaskPrAutoReviewMaxIterationsOverride: Dispatch<SetStateAction<number | null>>;
+	newTaskPrAutoReviewCanApproveOverride: boolean | null;
+	setNewTaskPrAutoReviewCanApproveOverride: Dispatch<SetStateAction<boolean | null>>;
 	isNewTaskStartInPlanModeDisabled: boolean;
 	/** AA-UNSUPPORTED: why the option is unavailable, shown beside it. */
 	newTaskPlanModeNotice: string | null;
@@ -120,6 +133,15 @@ export interface UseTaskEditorResult {
 	/** AM: auto-merge when CI passes for the edited task (server-owned; default on). */
 	editTaskPrAutoMergeWhenApproved: boolean;
 	setEditTaskPrAutoMergeWhenApproved: Dispatch<SetStateAction<boolean>>;
+	/** AUTOREV-07: auto-review controls for the edited task (server-owned on save). */
+	editTaskPrAutoReviewEnabled: boolean;
+	setEditTaskPrAutoReviewEnabled: Dispatch<SetStateAction<boolean>>;
+	editTaskPrAutoReviewHarnessOverride: string | null;
+	setEditTaskPrAutoReviewHarnessOverride: Dispatch<SetStateAction<string | null>>;
+	editTaskPrAutoReviewMaxIterationsOverride: number | null;
+	setEditTaskPrAutoReviewMaxIterationsOverride: Dispatch<SetStateAction<number | null>>;
+	editTaskPrAutoReviewCanApproveOverride: boolean | null;
+	setEditTaskPrAutoReviewCanApproveOverride: Dispatch<SetStateAction<boolean | null>>;
 	isEditTaskStartInPlanModeDisabled: boolean;
 	/** AA-UNSUPPORTED: includes a "saved setting cleared" lead-in when the card still asked for plan mode. */
 	editTaskPlanModeNotice: string | null;
@@ -181,6 +203,14 @@ export function useTaskEditor({
 	// AM: the server default for auto-merge is on (absent reads true), so the
 	// create form starts checked; only an unchecked create persists the opt-out.
 	const [newTaskPrAutoMergeWhenApproved, setNewTaskPrAutoMergeWhenApproved] = useState(true);
+	const [newTaskPrAutoReviewEnabled, setNewTaskPrAutoReviewEnabled] = useState(true);
+	const [newTaskPrAutoReviewHarnessOverride, setNewTaskPrAutoReviewHarnessOverride] = useState<string | null>(null);
+	const [newTaskPrAutoReviewMaxIterationsOverride, setNewTaskPrAutoReviewMaxIterationsOverride] = useState<
+		number | null
+	>(null);
+	const [newTaskPrAutoReviewCanApproveOverride, setNewTaskPrAutoReviewCanApproveOverride] = useState<boolean | null>(
+		null,
+	);
 	const [newTaskBranchRef, setNewTaskBranchRef] = useState("");
 	const [lastCreatedTaskBranchByProjectId, setLastCreatedTaskBranchByProjectId] = useState<Record<string, string>>({});
 	const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
@@ -194,6 +224,14 @@ export function useTaskEditor({
 	// AM: seeded from the card on open (absent reads true — the opt-in is
 	// default on), like the other PR automation checkboxes.
 	const [editTaskPrAutoMergeWhenApproved, setEditTaskPrAutoMergeWhenApproved] = useState(true);
+	const [editTaskPrAutoReviewEnabled, setEditTaskPrAutoReviewEnabled] = useState(true);
+	const [editTaskPrAutoReviewHarnessOverride, setEditTaskPrAutoReviewHarnessOverride] = useState<string | null>(null);
+	const [editTaskPrAutoReviewMaxIterationsOverride, setEditTaskPrAutoReviewMaxIterationsOverride] = useState<
+		number | null
+	>(null);
+	const [editTaskPrAutoReviewCanApproveOverride, setEditTaskPrAutoReviewCanApproveOverride] = useState<boolean | null>(
+		null,
+	);
 	const [editTaskBranchRef, setEditTaskBranchRef] = useState("");
 	const [newTaskUpdateBaseRefBeforeStart, setNewTaskUpdateBaseRefBeforeStart] = useState(
 		DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START,
@@ -220,6 +258,10 @@ export function useTaskEditor({
 		autoAddressComments: boolean;
 		autoFinishOnMerge: boolean;
 		autoMergeWhenApproved: boolean;
+		autoPrReviewEnabled: boolean;
+		autoReviewHarnessOverride: string | null;
+		autoReviewMaxIterationsOverride: number | null;
+		autoReviewCanApproveOverride: boolean | null;
 		settingsRevision: number;
 	} | null>(null);
 
@@ -347,6 +389,10 @@ export function useTaskEditor({
 		setNewTaskAgentId(undefined);
 		setNewTaskClineSettings(undefined);
 		setNewTaskUpdateBaseRefBeforeStart(DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START);
+		setNewTaskPrAutoReviewEnabled(true);
+		setNewTaskPrAutoReviewHarnessOverride(null);
+		setNewTaskPrAutoReviewMaxIterationsOverride(null);
+		setNewTaskPrAutoReviewCanApproveOverride(null);
 		setIsInlineTaskCreateOpen(true);
 	}, []);
 
@@ -359,6 +405,10 @@ export function useTaskEditor({
 		setNewTaskAgentId(undefined);
 		setNewTaskClineSettings(undefined);
 		setNewTaskUpdateBaseRefBeforeStart(DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START);
+		setNewTaskPrAutoReviewEnabled(true);
+		setNewTaskPrAutoReviewHarnessOverride(null);
+		setNewTaskPrAutoReviewMaxIterationsOverride(null);
+		setNewTaskPrAutoReviewCanApproveOverride(null);
 	}, [resolvedDefaultTaskBranchRef]);
 
 	const handleOpenEditTask = useCallback(
@@ -384,6 +434,10 @@ export function useTaskEditor({
 			// AM: the opt-in is default on, so a missing value normalizes to
 			// checked (only an explicit false reads unchecked).
 			setEditTaskPrAutoMergeWhenApproved(task.autoMergeWhenApproved !== false);
+			setEditTaskPrAutoReviewEnabled(task.autoPrReviewEnabled !== false);
+			setEditTaskPrAutoReviewHarnessOverride(task.autoReviewHarnessOverride ?? null);
+			setEditTaskPrAutoReviewMaxIterationsOverride(task.autoReviewMaxIterationsOverride ?? null);
+			setEditTaskPrAutoReviewCanApproveOverride(task.autoReviewCanApproveOverride ?? null);
 			// Snapshot the opening values + revision: the save diff and the
 			// expectedSettingsRevision are computed against THIS, not the live
 			// board card, so concurrent edits conflict instead of clobbering.
@@ -391,6 +445,10 @@ export function useTaskEditor({
 				autoAddressComments: task.autoAddressComments === true,
 				autoFinishOnMerge: task.autoFinishOnMerge === true,
 				autoMergeWhenApproved: task.autoMergeWhenApproved !== false,
+				autoPrReviewEnabled: task.autoPrReviewEnabled !== false,
+				autoReviewHarnessOverride: task.autoReviewHarnessOverride ?? null,
+				autoReviewMaxIterationsOverride: task.autoReviewMaxIterationsOverride ?? null,
+				autoReviewCanApproveOverride: task.autoReviewCanApproveOverride ?? null,
 				settingsRevision: task.settingsRevision ?? 0,
 			};
 			const fallbackBranch = task.baseRef || resolvedDefaultTaskBranchRef;
@@ -426,6 +484,10 @@ export function useTaskEditor({
 		setEditTaskPrAutoAddressComments(false);
 		setEditTaskPrAutoFinishOnMerge(false);
 		setEditTaskPrAutoMergeWhenApproved(true);
+		setEditTaskPrAutoReviewEnabled(true);
+		setEditTaskPrAutoReviewHarnessOverride(null);
+		setEditTaskPrAutoReviewMaxIterationsOverride(null);
+		setEditTaskPrAutoReviewCanApproveOverride(null);
 		setEditTaskImages([]);
 		setEditTaskBranchRef("");
 		setEditTaskUpdateBaseRefBeforeStart(DEFAULT_NEW_TASK_UPDATE_BASE_REF_BEFORE_START);
@@ -459,7 +521,11 @@ export function useTaskEditor({
 			openedPrSettings !== null &&
 			(editTaskPrAutoAddressComments !== openedPrSettings.autoAddressComments ||
 				editTaskPrAutoFinishOnMerge !== openedPrSettings.autoFinishOnMerge ||
-				editTaskPrAutoMergeWhenApproved !== openedPrSettings.autoMergeWhenApproved);
+				editTaskPrAutoMergeWhenApproved !== openedPrSettings.autoMergeWhenApproved ||
+				editTaskPrAutoReviewEnabled !== openedPrSettings.autoPrReviewEnabled ||
+				editTaskPrAutoReviewHarnessOverride !== openedPrSettings.autoReviewHarnessOverride ||
+				editTaskPrAutoReviewMaxIterationsOverride !== openedPrSettings.autoReviewMaxIterationsOverride ||
+				editTaskPrAutoReviewCanApproveOverride !== openedPrSettings.autoReviewCanApproveOverride);
 
 		setBoard((currentBoard) => {
 			const boardCard = currentBoard.columns.flatMap((c) => c.cards).find((c) => c.id === savedTaskId);
@@ -496,6 +562,18 @@ export function useTaskEditor({
 				...(editTaskPrAutoMergeWhenApproved !== openedPrSettings.autoMergeWhenApproved
 					? { autoMergeWhenApproved: editTaskPrAutoMergeWhenApproved }
 					: {}),
+				...(editTaskPrAutoReviewEnabled !== openedPrSettings.autoPrReviewEnabled
+					? { autoPrReviewEnabled: editTaskPrAutoReviewEnabled }
+					: {}),
+				...(editTaskPrAutoReviewHarnessOverride !== openedPrSettings.autoReviewHarnessOverride
+					? { autoReviewHarnessOverride: editTaskPrAutoReviewHarnessOverride }
+					: {}),
+				...(editTaskPrAutoReviewMaxIterationsOverride !== openedPrSettings.autoReviewMaxIterationsOverride
+					? { autoReviewMaxIterationsOverride: editTaskPrAutoReviewMaxIterationsOverride }
+					: {}),
+				...(editTaskPrAutoReviewCanApproveOverride !== openedPrSettings.autoReviewCanApproveOverride
+					? { autoReviewCanApproveOverride: editTaskPrAutoReviewCanApproveOverride }
+					: {}),
 				expectedSettingsRevision: openedPrSettings.settingsRevision,
 			}).then((result) => {
 				if (!result.ok && result.reason === "conflict") {
@@ -527,6 +605,10 @@ export function useTaskEditor({
 		editTaskPrAutoAddressComments,
 		editTaskPrAutoFinishOnMerge,
 		editTaskPrAutoMergeWhenApproved,
+		editTaskPrAutoReviewEnabled,
+		editTaskPrAutoReviewHarnessOverride,
+		editTaskPrAutoReviewMaxIterationsOverride,
+		editTaskPrAutoReviewCanApproveOverride,
 		editTaskBranchRef,
 		editTaskClineSettings,
 		editTaskInitialBaselineFixed,
@@ -557,6 +639,57 @@ export function useTaskEditor({
 			});
 		},
 		[setBoard],
+	);
+
+	const persistNewTaskAutoReviewSettings = useCallback(
+		(taskId: string, expectedSettingsRevision: number): void => {
+			if (!setTaskPrSettingsForTask) {
+				return;
+			}
+			const hasExplicitSettings =
+				!newTaskPrAutoReviewEnabled ||
+				newTaskPrAutoReviewHarnessOverride !== null ||
+				newTaskPrAutoReviewMaxIterationsOverride !== null ||
+				newTaskPrAutoReviewCanApproveOverride !== null;
+			if (!hasExplicitSettings) {
+				return;
+			}
+			void setTaskPrSettingsForTask(taskId, {
+				autoPrReviewEnabled: newTaskPrAutoReviewEnabled,
+				...(newTaskPrAutoReviewHarnessOverride !== null
+					? { autoReviewHarnessOverride: newTaskPrAutoReviewHarnessOverride }
+					: {}),
+				...(newTaskPrAutoReviewMaxIterationsOverride !== null
+					? { autoReviewMaxIterationsOverride: newTaskPrAutoReviewMaxIterationsOverride }
+					: {}),
+				...(newTaskPrAutoReviewCanApproveOverride !== null
+					? { autoReviewCanApproveOverride: newTaskPrAutoReviewCanApproveOverride }
+					: {}),
+				expectedSettingsRevision,
+			})
+				.then((result) => {
+					if (!result.ok && result.reason === "conflict") {
+						showAppToast({
+							intent: "warning",
+							message:
+								"The new task's PR settings changed before they could be saved; open the task to review them.",
+						});
+					}
+				})
+				.catch(() => {
+					showAppToast({
+						intent: "danger",
+						message: "Could not save the new task's auto-review settings; open the task to retry.",
+					});
+				});
+		},
+		[
+			newTaskPrAutoReviewCanApproveOverride,
+			newTaskPrAutoReviewEnabled,
+			newTaskPrAutoReviewHarnessOverride,
+			newTaskPrAutoReviewMaxIterationsOverride,
+			setTaskPrSettingsForTask,
+		],
 	);
 
 	const handleCreateTask = useCallback(
@@ -590,6 +723,7 @@ export function useTaskEditor({
 				autoMergeWhenApproved: newTaskPrAutoMergeWhenApproved,
 			});
 			setBoard(created.board);
+			persistNewTaskAutoReviewSettings(created.task.id, created.task.settingsRevision ?? 0);
 			trackTaskCreated({
 				selected_agent_id: toTelemetrySelectedAgentId(newTaskAgentId ?? selectedAgentId),
 				start_in_plan_mode: newTaskStartInPlanModeRequested,
@@ -622,6 +756,11 @@ export function useTaskEditor({
 			newTaskPrAutoAddressComments,
 			newTaskPrAutoFinishOnMerge,
 			newTaskPrAutoMergeWhenApproved,
+			newTaskPrAutoReviewEnabled,
+			newTaskPrAutoReviewHarnessOverride,
+			newTaskPrAutoReviewMaxIterationsOverride,
+			newTaskPrAutoReviewCanApproveOverride,
+			persistNewTaskAutoReviewSettings,
 			newTaskBranchRef,
 			newTaskClineSettings,
 			newTaskImages,
@@ -667,6 +806,7 @@ export function useTaskEditor({
 					autoMergeWhenApproved: newTaskPrAutoMergeWhenApproved,
 				});
 				updatedBoard = created.board;
+				persistNewTaskAutoReviewSettings(created.task.id, created.task.settingsRevision ?? 0);
 				createdTaskIds.push(created.task.id);
 			}
 			setBoard(updatedBoard);
@@ -704,6 +844,11 @@ export function useTaskEditor({
 			newTaskPrAutoAddressComments,
 			newTaskPrAutoFinishOnMerge,
 			newTaskPrAutoMergeWhenApproved,
+			newTaskPrAutoReviewEnabled,
+			newTaskPrAutoReviewHarnessOverride,
+			newTaskPrAutoReviewMaxIterationsOverride,
+			newTaskPrAutoReviewCanApproveOverride,
+			persistNewTaskAutoReviewSettings,
 			newTaskBranchRef,
 			newTaskClineSettings,
 			newTaskImages,
@@ -738,6 +883,14 @@ export function useTaskEditor({
 		setNewTaskImages([]);
 		setNewTaskAgentId(undefined);
 		setNewTaskClineSettings(undefined);
+		setNewTaskPrAutoReviewEnabled(true);
+		setNewTaskPrAutoReviewHarnessOverride(null);
+		setNewTaskPrAutoReviewMaxIterationsOverride(null);
+		setNewTaskPrAutoReviewCanApproveOverride(null);
+		setEditTaskPrAutoReviewEnabled(true);
+		setEditTaskPrAutoReviewHarnessOverride(null);
+		setEditTaskPrAutoReviewMaxIterationsOverride(null);
+		setEditTaskPrAutoReviewCanApproveOverride(null);
 	}, []);
 
 	return {
@@ -760,6 +913,14 @@ export function useTaskEditor({
 		setNewTaskPrAutoFinishOnMerge,
 		newTaskPrAutoMergeWhenApproved,
 		setNewTaskPrAutoMergeWhenApproved,
+		newTaskPrAutoReviewEnabled,
+		setNewTaskPrAutoReviewEnabled,
+		newTaskPrAutoReviewHarnessOverride,
+		setNewTaskPrAutoReviewHarnessOverride,
+		newTaskPrAutoReviewMaxIterationsOverride,
+		setNewTaskPrAutoReviewMaxIterationsOverride,
+		newTaskPrAutoReviewCanApproveOverride,
+		setNewTaskPrAutoReviewCanApproveOverride,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskPlanModeNotice,
 		newTaskAttachmentsNotice,
@@ -788,6 +949,14 @@ export function useTaskEditor({
 		setEditTaskPrAutoFinishOnMerge,
 		editTaskPrAutoMergeWhenApproved,
 		setEditTaskPrAutoMergeWhenApproved,
+		editTaskPrAutoReviewEnabled,
+		setEditTaskPrAutoReviewEnabled,
+		editTaskPrAutoReviewHarnessOverride,
+		setEditTaskPrAutoReviewHarnessOverride,
+		editTaskPrAutoReviewMaxIterationsOverride,
+		setEditTaskPrAutoReviewMaxIterationsOverride,
+		editTaskPrAutoReviewCanApproveOverride,
+		setEditTaskPrAutoReviewCanApproveOverride,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskPlanModeNotice,
 		editTaskAttachmentsNotice,

@@ -607,7 +607,23 @@ export function createPrTrackingApi(deps: CreatePrTrackingApiDependencies) {
 				autoReviewEffective = null;
 			}
 		}
-		const autoReviewState = record?.autoReview ?? null;
+		// AUTOREV-07: a PR record is shared by same-PR cards. Send only this
+		// task's receipts, and only expose the shared episode when this task
+		// has a receipt that can use it; never let another card drive this
+		// panel's status or reset action.
+		const autoReviewState = record?.autoReview
+			? {
+					...record.autoReview,
+					episode: record.autoReview.runs.some(
+						(run) => run.workspaceId === scope.workspaceId && run.taskId === input.taskId,
+					)
+						? record.autoReview.episode
+						: null,
+					runs: record.autoReview.runs.filter(
+						(run) => run.workspaceId === scope.workspaceId && run.taskId === input.taskId,
+					),
+				}
+			: null;
 		const snapshot = coordinator ? coordinator.getTaskAuthorizedSnapshot(scope.workspaceId, input.taskId) : null;
 		// PCR-1: the conflict block for the resolved Automation PR. Read from
 		// the durable record (never auto-merge's opt-in-gated status); the

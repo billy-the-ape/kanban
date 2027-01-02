@@ -14,14 +14,11 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import type { RuntimeConfigResponse, RuntimeTaskPullRequest, RuntimeTaskTrackingStateResponse } from "@/runtime/types";
 import { useTrpcQuery } from "@/runtime/use-trpc-query";
-import type {
-	RuntimeTaskPullRequest,
-	RuntimeTaskTrackingStateResponse,
-	RuntimeConfigResponse,
-} from "@/runtime/types";
 import type { BoardCard } from "@/types";
 import { toCanonicalPrKeyForLink } from "@/utils/pr-tracking";
+import { TaskAutoReviewSettingsControls } from "../task-auto-review-settings-controls";
 import { TaskPrCommentHandlingPanel } from "../task-pr-comment-handling-panel";
 import { TaskPrAutoMergeSettings } from "./task-pr-auto-merge-settings";
 
@@ -177,11 +174,13 @@ export function TaskPrTrackingSettings({
 						? "PR closed without merging."
 						: null;
 
-	// AUTOREV-07: auto-review status from the durable state.
+	// AUTOREV-07: only this task's receipts belong in this panel. The server
+	// also filters the payload; keep the browser guard for older responses.
 	const autoReviewState = tracking.autoReviewState;
 	const autoReviewEffective = tracking.autoReviewEffective;
-	const currentRun = autoReviewState?.runs?.[autoReviewState.runs.length - 1] ?? null;
-	const episode = autoReviewState?.episode ?? null;
+	const taskRuns = autoReviewState?.runs?.filter((run) => run.workspaceId === workspaceId && run.taskId === taskId);
+	const currentRun = taskRuns && taskRuns.length > 0 ? (taskRuns[taskRuns.length - 1] ?? null) : null;
+	const episode = currentRun ? (autoReviewState?.episode ?? null) : null;
 
 	// Harness options from the runtime config catalog.
 	const harnessOptions = runtimeConfig?.reviewHarnessCatalog?.harnesses ?? [];
@@ -229,114 +228,43 @@ export function TaskPrTrackingSettings({
 				/>
 				<TaskPrAutoMergeSettings workspaceId={workspaceId} taskId={taskId} tracking={tracking} refetch={refetch} />
 
-				{/* AUTOREV-07: Enable auto review toggle (default on). */}
-				<PrTrackingCheckbox
-					label="Enable auto review"
-					hint="Default on. Tasks without an eligible selected PR produce no review work."
-					checked={tracking.autoPrReviewEnabled}
-					disabled={false}
-					acting={acting}
-					onChange={(next) =>
+				<TaskAutoReviewSettingsControls
+					enabled={tracking.autoPrReviewEnabled}
+					onEnabledChange={(next) =>
 						void runMutation(() =>
 							client.workspace.prTracking.setTaskPrSettings.mutate({ taskId, autoPrReviewEnabled: next }),
 						)
 					}
+					harnessOverride={tracking.autoReviewHarnessOverride}
+					onHarnessOverrideChange={(next) =>
+						void runMutation(() =>
+							client.workspace.prTracking.setTaskPrSettings.mutate({
+								taskId,
+								autoReviewHarnessOverride: next,
+							}),
+						)
+					}
+					maxIterationsOverride={tracking.autoReviewMaxIterationsOverride}
+					onMaxIterationsOverrideChange={(next) =>
+						void runMutation(() =>
+							client.workspace.prTracking.setTaskPrSettings.mutate({
+								taskId,
+								autoReviewMaxIterationsOverride: next,
+							}),
+						)
+					}
+					canApproveOverride={tracking.autoReviewCanApproveOverride}
+					onCanApproveOverrideChange={(next) =>
+						void runMutation(() =>
+							client.workspace.prTracking.setTaskPrSettings.mutate({
+								taskId,
+								autoReviewCanApproveOverride: next,
+							}),
+						)
+					}
+					harnesses={harnessOptions}
+					disabled={acting}
 				/>
-
-				{/* AUTOREV-07: Harness choice (inherit + concrete harnesses). */}
-				<div className="flex items-center gap-2 text-xs text-text-secondary">
-					<span>Auto-review harness</span>
-					<select
-						value={tracking.autoReviewHarnessOverride ?? ""}
-						disabled={acting}
-						onChange={(event) => {
-							const value = event.target.value;
-							void runMutation(() =>
-								client.workspace.prTracking.setTaskPrSettings.mutate({
-									taskId,
-									autoReviewHarnessOverride: value === "" ? null : value,
-								}),
-							);
-						}}
-						aria-label="Auto-review harness"
-						className="max-w-[220px] rounded-md border border-bright bg-surface-2 px-2 py-1 text-xs text-text-primary"
-					>
-						<option value="">Inherit global default</option>
-						{harnessOptions.map((harness) => (
-							<option key={harness.id} value={harness.id} disabled={!harness.available}>
-								{harness.label}
-								{!harness.available ? ` (${harness.blocker ?? "unavailable"})` : ""}
-							</option>
-						))}
-					</select>
-				</div>
-
-				{/* AUTOREV-07: Iteration override (1–64, null = inherit). */}
-				<div className="flex items-center gap-2 text-xs text-text-secondary">
-					<span>Max iterations</span>
-					<input
-						type="number"
-						min={1}
-						max={64}
-						value={tracking.autoReviewMaxIterationsOverride ?? ""}
-						placeholder="Inherit"
-						disabled={acting}
-						onChange={(event) => {
-							const value = event.target.value;
-							if (value === "") {
-								void runMutation(() =>
-									client.workspace.prTracking.setTaskPrSettings.mutate({
-										taskId,
-										autoReviewMaxIterationsOverride: null,
-									}),
-								);
-							} else {
-								const num = parseInt(value, 10);
-								if (num >= 1 && num <= 64) {
-									void runMutation(() =>
-										client.workspace.prTracking.setTaskPrSettings.mutate({
-											taskId,
-											autoReviewMaxIterationsOverride: num,
-										}),
-									);
-								}
-							}
-						}}
-						aria-label="Max review iterations override"
-						className="w-20 rounded-md border border-bright bg-surface-2 px-2 py-1 text-xs text-text-primary"
-					/>
-				</div>
-
-				{/* AUTOREV-07: Approval tri-state (true/false/inherit). */}
-				<div className="flex items-center gap-2 text-xs text-text-secondary">
-					<span>Reviewer can approve PR</span>
-					<select
-						value={
-							tracking.autoReviewCanApproveOverride === null
-								? "inherit"
-								: tracking.autoReviewCanApproveOverride
-								? "true"
-								: "false"
-						}
-						disabled={acting}
-						onChange={(event) => {
-							const value = event.target.value;
-							void runMutation(() =>
-								client.workspace.prTracking.setTaskPrSettings.mutate({
-									taskId,
-									autoReviewCanApproveOverride:
-										value === "inherit" ? null : value === "true",
-								}),
-							);
-						}}
-						aria-label="Reviewer can approve PR"
-						className="max-w-[160px] rounded-md border border-bright bg-surface-2 px-2 py-1 text-xs text-text-primary"
-					>
-						<option value="inherit">Inherit global default</option>
-						<option value="true">Yes</option>
-						<option value="false">No</option>
-					</select>
-				</div>
 			</div>
 
 			{/* AUTOREV-07: Auto-review operator status display. */}
@@ -347,8 +275,7 @@ export function TaskPrTrackingSettings({
 						{autoReviewEffective ? (
 							<>
 								<div>
-									Effective harness:{" "}
-									{autoReviewEffective.harnessId ?? "none"}
+									Effective harness: {autoReviewEffective.harnessId ?? "none"}
 									{autoReviewEffective.harnessAvailable ? "" : " (unavailable)"}
 								</div>
 								{autoReviewEffective.harnessBlocker ? (
@@ -362,8 +289,7 @@ export function TaskPrTrackingSettings({
 						) : null}
 						{episode ? (
 							<div>
-								Episode: {episode.activated ? "active" : "inactive"} · Launches used:{" "}
-								{episode.launchesUsed}
+								Episode: {episode.activated ? "active" : "inactive"} · Launches used: {episode.launchesUsed}
 							</div>
 						) : null}
 						{currentRun ? (
@@ -379,9 +305,7 @@ export function TaskPrTrackingSettings({
 							type="button"
 							disabled={acting}
 							onClick={() =>
-								void runMutation(() =>
-									client.workspace.prTracking.resetAutoReviewEpisode.mutate({ taskId }),
-								)
+								void runMutation(() => client.workspace.prTracking.resetAutoReviewEpisode.mutate({ taskId }))
 							}
 							className="mt-1 inline-flex items-center gap-1 rounded-md border border-bright bg-surface-2 px-2 py-1 text-xs text-text-primary hover:bg-surface-3 disabled:opacity-50"
 						>
@@ -395,8 +319,7 @@ export function TaskPrTrackingSettings({
 			{mergeStatusLine ? <div className="mt-2 text-xs text-text-secondary">{mergeStatusLine}</div> : null}
 
 			{/* The server already resolves a sole linked PR. */}
-			{selectionCandidates.length === 1 &&
-			selectionCandidates[0]?.prKey === tracking.selectedAutomationPrKey ? (
+			{selectionCandidates.length === 1 && selectionCandidates[0]?.prKey === tracking.selectedAutomationPrKey ? (
 				<div className="mt-2 flex items-center gap-2 text-xs text-text-secondary">
 					<span>Automation PR</span>
 					<span>{selectionCandidates[0].label} (automatic)</span>

@@ -318,6 +318,14 @@ export default function App(): ReactElement {
 		setNewTaskPrAutoFinishOnMerge,
 		newTaskPrAutoMergeWhenApproved,
 		setNewTaskPrAutoMergeWhenApproved,
+		newTaskPrAutoReviewEnabled,
+		setNewTaskPrAutoReviewEnabled,
+		newTaskPrAutoReviewHarnessOverride,
+		setNewTaskPrAutoReviewHarnessOverride,
+		newTaskPrAutoReviewMaxIterationsOverride,
+		setNewTaskPrAutoReviewMaxIterationsOverride,
+		newTaskPrAutoReviewCanApproveOverride,
+		setNewTaskPrAutoReviewCanApproveOverride,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskPlanModeNotice,
 		newTaskAttachmentsNotice,
@@ -344,6 +352,14 @@ export default function App(): ReactElement {
 		setEditTaskPrAutoFinishOnMerge,
 		editTaskPrAutoMergeWhenApproved,
 		setEditTaskPrAutoMergeWhenApproved,
+		editTaskPrAutoReviewEnabled,
+		setEditTaskPrAutoReviewEnabled,
+		editTaskPrAutoReviewHarnessOverride,
+		setEditTaskPrAutoReviewHarnessOverride,
+		editTaskPrAutoReviewMaxIterationsOverride,
+		setEditTaskPrAutoReviewMaxIterationsOverride,
+		editTaskPrAutoReviewCanApproveOverride,
+		setEditTaskPrAutoReviewCanApproveOverride,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskPlanModeNotice,
 		editTaskAttachmentsNotice,
@@ -385,6 +401,10 @@ export default function App(): ReactElement {
 					autoAddressComments: settings.autoAddressComments,
 					autoFinishOnMerge: settings.autoFinishOnMerge,
 					autoMergeWhenApproved: settings.autoMergeWhenApproved,
+					autoPrReviewEnabled: settings.autoPrReviewEnabled,
+					autoReviewHarnessOverride: settings.autoReviewHarnessOverride,
+					autoReviewMaxIterationsOverride: settings.autoReviewMaxIterationsOverride,
+					autoReviewCanApproveOverride: settings.autoReviewCanApproveOverride,
 					expectedSettingsRevision: settings.expectedSettingsRevision,
 				})
 				.then((result) => ({ ok: result.ok, reason: result.reason })),
@@ -884,6 +904,23 @@ export default function App(): ReactElement {
 				checked: editTaskPrAutoMergeWhenApproved,
 				onChange: setEditTaskPrAutoMergeWhenApproved,
 			}}
+			prAutoReviewEnabled={{
+				checked: editTaskPrAutoReviewEnabled,
+				onChange: setEditTaskPrAutoReviewEnabled,
+			}}
+			prAutoReviewHarnessOverride={{
+				value: editTaskPrAutoReviewHarnessOverride,
+				onChange: setEditTaskPrAutoReviewHarnessOverride,
+			}}
+			prAutoReviewMaxIterationsOverride={{
+				value: editTaskPrAutoReviewMaxIterationsOverride,
+				onChange: setEditTaskPrAutoReviewMaxIterationsOverride,
+			}}
+			prAutoReviewCanApproveOverride={{
+				value: editTaskPrAutoReviewCanApproveOverride,
+				onChange: setEditTaskPrAutoReviewCanApproveOverride,
+			}}
+			reviewHarnesses={runtimeProjectConfig?.reviewHarnessCatalog?.harnesses ?? []}
 			workspaceId={currentProjectId}
 			branchRef={editTaskBranchRef}
 			branchOptions={createTaskBranchOptions}
@@ -1282,6 +1319,23 @@ export default function App(): ReactElement {
 						checked: newTaskPrAutoMergeWhenApproved,
 						onChange: setNewTaskPrAutoMergeWhenApproved,
 					}}
+					prAutoReviewEnabled={{
+						checked: newTaskPrAutoReviewEnabled,
+						onChange: setNewTaskPrAutoReviewEnabled,
+					}}
+					prAutoReviewHarnessOverride={{
+						value: newTaskPrAutoReviewHarnessOverride,
+						onChange: setNewTaskPrAutoReviewHarnessOverride,
+					}}
+					prAutoReviewMaxIterationsOverride={{
+						value: newTaskPrAutoReviewMaxIterationsOverride,
+						onChange: setNewTaskPrAutoReviewMaxIterationsOverride,
+					}}
+					prAutoReviewCanApproveOverride={{
+						value: newTaskPrAutoReviewCanApproveOverride,
+						onChange: setNewTaskPrAutoReviewCanApproveOverride,
+					}}
+					reviewHarnesses={runtimeProjectConfig?.reviewHarnessCatalog?.harnesses ?? []}
 					workspaceId={currentProjectId}
 					branchRef={newTaskBranchRef}
 					branchOptions={createTaskBranchOptions}

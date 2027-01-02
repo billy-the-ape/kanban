@@ -971,3 +971,67 @@ describe("pr-tracking api: auto-merge check candidates (AM-5)", () => {
 		expect(result).toMatchObject({ ok: false, candidates: [], error: "coordinator_unavailable" });
 	});
 });
+
+describe("pr-tracking api: auto-review task scoping", () => {
+	beforeEach(() => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockReset();
+		workspaceStateMocks.mutateWorkspaceState.mockReset();
+	});
+
+	function makeRun(taskId: string, fingerprint: string) {
+		return {
+			schemaVersion: 1 as const,
+			fingerprint,
+			canonicalPrKey: PR_KEY,
+			workspaceId: WORKSPACE_ID,
+			taskId,
+			headSha: "head-sha",
+			baseSha: "base-sha",
+			mergeBaseSha: null,
+			harnessId: "pi",
+			harnessRevision: "harness-revision",
+			promptRevision: "prompt-revision",
+			canApprove: false,
+			accessScopeId: "scope-1",
+			ciPolicy: { state: "inherit" as const, policyRevision: 1, monitoredChecks: ["build"] },
+			state: "queued" as const,
+			reason: null,
+			attempt: 0,
+			launchedAt: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+	}
+
+	it("returns only the requested task's receipts and hides another task's episode", async () => {
+		const board = makeBoard(makeCard());
+		const otherCard = makeCard({ id: OTHER_TASK.taskId });
+		const inProgress = board.columns.find((column) => column.id === "in_progress");
+		if (!inProgress) {
+			throw new Error("missing in-progress column");
+		}
+		inProgress.cards.push(otherCard);
+		mockWorkspaceState(board);
+		const harness = createHarness(board);
+		await seedRecord(harness.store);
+		await harness.store.updateRecord(PR_KEY, undefined, (record) => ({
+			...record,
+			autoReview: {
+				schemaVersion: 1 as const,
+				episode: { activated: true, activatedAt: 1, launchesUsed: 2, capNotifiedAt: null },
+				runs: [makeRun(OPERATOR_TASK_ID, "current"), makeRun(OTHER_TASK.taskId, "other")],
+			},
+		}));
+
+		const state = await harness.api.getTaskTrackingState(SCOPE, { taskId: OPERATOR_TASK_ID });
+		expect(state.autoReviewState?.runs.map((run) => run.taskId)).toEqual([OPERATOR_TASK_ID]);
+		expect(state.autoReviewState?.episode).not.toBeNull();
+
+		const noRunCard = makeCard({ id: "task-no-run" });
+		inProgress.cards.push(noRunCard);
+		mockWorkspaceState(board);
+		const noRunState = await harness.api.getTaskTrackingState(SCOPE, { taskId: "task-no-run" });
+		expect(noRunState.autoReviewState?.runs).toEqual([]);
+		expect(noRunState.autoReviewState?.episode).toBeNull();
+	});
+});
