@@ -5,7 +5,6 @@ import { getTerminalThemeColors, useTheme } from "@/hooks/use-theme";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { disposePersistentTerminal, ensurePersistentTerminal } from "@/terminal/persistent-terminal-manager";
 import { registerTerminalController } from "@/terminal/terminal-controller-registry";
-import { useDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 
 interface UsePersistentTerminalSessionInput {
 	taskId: string;
@@ -16,8 +15,6 @@ interface UsePersistentTerminalSessionInput {
 	autoFocus?: boolean;
 	isVisible?: boolean;
 	sessionStartedAt?: number | null;
-	sessionSummary?: RuntimeTaskSessionSummary | null;
-	baseRef?: string;
 	terminalBackgroundColor: string;
 	cursorColor: string;
 }
@@ -40,8 +37,6 @@ export function usePersistentTerminalSession({
 	autoFocus = false,
 	isVisible = true,
 	sessionStartedAt = null,
-	sessionSummary = null,
-	baseRef,
 	terminalBackgroundColor,
 	cursorColor,
 }: UsePersistentTerminalSessionInput): UsePersistentTerminalSessionResult {
@@ -161,18 +156,6 @@ export function usePersistentTerminalSession({
 		themeColors,
 		workspaceId,
 	]);
-
-	// After a server restart, a persisted Pi task can have no backing PTY. The
-	// shared hook owns the reattach rule and its attempt cap, because the Activity
-	// transcript asks for the same conversation on the reader's behalf.
-	useDetachedPiSessionRestore({
-		enabled,
-		workspaceId,
-		taskId,
-		baseRef,
-		sessionSummary,
-		onRestored: onSummary,
-	});
 
 	useEffect(() => {
 		return registerTerminalController(taskId, {

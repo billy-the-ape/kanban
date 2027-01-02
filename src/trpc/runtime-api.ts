@@ -53,6 +53,7 @@ import type {
 	RuntimeTaskPrTrackingStateResponse,
 	RuntimeTaskQualitySummaryResponse,
 	RuntimeTaskReviewInfoResponse,
+	RuntimeTaskSessionRecoveryRecord,
 	RuntimeTaskSessionStartRequest,
 	RuntimeTaskSessionStartResponse,
 	RuntimeTaskSessionSummary,
@@ -131,6 +132,7 @@ import { derivePiSessionId, getPiTaskSessionDir, readPiSessionRecord } from "../
 import { collectRestorablePiCardIds, isDetachedPiRestoreCandidate } from "../terminal/pi-session-restore";
 import { resolvePiTurnTarget } from "../terminal/pi-turn-target";
 import type { TerminalSessionManager } from "../terminal/session-manager";
+import { readTaskSessionRecoveryRecord } from "../terminal/session-recovery-records";
 import { logTaskLaunchFailure } from "../terminal/task-launch-failure-log";
 import { assessUnstartedTaskRecovery, type UnstartedTaskRecoveryAssessment } from "../terminal/task-unstarted-recovery";
 import { readTaskTranscriptPage } from "../transcript/task-transcript";
@@ -1459,6 +1461,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		delivery: RuntimeTaskDeliveryInfoResponse;
 		review: RuntimeTaskReviewInfoResponse;
 		dispatchRecord: RuntimeTaskDispatchRecord | null;
+		/** BE-02: the durable automatic session-recovery outcome, when one exists. */
+		sessionRecovery: RuntimeTaskSessionRecoveryRecord | null;
 		preservation: RuntimeTaskPreservationInfoResponse | null;
 		session: TaskSessionState;
 	}
@@ -1472,17 +1476,19 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		const card = columnWithTask?.cards.find((c) => c.id === taskId) ?? null;
 		// Reuse the exact procedure behavior (including the cross-workspace
 		// receipt filter) rather than duplicating it here.
-		const [delivery, review, dispatchRecord, preservation, lookupSession, prCommentHandling] = await Promise.all([
-			runtimeApi.getTaskDeliveryInfo(workspaceScope, { taskId }),
-			runtimeApi.getTaskReviewInfo(workspaceScope, { taskId }),
-			readTaskDispatchRecord(taskId).catch(() => null),
-			getTaskPreservationInfo({ repoPath: workspaceScope.workspacePath, taskId }).catch(() => null),
-			createTaskSessionLookup(workspaceScope),
-			deps
-				.getPrCommentAutomationService?.()
-				?.getTaskPrTrackingState(workspaceScope, taskId)
-				.catch(() => null) ?? null,
-		]);
+		const [delivery, review, dispatchRecord, sessionRecovery, preservation, lookupSession, prCommentHandling] =
+			await Promise.all([
+				runtimeApi.getTaskDeliveryInfo(workspaceScope, { taskId }),
+				runtimeApi.getTaskReviewInfo(workspaceScope, { taskId }),
+				readTaskDispatchRecord(taskId).catch(() => null),
+				readTaskSessionRecoveryRecord(taskId).catch(() => null),
+				getTaskPreservationInfo({ repoPath: workspaceScope.workspacePath, taskId }).catch(() => null),
+				createTaskSessionLookup(workspaceScope),
+				deps
+					.getPrCommentAutomationService?.()
+					?.getTaskPrTrackingState(workspaceScope, taskId)
+					.catch(() => null) ?? null,
+			]);
 
 		return {
 			task:
@@ -1499,6 +1505,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			delivery,
 			review,
 			dispatchRecord,
+			sessionRecovery,
 			preservation,
 			session: lookupSession(taskId),
 			prCommentHandling,
@@ -1682,6 +1689,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			verification: null,
 		},
 		dispatchRecord: null,
+		sessionRecovery: null,
 		session: { summary: null, active: false },
 		context: buildEmptyContextUsage(error),
 		actions: {
@@ -1731,6 +1739,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			delivery: snapshot.delivery,
 			review: snapshot.review,
 			dispatchRecord: snapshot.dispatchRecord,
+			sessionRecovery: snapshot.sessionRecovery ?? null,
 			session: {
 				summary: snapshot.session.summary,
 				active: snapshot.session.active,

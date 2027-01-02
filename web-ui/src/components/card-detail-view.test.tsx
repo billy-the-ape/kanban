@@ -12,7 +12,6 @@ import type {
 } from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { TERMINAL_THEME_COLORS } from "@/terminal/theme-colors";
-import { resetDetachedPiSessionRestore } from "@/terminal/use-detached-pi-session-restore";
 import type { BoardCard, BoardColumn, CardSelection } from "@/types";
 import { toCanonicalPrKeyForLink } from "@/utils/pr-tracking";
 
@@ -282,9 +281,6 @@ describe("CardDetailView", () => {
 		trpcClientMocks.getAutoMergePolicy.mockReset().mockResolvedValue({ policy: null });
 		trpcClientMocks.startTaskSession.mockReset().mockResolvedValue({ ok: true, summary: null });
 		mockActivityTranscriptPanel.mockReset();
-		// The reattach cap is module-level on purpose (two lanes must not both ask
-		// about one task), so it has to be released between tests.
-		resetDetachedPiSessionRestore();
 		previousActEnvironment = (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
 			.IS_REACT_ACT_ENVIRONMENT;
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -680,68 +676,6 @@ describe("CardDetailView", () => {
 
 		expect(container.querySelector('[data-testid="cline-agent-chat-panel"]')).toBeNull();
 		expect(mockAgentTerminalPanel).toHaveBeenCalled();
-	});
-
-	it("reattaches a detached Pi conversation from the activity lane", async () => {
-		// A Pi card left `interrupted` by a Kanban restart opens on the transcript, so
-		// nothing terminal-shaped is mounted here. The conversation still has to be
-		// reattached, or the reader gets a dead transcript and no hint why.
-		const card = createCard("task-pi");
-		const inProgress: BoardColumn = { id: "in_progress", title: "In Progress", cards: [card] };
-		const selection: CardSelection = {
-			card,
-			column: inProgress,
-			allColumns: [
-				{ id: "backlog", title: "Backlog", cards: [] },
-				inProgress,
-				{ id: "review", title: "Review", cards: [] },
-				{ id: "trash", title: "Done", cards: [] },
-			],
-		};
-
-		await act(async () => {
-			root.render(
-				<CardDetailView
-					selection={selection}
-					currentProjectId="workspace-1"
-					selectedAgentId="pi"
-					sessionSummary={{
-						taskId: "task-pi",
-						state: "interrupted",
-						agentId: "pi",
-						workspacePath: null,
-						pid: null,
-						startedAt: null,
-						updatedAt: 1,
-						lastOutputAt: null,
-						reviewReason: null,
-						exitCode: null,
-						lastHookAt: null,
-						latestHookActivity: null,
-						warningMessage: null,
-					}}
-					taskSessions={{}}
-					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
-					onMoveToTrash={() => {}}
-					bottomTerminalOpen={false}
-					bottomTerminalTaskId={null}
-					bottomTerminalSummary={null}
-					onBottomTerminalClose={() => {}}
-				/>,
-			);
-			await Promise.resolve();
-		});
-
-		expect(container.querySelector('[data-testid="activity-transcript-panel"]')).toBeInstanceOf(HTMLDivElement);
-		expect(trpcClientMocks.startTaskSession).toHaveBeenCalledWith({
-			taskId: "task-pi",
-			agentId: "pi",
-			prompt: "",
-			baseRef: "main",
-			restoreDetachedSession: true,
-		});
 	});
 
 	it("uses surface-primary colors for the detail terminal panel", async () => {
