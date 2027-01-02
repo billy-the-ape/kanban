@@ -39,6 +39,7 @@ import {
 	isKanbanRemoteHost,
 } from "../core/runtime-endpoint";
 import { completeTaskAndGetReadyLinkedTaskIds, moveTaskToColumn } from "../core/task-board-mutations";
+import { resolveWorkspaceSessionSummaries } from "../core/workspace-session-summaries";
 import { prepareAutoMergeArming } from "../pr-tracking/auto-merge-arming";
 import { registerAutoMergeConsumer } from "../pr-tracking/auto-merge-eligibility";
 import { createAutoMergeExecutor } from "../pr-tracking/auto-merge-executor";
@@ -90,6 +91,7 @@ import {
 	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
 	loadWorkspaceContextById,
+	loadWorkspaceSessionsById,
 	loadWorkspaceState,
 	mutateWorkspaceState,
 } from "../state/workspace-state";
@@ -105,6 +107,7 @@ import { createPrTrackingApi } from "../trpc/pr-tracking-api";
 import { createPreviewApi, createPreviewApiDependencies } from "../trpc/preview-api";
 import { createPreviewChecksApi, type PreviewCheckWriterIdentity } from "../trpc/preview-checks-api";
 import { createProjectsApi } from "../trpc/projects-api";
+import { createRecordsApi } from "../trpc/records-api";
 import { createRuntimeApi, createTaskChatMessageSender } from "../trpc/runtime-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
 import { evaluateDependentsUnlock, readTaskDeliveryReceipt } from "../workspace/git-delivery";
@@ -1317,6 +1320,23 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				// PCR-1/PCR-2: conflict signal + explicit Resolve-conflicts dispatch.
 				getConflictStateService: () => conflictStateService,
 				getConflictRepairService: () => conflictRepairService,
+			}),
+			recordsApi: createRecordsApi({
+				runtimeApi,
+				workspaceApi,
+				resolveSessions: async (scope) => {
+					const persisted = await loadWorkspaceSessionsById(scope.workspaceId);
+					const terminalManager = deps.workspaceRegistry.getTerminalManagerForWorkspace(scope.workspaceId);
+					const terminal = terminalManager ?? {
+						listSummaries: () => [],
+						hasActiveProcess: () => false,
+					};
+					return resolveWorkspaceSessionSummaries(
+						persisted,
+						terminal,
+						deps.runtimeStateHub.listClineTaskSessionSummaries(scope.workspaceId),
+					);
+				},
 			}),
 		};
 	};

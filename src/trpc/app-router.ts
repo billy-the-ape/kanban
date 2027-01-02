@@ -437,10 +437,24 @@ import {
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
 } from "../core/api-contract";
+import {
+	recordActivityRequestSchema,
+	recordActivityResponseSchema,
+	recordDependencyProgressRequestSchema,
+	recordDependencyProgressResponseSchema,
+	recordProjectSummaryRequestSchema,
+	recordProjectSummaryResponseSchema,
+	recordProjectsListResponseSchema,
+	recordTaskDetailRequestSchema,
+	recordTaskDetailResponseSchema,
+	recordTaskSearchRequestSchema,
+	recordTaskSearchResponseSchema,
+} from "../core/record-contracts";
 import type { TaskDiagnosticsExportV3Plan } from "../core/task-diagnostics-export-v3";
 import type { PreviewGatewayAccessPolicy } from "../preview/preview-gateway-contract";
 import type { PreviewApi } from "./preview-api";
 import type { PreviewChecksApi } from "./preview-checks-api";
+import type { RecordsApi } from "./records-api";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -937,6 +951,8 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskDeleteRequest,
 		) => Promise<RuntimeTaskDeleteResponse>;
 	};
+	// CLI-01: read-only project and task record interface.
+	recordsApi: RecordsApi;
 }
 
 interface RuntimeTrpcContextWithWorkspaceScope extends RuntimeTrpcContext {
@@ -1825,6 +1841,44 @@ export const runtimeAppRouter = t.router({
 			.output(runtimeTaskDeleteResponseSchema)
 			.mutation(async ({ ctx, input }) => {
 				return await ctx.taskOperationsApi.deleteTask(ctx.workspaceScope, input);
+			}),
+	}),
+	// CLI-01: read-only project and task record interface. These procedures are
+	// intentionally unscoped so cross-project CLI queries work without a
+	// workspace header; task detail derives its own project scope internally.
+	records: t.router({
+		listProjects: t.procedure.output(recordProjectsListResponseSchema).query(async ({ ctx }) => {
+			return await ctx.recordsApi.listProjects();
+		}),
+		getProjectSummary: t.procedure
+			.input(recordProjectSummaryRequestSchema)
+			.output(recordProjectSummaryResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.recordsApi.getProjectSummary(input);
+			}),
+		searchTasks: t.procedure
+			.input(recordTaskSearchRequestSchema)
+			.output(recordTaskSearchResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.recordsApi.searchTasks(input);
+			}),
+		getTaskDetail: t.procedure
+			.input(recordTaskDetailRequestSchema)
+			.output(recordTaskDetailResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.recordsApi.getTaskDetail(input);
+			}),
+		getDependencyProgress: t.procedure
+			.input(recordDependencyProgressRequestSchema)
+			.output(recordDependencyProgressResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.recordsApi.getDependencyProgress(input);
+			}),
+		getRecentActivity: t.procedure
+			.input(recordActivityRequestSchema)
+			.output(recordActivityResponseSchema)
+			.query(async ({ ctx, input }) => {
+				return await ctx.recordsApi.getRecentActivity(input);
 			}),
 	}),
 });

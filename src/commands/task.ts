@@ -272,6 +272,21 @@ async function resolveRuntimeWorkspace(
 	});
 }
 
+/**
+ * Read-only workspace resolution: never registers the project.
+ * Throws if the project is not already indexed.
+ */
+async function resolveRuntimeWorkspaceReadOnly(
+	projectPath: string | undefined,
+	cwd: string,
+): Promise<{ repoPath: string; workspaceId: string }> {
+	const normalizedProjectPath = (projectPath ?? "").trim();
+	const resolvedPath = normalizedProjectPath ? resolveProjectInputPath(normalizedProjectPath, cwd) : cwd;
+	return await loadWorkspaceContext(resolvedPath, {
+		autoCreateIfMissing: false,
+	});
+}
+
 async function resolveWorkspaceRepoPath(
 	projectPath: string | undefined,
 	cwd: string,
@@ -1237,8 +1252,23 @@ async function connectTaskWorkspace(input: { cwd: string; projectPath?: string }
 	return { workspaceRepoPath, runtimeClient: createRuntimeTrpcClient(workspaceId) };
 }
 
+/**
+ * Read-only workspace connection: never registers the project with the runtime.
+ * Uses the existing workspace index entry; throws if not registered.
+ */
+async function connectTaskWorkspaceReadOnly(input: { cwd: string; projectPath?: string }): Promise<{
+	workspaceRepoPath: string;
+	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
+}> {
+	const workspace = await resolveRuntimeWorkspaceReadOnly(input.projectPath, input.cwd);
+	return {
+		workspaceRepoPath: workspace.repoPath,
+		runtimeClient: createRuntimeTrpcClient(workspace.workspaceId),
+	};
+}
+
 async function locateTaskWorkspace(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
-	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspace(input);
+	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspaceReadOnly(input);
 	const info = await runtimeClient.workspace.getTaskPreservationInfo.query({ taskId: input.taskId });
 	return {
 		...info,
@@ -1304,7 +1334,7 @@ async function deliveryInfoTaskCommand(input: {
 	taskId: string;
 	projectPath?: string;
 }): Promise<JsonRecord> {
-	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspace(input);
+	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspaceReadOnly(input);
 	const info = await runtimeClient.runtime.getTaskDeliveryInfo.query({ taskId: input.taskId });
 	return { ...info, workspacePath: workspaceRepoPath };
 }
@@ -1312,13 +1342,13 @@ async function deliveryInfoTaskCommand(input: {
 // B-10: operational controls & diagnostics.
 
 async function taskStatusCommand(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
-	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspace(input);
+	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspaceReadOnly(input);
 	const diagnostics = await runtimeClient.runtime.getTaskDiagnostics.query({ taskId: input.taskId });
 	return { ...diagnostics, workspacePath: workspaceRepoPath };
 }
 
 async function taskQueueCommand(input: { cwd: string; projectPath?: string }): Promise<JsonRecord> {
-	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspace(input);
+	const { workspaceRepoPath, runtimeClient } = await connectTaskWorkspaceReadOnly(input);
 	const state = await runtimeClient.workspace.getState.query();
 	const taskIds = state.board.columns.flatMap((column) => column.cards.map((card) => card.id));
 	const phases = await runtimeClient.runtime.getTaskPhases.query({ taskIds });
@@ -1340,8 +1370,9 @@ async function taskExportDiagnosticsCommand(input: {
 	output: string;
 	projectPath?: string;
 }): Promise<JsonRecord> {
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await ensureRuntimeWorkspace(workspaceRepoPath);
+	const workspace = await resolveRuntimeWorkspaceReadOnly(input.projectPath, input.cwd);
+	const workspaceRepoPath = workspace.repoPath;
+	const workspaceId = workspace.workspaceId;
 	const outputFilePath = resolve(input.cwd, input.output);
 	// The destination is only replaced after a fully successful download: the
 	// stream lands in a temp sibling file that is renamed into place at the
