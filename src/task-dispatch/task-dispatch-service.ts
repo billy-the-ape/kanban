@@ -34,6 +34,7 @@ import { isLiveTaskSessionState } from "../core/task-display-state";
 import { checkTaskLaunchRequirements } from "../core/task-launch-requirements";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
+import { isDetachedPiRestoreCandidate } from "../terminal/pi-session-restore";
 import { logTaskLaunchFailure } from "../terminal/task-launch-failure-log";
 import { findMissingAncestorCommits, readGitHeadInfo } from "../workspace/git-utils";
 import { prepareInitialTaskWorktree, resolveTaskCwd } from "../workspace/task-worktree";
@@ -1015,6 +1016,21 @@ export async function reconcileTaskDispatch(deps: TaskDispatchDeps): Promise<Run
 		const skippedTaskIds: string[] = [];
 		for (const card of inProgressColumn?.cards ?? []) {
 			if (hasRecoverableSession(sessions, card.id)) {
+				continue;
+			}
+			// BE-02: an intact exact Pi conversation is reattached by the
+			// server-owned session-recovery pass, never replaced here by a fresh
+			// prompt replay. A hydrated record that still reads live with a stale
+			// pid is a restore candidate, not a recoverable session.
+			const piRestoreCandidate = sessions.some(
+				(session) =>
+					session.summary.taskId === card.id &&
+					!session.live &&
+					session.summary.agentId === "pi" &&
+					isDetachedPiRestoreCandidate(session.summary),
+			);
+			if (piRestoreCandidate) {
+				skippedTaskIds.push(card.id);
 				continue;
 			}
 			const record = await readTaskDispatchRecord(card.id).catch(() => null);

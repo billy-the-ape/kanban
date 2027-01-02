@@ -118,6 +118,7 @@ import {
 	resolveWorkspaceScopeFromRequest,
 } from "./request-auth-gate";
 import type { RuntimeStateHub } from "./runtime-state-hub";
+import { createSessionRecoveryService } from "./session-recovery-service";
 import { runStartupTaskWorkspaceMaintenance } from "./startup-maintenance";
 import { handleTaskDiagnosticsDownload, TASK_DIAGNOSTICS_DOWNLOAD_PATHNAME } from "./task-diagnostics-download";
 import { createTaskLifecycleAutomationService } from "./task-lifecycle-automation";
@@ -1723,7 +1724,41 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			);
 		},
 	});
+	// BE-02: server-owned interrupted-session recovery. Reattaches eligible
+	// interrupted Pi conversations at startup and on the recovery poll across
+	// all indexed workspaces, with zero connected clients. The browser no longer
+	// requests automatic restores; the guarded exact-session path is reused, so
+	// recovery never sends a prompt or creates a new conversation.
+	const sessionRecovery = createSessionRecoveryService({
+		listManagedWorkspaces: async () => {
+			const entries = await listWorkspaceIndexEntries();
+			return await Promise.all(
+				entries.map(async (entry) => ({
+					workspaceId: entry.workspaceId,
+					workspacePath: entry.repoPath,
+					terminalManager: await deps.ensureTerminalManagerForWorkspace(entry.workspaceId, entry.repoPath),
+				})),
+			);
+		},
+		loadBoard: async (workspace) => await loadWorkspaceBoardById(workspace.workspaceId),
+		restoreSession: async (workspace, input) => {
+			const scope = { workspaceId: workspace.workspaceId, workspacePath: workspace.workspacePath };
+			const response = await buildRuntimeApi().startTaskSession(scope, {
+				taskId: input.taskId,
+				agentId: "pi",
+				prompt: "",
+				baseRef: input.baseRef,
+				restoreDetachedSession: true,
+			});
+			return response.ok ? { ok: true } : { ok: false, error: response.error ?? "Session restore failed." };
+		},
+		onStateChanged: (workspace) => {
+			broadcastRuntimeWorkspaceStateUpdatedWithReconcile(workspace.workspaceId, workspace.workspacePath);
+		},
+		warn: (message) => deps.warn(`[session-recovery] ${message}`),
+	});
 	lifecycleAutomation.start();
+	sessionRecovery.start();
 	// AM-4: startup crash recovery — reconcile durable `attempting`
 	// auto-merge attempts by READING GitHub first (never by repeating the
 	// write). Background; a failure warns and retries at the next startup.
@@ -1744,6 +1779,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		close: async () => {
 			await startupMaintenance;
 			lifecycleAutomation.stop();
+			sessionRecovery.stop();
 			// ER-02: retire every hostname, grant, session, and live upgrade before
 			// the process ends. The bridge must be cleared first so no lifecycle hook
 			// reached by later shutdown steps queues work on a closed gateway.

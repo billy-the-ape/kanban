@@ -2325,6 +2325,41 @@ export const runtimeTaskDispatchRecordSchema = z.object({
 });
 export type RuntimeTaskDispatchRecord = z.infer<typeof runtimeTaskDispatchRecordSchema>;
 
+/**
+ * BE-02: durable per-task session-recovery record. The backend's automatic
+ * interrupted-session recovery pass writes it so recovery outcomes, reason
+ * codes, blockers, and the bounded retry state survive a runtime restart and
+ * are exposed in task diagnostics. Statuses mirror the dispatch record: a
+ * terminal status ("recovered", "blocked", "exhausted") means no further
+ * automatic attempt until the evidence changes; "failed" is retried up to the
+ * recovery retry cap.
+ */
+export const runtimeTaskSessionRecoveryStatusSchema = z.enum(["recovered", "failed", "blocked", "exhausted"]);
+export type RuntimeTaskSessionRecoveryStatus = z.infer<typeof runtimeTaskSessionRecoveryStatusSchema>;
+
+export const runtimeTaskSessionRecoveryReasonCodeSchema = z.enum([
+	"restored",
+	"restore_failed",
+	"retry_cap_exhausted",
+	"missing_conversation",
+	"missing_worktree",
+	"unsupported_agent",
+]);
+export type RuntimeTaskSessionRecoveryReasonCode = z.infer<typeof runtimeTaskSessionRecoveryReasonCodeSchema>;
+
+export const runtimeTaskSessionRecoveryRecordSchema = z.object({
+	taskId: z.string(),
+	workspaceId: z.string().min(1),
+	agentId: z.string().nullable(),
+	status: runtimeTaskSessionRecoveryStatusSchema,
+	reasonCode: runtimeTaskSessionRecoveryReasonCodeSchema,
+	/** Restore attempts spent in the current recovery cycle; bounds automatic retries. */
+	attempt: z.number().int().min(0),
+	error: z.string().nullable(),
+	updatedAt: z.number().int(),
+});
+export type RuntimeTaskSessionRecoveryRecord = z.infer<typeof runtimeTaskSessionRecoveryRecordSchema>;
+
 export const runtimeTaskDispatchTaskViewSchema = z.object({
 	taskId: z.string(),
 	title: z.string(),
@@ -3348,6 +3383,8 @@ export const runtimeTaskDiagnosticsResponseSchema = z.object({
 	delivery: runtimeTaskDeliveryInfoResponseSchema,
 	review: runtimeTaskReviewInfoResponseSchema,
 	dispatchRecord: runtimeTaskDispatchRecordSchema.nullable(),
+	/** BE-02: the durable automatic session-recovery outcome for this task, when one exists. */
+	sessionRecovery: runtimeTaskSessionRecoveryRecordSchema.nullable().optional(),
 	session: z.object({
 		summary: runtimeTaskSessionSummarySchema.nullable(),
 		writerActivity: runtimeTaskWriterActivitySchema.optional(),
