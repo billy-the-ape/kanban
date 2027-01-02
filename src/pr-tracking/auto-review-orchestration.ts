@@ -194,6 +194,7 @@ export interface AutoReviewTaskEffectiveSettings {
 	canApprove: boolean;
 	promptTemplate: string;
 	promptRevision: string;
+	rolloutMode: RuntimeAutoReviewRolloutMode;
 }
 
 /**
@@ -227,6 +228,7 @@ export function resolveAutoReviewTaskSettings(
 		canApprove: card.autoReviewCanApproveOverride ?? global.autoReviewCanApprove ?? false,
 		promptTemplate: global.autoReviewPromptTemplate,
 		promptRevision: hashRevision(global.autoReviewPromptTemplate),
+		rolloutMode: global.autoReviewRolloutMode,
 	};
 }
 

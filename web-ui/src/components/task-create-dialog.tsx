@@ -117,6 +117,10 @@ export function TaskCreateDialog({
 	prAutoAddressComments,
 	prAutoFinishOnMerge,
 	prAutoMergeWhenApproved,
+	prAutoReviewEnabled,
+	prAutoReviewHarnessOverride,
+	prAutoReviewMaxIterationsOverride,
+	prAutoReviewCanApproveOverride,
 	startInPlanModeDisabled = false,
 	/** AA-UNSUPPORTED: why plan mode is unavailable for the effective agent. */
 	planModeNotice = null,
@@ -163,6 +167,14 @@ export function TaskCreateDialog({
 	prAutoFinishOnMerge?: { checked: boolean; onChange: (value: boolean) => void };
 	/** AM: auto-merge when CI passes (server-owned; the opt-in is default on). */
 	prAutoMergeWhenApproved?: { checked: boolean; onChange: (value: boolean) => void };
+	/** AUTOREV-07: enable auto review (default on). */
+	prAutoReviewEnabled?: { checked: boolean; onChange: (value: boolean) => void };
+	/** AUTOREV-07: harness override (null = inherit global). */
+	prAutoReviewHarnessOverride?: { value: string | null; onChange: (value: string | null) => void };
+	/** AUTOREV-07: iteration override (null = inherit global, 1–64). */
+	prAutoReviewMaxIterationsOverride?: { value: number | null; onChange: (value: number | null) => void };
+	/** AUTOREV-07: approval tri-state (null = inherit global). */
+	prAutoReviewCanApproveOverride?: { value: boolean | null; onChange: (value: boolean | null) => void };
 	startInPlanModeDisabled?: boolean;
 	/** Explanatory text rendered beside the disabled plan-mode option. */
 	planModeNotice?: string | null;
@@ -199,6 +211,7 @@ export function TaskCreateDialog({
 	const prAutoAddressCommentsId = useId();
 	const prAutoFinishOnMergeId = useId();
 	const prAutoMergeWhenApprovedId = useId();
+	const prAutoReviewEnabledId = useId();
 	const createMoreId = useId();
 	const [primaryStartAction, setPrimaryStartAction] = useRawLocalStorageValue<TaskCreateStartAction>(
 		LocalStorageKey.TaskCreatePrimaryStartAction,
@@ -635,7 +648,7 @@ export function TaskCreateDialog({
 						</NativeSelect>
 					</div>
 
-					{prAutoAddressComments || prAutoFinishOnMerge || prAutoMergeWhenApproved ? (
+					{prAutoAddressComments || prAutoFinishOnMerge || prAutoMergeWhenApproved || prAutoReviewEnabled ? (
 						<div className="flex items-center gap-4 flex-wrap">
 							{prAutoAddressComments ? (
 								<label
@@ -692,6 +705,25 @@ export function TaskCreateDialog({
 										</RadixCheckbox.Indicator>
 									</RadixCheckbox.Root>
 									Auto-merge when CI passes
+								</label>
+							) : null}
+							{prAutoReviewEnabled ? (
+								<label
+									htmlFor={prAutoReviewEnabledId}
+									className="flex items-center gap-2 text-[12px] select-none text-text-primary cursor-pointer"
+								>
+									<RadixCheckbox.Root
+										id={prAutoReviewEnabledId}
+										aria-label="Enable auto review"
+										checked={prAutoReviewEnabled.checked}
+										onCheckedChange={(checked) => prAutoReviewEnabled.onChange(checked === true)}
+										className="flex h-3.5 w-3.5 items-center justify-center rounded-sm border border-border-bright bg-surface-3 data-[state=checked]:bg-accent data-[state=checked]:border-accent data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+									>
+										<RadixCheckbox.Indicator>
+											<Check size={10} className="text-white" />
+										</RadixCheckbox.Indicator>
+									</RadixCheckbox.Root>
+									Enable auto review
 								</label>
 							) : null}
 						</div>

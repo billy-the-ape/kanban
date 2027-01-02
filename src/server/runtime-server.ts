@@ -1268,6 +1268,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getPrTrackingStore: () => getPrTrackingState().store,
 				// AUTOREV-03: explicit operator episode reset.
 				getAutoReviewOrchestrator: () => getPrTrackingState().autoReviewOrchestrator,
+				// AUTOREV-07: load global auto-review settings for effective resolution.
+				loadGlobalAutoReviewSettings: () => readGlobalRuntimeAutoReviewSettings(),
 				// AM-1: durable per-repository auto-merge policies.
 				getAutoMergePolicyStore: () => getPrTrackingState().autoMergePolicyStore,
 				listManagedWorkspaceBoards,
