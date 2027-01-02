@@ -18,8 +18,12 @@ import type {
 } from "../core/api-contract";
 import { getTaskColumnId } from "../core/task-board-mutations";
 import { mergeSessionSummaries } from "../core/task-display-state";
-import { type PrConsumerRegistry, toInstalledConsumerFlags } from "../pr-tracking/pr-consumer-registry";
-import { evaluatePrLifecycleGate } from "../pr-tracking/pr-lifecycle-gate";
+import {
+	type PrConsumerRegistry,
+	type PrInstalledConsumers,
+	toInstalledConsumerFlags,
+} from "../pr-tracking/pr-consumer-registry";
+import { evaluatePrLifecycleGate, isCommentServableAgent } from "../pr-tracking/pr-lifecycle-gate";
 import { isDeliveryReceiptComplete, readTaskDeliveryReceipt } from "../workspace/git-delivery";
 import { probeGitWorkspaceState } from "../workspace/git-sync";
 import { hasCommittedTaskChanges, resolveTaskChangeBaseline } from "../workspace/task-change-baseline";
@@ -90,6 +94,7 @@ export interface TaskLifecycleAutomationDependencies {
 	/** Test seam; production uses the durable delivery receipt. */
 	readDeliveryReceipt?: (taskId: string) => Promise<RuntimeGitDeliveryReceipt | null>;
 	getGitDeliveryPolicy: (workspace: AutomationWorkspaceRef) => Promise<RuntimeGitDeliveryPolicy | null>;
+	getSelectedAgentId: (workspace: AutomationWorkspaceRef) => Promise<RuntimeAgentId | null>;
 	startTaskDelivery: (workspace: AutomationWorkspaceRef, taskId: string) => Promise<RuntimeTaskDeliveryStartResponse>;
 	buildPrompt: (
 		workspace: AutomationWorkspaceRef,
@@ -161,6 +166,18 @@ function hasLinkedPullRequests(card: RuntimeBoardCard): boolean {
 
 function isTaskAutoReviewEnabled(card: RuntimeBoardCard): boolean {
 	return card.autoReviewEnabled === true;
+}
+
+function installedConsumersForCard(
+	registry: PrConsumerRegistry,
+	card: RuntimeBoardCard,
+	selectedAgentId: RuntimeAgentId | null,
+): PrInstalledConsumers {
+	const installed = toInstalledConsumerFlags(registry);
+	return {
+		...installed,
+		comments: installed.comments && isCommentServableAgent(card.agentId ?? selectedAgentId),
+	};
 }
 
 async function getTaskGitMetadata(workspacePath: string, card: RuntimeBoardCard): Promise<TaskGitMetadata | null> {
@@ -326,6 +343,7 @@ async function evaluateAutoCompletion(
 	sessions: Record<string, RuntimeTaskSessionSummary>,
 	deps: ResolvedTaskLifecycleAutomationDependencies,
 	deterministicDeliveryEnabled: boolean,
+	selectedAgentId: RuntimeAgentId | null,
 ): Promise<void> {
 	const registry = deps.getPrConsumerRegistry();
 	const board = workspace.board;
@@ -337,7 +355,10 @@ async function evaluateAutoCompletion(
 			if (!isTaskAutoReviewEnabled(card)) {
 				continue;
 			}
-			const gate = evaluatePrLifecycleGate({ card, installed: toInstalledConsumerFlags(registry) });
+			const gate = evaluatePrLifecycleGate({
+				card,
+				installed: installedConsumersForCard(registry, card, selectedAgentId),
+			});
 			if (gate.legacyCompletionGated) {
 				continue;
 			}
@@ -377,6 +398,7 @@ async function evaluateAndDispatchAutoAction(
 	sessions: Record<string, RuntimeTaskSessionSummary>,
 	deps: ResolvedTaskLifecycleAutomationDependencies,
 	deterministicDeliveryEnabled: boolean,
+	selectedAgentId: RuntimeAgentId | null,
 ): Promise<void> {
 	if (getTaskColumnId(workspace.board, card.id) !== "review" || !isTaskAutoReviewEnabled(card)) {
 		return;
@@ -387,7 +409,7 @@ async function evaluateAndDispatchAutoAction(
 	}
 	const gate = evaluatePrLifecycleGate({
 		card,
-		installed: toInstalledConsumerFlags(deps.getPrConsumerRegistry()),
+		installed: installedConsumersForCard(deps.getPrConsumerRegistry(), card, selectedAgentId),
 	});
 	if (gate.legacyCompletionGated || card.sentGitActionPrompt?.action === mode) {
 		return;
@@ -459,12 +481,20 @@ async function reconcileWorkspace(
 	const clineService = await deps.getClineService(workspace).catch(() => null);
 	const sessions = collectSessionSummaries(workspace, clineService);
 	const gitDeliveryPolicy = await deps.getGitDeliveryPolicy(workspace);
+	const selectedAgentId = await deps.getSelectedAgentId(workspace);
 	const deterministicDeliveryEnabled = gitDeliveryPolicy?.enabled === true;
 	await evaluateCardTransitions(workspace, sessions, deps);
-	await evaluateAutoCompletion(workspace, sessions, deps, deterministicDeliveryEnabled);
+	await evaluateAutoCompletion(workspace, sessions, deps, deterministicDeliveryEnabled, selectedAgentId);
 	const reviewCards = workspace.board.columns.find((column) => column.id === "review")?.cards ?? [];
 	for (const card of reviewCards) {
-		await evaluateAndDispatchAutoAction(workspace, card, sessions, deps, deterministicDeliveryEnabled);
+		await evaluateAndDispatchAutoAction(
+			workspace,
+			card,
+			sessions,
+			deps,
+			deterministicDeliveryEnabled,
+			selectedAgentId,
+		);
 	}
 	deps.onStateChanged(workspace);
 }

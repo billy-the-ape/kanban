@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type {
+	RuntimeAgentId,
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
@@ -155,6 +156,7 @@ function createHarness(
 	options: {
 		gitDeliveryPolicy?: RuntimeGitDeliveryPolicy | null;
 		deliveryReceipt?: RuntimeGitDeliveryReceipt | null;
+		selectedAgentId?: RuntimeAgentId | null;
 	} = {},
 ) {
 	const state = { board, sessions, metadata };
@@ -168,7 +170,11 @@ function createHarness(
 	const deps: TaskLifecycleAutomationDependencies = {
 		listManagedWorkspaces: async () => [{ workspaceId: "ws", workspacePath: "/repo", terminalManager }],
 		getClineService: async () => null,
-		getPrConsumerRegistry: () => new PrConsumerRegistry(),
+		getPrConsumerRegistry: () => {
+			const registry = new PrConsumerRegistry();
+			registry.registerConsumer("comments");
+			return registry;
+		},
 		loadBoard: async () => state.board,
 		moveCard: async (_workspace, taskId, targetColumnId) => {
 			const result = moveTaskToColumn(state.board, taskId, targetColumnId, { insertAtTop: true });
@@ -195,6 +201,7 @@ function createHarness(
 		},
 		readDeliveryReceipt: async () => deliveryReceipt,
 		getGitDeliveryPolicy: async () => options.gitDeliveryPolicy ?? null,
+		getSelectedAgentId: async () => (options.selectedAgentId === undefined ? "pi" : options.selectedAgentId),
 		startTaskDelivery: async (_workspace, taskId) => {
 			startTaskDeliveryCalls.push(taskId);
 			deliveryReceipt = options.deliveryReceipt ?? null;
@@ -235,6 +242,27 @@ describe("task lifecycle automation", () => {
 		expect(getTaskColumn(harness.state.board, "task-pr")).toBe("done");
 	});
 
+	it("completes a linked-PR task when its agent cannot serve comments", async () => {
+		const taskId = "task-non-servable";
+		const card = makeCard(taskId, {
+			agentId: "claude",
+			autoReviewEnabled: true,
+			autoReviewMode: "commit",
+			autoAddressComments: true,
+			pullRequests: [createPullRequest()],
+			sentGitActionPrompt: { action: "commit", sentAt: 100 },
+		});
+		const harness = createHarness(
+			makeBoard({ review: [card] }),
+			{ [taskId]: makeSession(taskId) },
+			{ changedFiles: 0, hasCommittedChanges: null },
+		);
+		const service = createTaskLifecycleAutomationService(harness.deps);
+
+		await service.reconcileWorkspace("ws");
+		expect(getTaskColumn(harness.state.board, taskId)).toBe("done");
+	});
+
 	it("completes Auto Commit only after a clean prompted turn", async () => {
 		const card = makeCard("task-commit", {
 			autoReviewEnabled: true,
@@ -250,6 +278,31 @@ describe("task lifecycle automation", () => {
 
 		await service.reconcileWorkspace("ws");
 		expect(getTaskColumn(harness.state.board, "task-commit")).toBe("done");
+	});
+
+	it("uses the workspace agent for the deterministic-delivery lifecycle gate", async () => {
+		const taskId = "task-workspace-agent-delivery";
+		const card = makeCard(taskId, {
+			autoReviewEnabled: true,
+			autoReviewMode: "commit",
+			autoAddressComments: true,
+			pullRequests: [createPullRequest()],
+		});
+		const harness = createHarness(
+			makeBoard({ review: [card] }),
+			{ [taskId]: makeSession(taskId, { state: "failed", reviewReason: "error" }) },
+			{ changedFiles: 1, hasCommittedChanges: null },
+			{
+				gitDeliveryPolicy: makeGitDeliveryPolicy(true),
+				deliveryReceipt: makeDeliveryReceipt(taskId, "delivered"),
+				selectedAgentId: "claude",
+			},
+		);
+		const service = createTaskLifecycleAutomationService(harness.deps);
+
+		await service.reconcileWorkspace("ws");
+		expect(harness.startTaskDeliveryCalls).toEqual([taskId]);
+		expect(getTaskColumn(harness.state.board, taskId)).toBe("done");
 	});
 
 	for (const mode of ["commit", "pr"] as const) {
@@ -400,6 +453,7 @@ describe("task lifecycle automation", () => {
 			loadBoard: async () => makeBoard(),
 			moveCard: async () => null,
 			getGitDeliveryPolicy: async () => null,
+			getSelectedAgentId: async () => null,
 			startTaskDelivery: async () => ({ ok: false, receipt: null, error: "Delivery is disabled." }),
 			buildPrompt: async () => "prompt",
 			sendPrompt: async () => ({ status: "sent" }),

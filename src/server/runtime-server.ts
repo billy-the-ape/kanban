@@ -1563,6 +1563,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(workspace);
 			return config.gitDeliveryPolicy ?? null;
 		},
+		getSelectedAgentId: async (workspace) => {
+			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(workspace);
+			return config.selectedAgentId;
+		},
 		startTaskDelivery: async (workspace, taskId) => {
 			const scope = { workspaceId: workspace.workspaceId, workspacePath: workspace.workspacePath };
 			return await buildRuntimeApi().startTaskDelivery(scope, { taskId });
